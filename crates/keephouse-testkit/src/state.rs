@@ -94,7 +94,7 @@ pub struct Machine {
     pub files: BTreeMap<String, File>,
     /// Unit name to "is running".
     pub services: BTreeMap<String, bool>,
-    /// When ClickHouse last started. `systemctl start` and `restart` set it.
+    /// When ClickHouse last started.
     pub server_started_at: Instant,
     pub clickhouse: ClickHouse,
     pub keeper: Option<KeeperNode>,
@@ -1006,10 +1006,6 @@ impl Part {
     #[must_use]
     pub fn numbered(block: u64) -> Self {
         Self { name: format!("all_{block}_{block}_0"), rows: 1000, bytes: 8000 }
-    }
-
-    pub(crate) fn partition(&self) -> &str {
-        self.name.split('_').next().unwrap_or_default()
     }
 
     pub(crate) fn max_block(&self) -> Option<u64> {

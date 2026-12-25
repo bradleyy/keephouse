@@ -1,8 +1,8 @@
 //! The statements that the simulator answers from its state without a responder, those that change nothing.
 //!
-//! Most are the queries of `keephouse_server::system`. The others there (disks, mutations, processes and so on) are
-//! about things that the model does not have; a test answers them with `SimCluster::on_sql`. `tests/docker.rs`
-//! compares both with a real server.
+//! Most are the queries of `keephouse_server::system`. The others there are about things that the model does not have,
+//! such as disks and mutations; a test answers them with `SimCluster::on_sql`. `tests/docker.rs` compares the answers
+//! with those of a real server.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -25,7 +25,7 @@ type Answer = fn(&mut Ask, &str) -> Result<Rows>;
 
 /// A pattern fixes the tables, filters and order of a query and leaves out the expressions, whose results are
 /// computed here.
-const READS: [(&str, Answer); 16] = [
+const READS: [(&str, Answer); 15] = [
     ("SELECT 1", |_, _| Ok(rows(["1"], [[json!(1)]]))),
     ("SELECT version()", |ask, _| Ok(rows(["version()"], [[json!(ask.machine().clickhouse.version)]]))),
     ("SELECT hostName()", |ask, _| Ok(rows(["hostName()"], [[json!(ask.machine().name())]]))),
@@ -60,12 +60,6 @@ const READS: [(&str, Answer); 16] = [
         "SELECT database, name, toString(t.uuid) AS uuid, ... FROM system.tables AS t WHERE NOT is_temporary \
          AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY database, name",
         tables,
-    ),
-    (
-        "SELECT database, table, count() AS partitions, ... FROM ( SELECT database, table, partition_id, ... \
-         FROM system.parts AS s WHERE active GROUP BY database, table, partition_id ) AS p \
-         GROUP BY database, table ORDER BY database, table",
-        parts,
     ),
     (
         "SELECT cluster, shard_num, replica_num, ... FROM system.clusters AS c ORDER BY cluster, shard_num, replica_num",
@@ -276,26 +270,5 @@ fn tables(ask: &mut Ask, _: &str) -> Result<Rows> {
         ]
     };
     let columns = ["database", "name", "uuid", "engine", "rows", "bytes", "has_own_data", "storage_policy"];
-    Ok(rows(columns, tables.map(row)))
-}
-
-fn parts(ask: &mut Ask, _: &str) -> Result<Rows> {
-    let tables = ask.machine().clickhouse.tables().filter(|(_, _, t)| !t.parts.is_empty());
-    let row = |(database, table, t): (&str, &str, &Table)| {
-        let mut partitions: BTreeMap<&str, u64> = BTreeMap::new();
-        for part in &t.parts {
-            *partitions.entry(part.partition()).or_default() += 1;
-        }
-        [
-            json!(database),
-            json!(table),
-            json!(partitions.len()),
-            json!(t.parts.len()),
-            json!(partitions.values().max()),
-            json!(t.rows()),
-            json!(t.bytes()),
-        ]
-    };
-    let columns = ["database", "table", "partitions", "parts", "max_parts_in_partition", "rows", "bytes_on_disk"];
     Ok(rows(columns, tables.map(row)))
 }

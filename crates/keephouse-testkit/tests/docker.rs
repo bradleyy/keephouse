@@ -228,9 +228,6 @@ impl Both {
             }
             let mut tables = system::tables(sql, &node).await.unwrap();
             tables.iter_mut().for_each(|t| t.bytes = t.bytes.map(|b| b.min(1)));
-            let mut parts = system::parts(sql, &node).await.unwrap();
-            parts.retain(|p| p.database != "system");
-            parts.iter_mut().for_each(|p| p.bytes_on_disk = p.bytes_on_disk.min(1));
             let mut clusters = system::clusters(sql, &node).await.unwrap();
             for member in clusters.iter_mut().filter(|m| !m.host_address.is_empty()) {
                 member.host_address = "some".into();
@@ -239,7 +236,6 @@ impl Both {
             seen.push([
                 format!("{replicas:#?}"),
                 format!("{tables:#?}"),
-                format!("{parts:#?}"),
                 format!("{:#?}", system::replication_queue(sql, &node).await.unwrap()),
                 system::server(sql, &node).await.unwrap().version,
                 system::sees_every_table(sql, &node).await.unwrap().to_string(),
