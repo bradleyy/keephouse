@@ -203,7 +203,11 @@ fn a_config_problem_is_explained() {
     kh(&folder).arg("status").assert().code(1).stdout("").stderr(contains("there is no kh.toml"));
     kh(&folder).args(["status", "--config", "x.toml"]).assert().code(1).stderr(contains("x.toml, which is not a file"));
     fs::write(folder.path().join("kh.toml"), CONFIG.replace("aws", "gcp")).unwrap();
-    kh(&folder).arg("status").assert().code(1).stderr(contains("kh.toml, line 2: expected one of `aws`, `docker`, `servers`"));
+    kh(&folder)
+        .arg("status")
+        .assert()
+        .code(1)
+        .stderr(contains("kh.toml, line 2: expected one of `aws`, `docker`, `servers`"));
     fs::write(folder.path().join("kh.toml"), format!("{CONFIG}password = \"hunter2\"")).unwrap();
     for flags in [["--verbose", "--yes"], ["--verbose", "--json"]] {
         let output = kh(&folder).arg("status").args(flags).assert().code(1).get_output().clone();
