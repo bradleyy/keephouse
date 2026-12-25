@@ -143,14 +143,14 @@ fn a_repair_asks_before_it_deletes_and_says_what_is_left() {
 /// A single server needs no `CLUSTER`, and only a cluster behind one address needs `REMOTE`.
 #[test]
 #[ignore = "needs Docker"]
-fn the_rights_in_the_readme_are_enough_for_a_cluster() {
+fn the_documented_rights_are_enough_for_a_cluster() {
     let (_turn, cluster) = test_docker::cluster();
     let mut project = on_cluster(cluster, Sql::Sqlite, "shop", &[REPLICATED, ORDER_ID]);
     project.run("dbmigrate apply 0001_initial").ok();
     let user = format!("m_{}", project.database);
-    let mut statements = vec![format!("CREATE USER {user}")];
-    for title in ["### Rights", "`make` needs", "`repair` needs"] {
-        statements.extend(project.rights(title, &user));
+    let mut statements = vec![format!("CREATE USER {user}"), format!("GRANT ALL ON {}.* TO {user}", project.database)];
+    for title in ["### Rights", "#### For make", "#### For repair and a full check"] {
+        statements.extend(test_docker::rights(title, &user));
     }
     for host in &cluster.hosts {
         for statement in &statements {

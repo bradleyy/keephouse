@@ -41,14 +41,16 @@ def test_the_example_of_a_function_runs(project):
 
 def test_the_rights_are_enough_and_repair_names_what_it_lacks(project):
     """One user without what only `repair` needs, then the same one with it."""
-    for_all, for_a_copy, for_repair = blocks("sql", "\n### Rights\n")
+    rights = (ROOT.parent.parent / "docs/migrations.md").read_text().split("\n### Rights\n")[1]
+    for_all, for_a_rebuild, for_repair, _ = re.findall(r"```sql\n(.*?)```", rights, re.DOTALL)
     user = f"u_{project.database}"
 
     def grant(text: str) -> None:
         for statement in filter(None, map(str.strip, text.split(";"))):
-            project.server.sql(statement.replace("shop.*", f"{project.database}.*").replace("migrator", user))
+            project.server.sql(statement.replace("migrator", user))
 
     project.server.sql(f"CREATE USER {user} IDENTIFIED BY 'right'")
+    grant(f"GRANT ALL ON {project.database}.* TO migrator")
     grant(for_all)
     project.settings["keephouse"].update(USER=user, PASSWORD="right")
     project.save()
@@ -73,8 +75,8 @@ def test_the_rights_are_enough_and_repair_names_what_it_lacks(project):
     for command in (("clickhouse", "plan"), ("migrate",)):
         refused = project.run(*command)
         assert refused.code == 65 and "DROP TABLE ON `keephouse`.*" in refused.err, refused
-        assert "the grants for a copy of a table, under Rights in this package's README" in refused.err, refused
-    grant(for_a_copy)
+        assert "the grants for a rebuild in docs/migrations.md" in refused.err, refused
+    grant(for_a_rebuild)
     project.ok("clickhouse", "plan")
     project.ok("migrate")
     project.ok("clickhouse", "status")
@@ -95,8 +97,6 @@ def test_the_rights_are_enough_and_repair_names_what_it_lacks(project):
     assert project.sql("SELECT what FROM shop_copy") == "a"
 
     grant(for_repair)
-    [after_a_machine] = re.findall(r"`(GRANT SYSTEM DROP REPLICA.*?)`", (ROOT / "README.md").read_text())
-    grant(after_a_machine)
     project.ok("clickhouse", "repair", "--yes")
     assert "No problems found" in project.ok("clickhouse", "check")
     [for_tests] = re.findall(r"`(GRANT ALL ON test_shop.*?)`", (ROOT / "README.md").read_text())
