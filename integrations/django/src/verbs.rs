@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use keephouse_core::check::{Finding, Severity};
 use keephouse_core::plan::StopFlag;
-use keephouse_core::sql::{Query, Rows};
 use keephouse_core::{Error, ExitCode, Refusal, Result};
 use keephouse_migrate::catchup::CatchUp;
 use keephouse_migrate::cluster::Target;
@@ -187,7 +186,10 @@ impl Work {
         let engine = self.engine().await?;
         let sight = self.look(&engine).await?;
         let migrations: Vec<Value> = self.chain.migrations.iter().map(|m| sight.of(m)).collect();
-        let emptied = self.emptied(&engine, &sight).await?;
+        let emptied = engine.emptied(&self.chain.set, base).await?.map(|refusal| {
+            let fix = refusal.fix.clone().unwrap_or_default();
+            refusal.with_fix(format!("{fix}. Then `kh migrate repair` runs what Django has as applied"))
+        });
         Ok(json!({
             "cluster": sight.status.cluster,
             "database": sight.status.database,
@@ -198,48 +200,6 @@ impl Work {
             "emptied": emptied.map(Problem::from),
         })
         .into())
-    }
-
-    /// Whether somebody has deleted the database and created it again. The ledger is in another one and still says that
-    /// everything is applied, so a run would find nothing to do. Who has said that a migration is applied needs no table.
-    async fn emptied(&self, engine: &Engine, sight: &Sight) -> Result<Option<Refusal>> {
-        #[derive(Deserialize)]
-        struct Count {
-            tables: u32,
-        }
-        let applied: BTreeSet<&str> =
-            sight.status.migrations.iter().filter(|m| m.is_applied()).map(|m| base(&m.id)).collect();
-        if !sight.status.migrations.iter().any(|m| m.is_applied() && !m.by_word) {
-            return Ok(None);
-        }
-        let database = &self.server.database;
-        let query = Query::new("SELECT toUInt32(count()) AS tables FROM system.tables WHERE database = {name:String}")
-            .param("name", database);
-        let target = self.server.target(true)?;
-        for node in &target.nodes {
-            // What is wrong with a host that does not answer is said elsewhere.
-            let Ok(count) = target.sql.query(node, &query).await.and_then(Rows::decode::<Count>) else { continue };
-            if count.iter().any(|count| count.tables > 0) {
-                return Ok(None);
-            }
-        }
-        // Migrations need not leave a table behind, so what they should have left decides.
-        let missing = engine.expects_tables(&self.chain.set).await?;
-        // In the order in which they can go.
-        let known = self.chain.migrations.iter().rev().map(|m| m.id.as_str()).filter(|id| applied.contains(id));
-        let others = applied.iter().copied().filter(|id| self.chain.migrations.iter().all(|m| m.id != *id));
-        let commands: Vec<String> =
-            others.chain(known).map(|id| format!("`kh migrate settle {id} --not-run`")).collect();
-        let many =
-            if applied.len() == 1 { "1 migration is".into() } else { format!("{} migrations are", applied.len()) };
-        let reason = format!(
-            "{many} applied to the database `{database}`, and it has no table: it was deleted and created again, or its tables were"
-        );
-        let fix = format!(
-            "If `{database}` is the right one, say so with {}. Then `kh migrate repair` runs what Django has as applied",
-            commands.join(", ")
-        );
-        Ok(missing.then(|| Refusal::new("database-emptied", reason).with_fix(fix)))
     }
 
     /// What is ahead. The engine looks at the servers for everything that needs no Python code to run first. What comes
@@ -474,6 +434,8 @@ impl Work {
         findings.retain(|finding| match finding.check.as_str() {
             "migrations/pending" | "migrations/half-way" => is_whole(&finding.subject),
             "migrations/file-missing" => false,
+            // `status` says it with the names of Django's migrations.
+            "migrations/database-emptied" => false,
             "migrations/file-changed" => !self.chain.is_replaced(&finding.subject),
             _ => true,
         });

@@ -122,8 +122,6 @@ impl Both {
         APP.explain(&mut plan, |_, wait| waits_for_cot(wait));
         if reverts {
             plan.refusals.extend(self.needed_by_cot(&plan, sql.as_ref(), there.as_ref()));
-        } else {
-            plan.refusals.extend(self.run.emptied(&engine).await?);
         }
         let code = self.run.show(&mut plan, None)?;
         if self.run.args.runs() {
@@ -154,7 +152,6 @@ impl Both {
                 None
             }
         };
-        plan.refusals.extend(self.run.emptied(&engine).await?);
         if legs.iter().flatten().any(|leg| matches!(leg, Leg::Cot(_))) {
             plan.warnings.push(
                 "this plan does not say what the migrations of Cot change or delete, because Cot does not tell. Read \

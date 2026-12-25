@@ -144,9 +144,6 @@ impl Both {
             }
             APP.explain(&mut plan, |plan, wait| waits_for(plan, &plan.waits, wait, ledgers));
         }
-        if !reverts {
-            plan.refusals.extend(self.run.emptied(&engine).await?);
-        }
         if self.run.show(&mut plan, None)? != ExitCode::Ok {
             return Ok(Some(End::from(&Error::Refused(plan.refusals))));
         }

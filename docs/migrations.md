@@ -391,6 +391,7 @@ Rules that refuse a plan or a step:
 | `file-name`, `file-syntax`, `file-mark`, `circle` | the files cannot be read as migrations |
 | `unsafe-statement`, `syntax`, `unknown-statement` | a statement cannot be run |
 | `changed-file`, `changed-step` | what was applied differs from the file |
+| `database-emptied` | the ledger has migrations as applied, and the database has no table any more |
 | `out-of-order`, `missing-requirement`, `waits-for-outside`, `half-way`, `no-down` | it is not this migration's turn |
 | `host-down`, `missing-right`, `cannot-look`, `old-server`, `cluster-not-named`, `needs-every-host` | not every host can be reached or changed |
 | `already-there`, `not-there`, `hosts-differ`, `read-only`, `one-host-only`, `replica-behind`, `cannot-see-definition` | the tables are not as the statement needs them, or cannot be seen |
@@ -408,8 +409,8 @@ Rules that refuse a plan or a step:
 | `no-files`, `not-confirmed` | the command found no migrations at all, or nobody agreed to the plan |
 | `waits-for-clickhouse`, `needed-by-cot`, `no-cot-ledger` | only in an application: the migrations of its own database and these [wait for each other](../integrations/cot/README.md#one-order-for-both-databases) |
 
-A `failed` event can also have `locked`, `stopped` (somebody asked the run to stop), `clickhouse` (a server's error
-outside of a step) or `error`.
+A `failed` event can also have `locked`, `stopped` (somebody asked the run to stop), `configuration`, `clickhouse` (a
+server's error outside of a step) or `error`.
 
 `waits` in a plan has the migration and the name behind each `waits-for-outside`, so that an application can apply its own
 migration first and ask again with that name among the satisfied ones.

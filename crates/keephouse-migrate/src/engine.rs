@@ -136,7 +136,11 @@ impl Engine {
     /// When the servers cannot be asked. What forbids the run is in [`Plan::refusals`] instead.
     pub async fn plan(&self, set: &Set, request: &Request) -> Result<Plan> {
         let history = Ledger::new(self.cluster.clone()).read().await?;
-        self.plan_with(set, request, &history, true).await
+        let mut plan = self.plan_with(set, request, &history, true).await?;
+        if plan.direction == Direction::Up {
+            plan.refusals.extend(self.emptied(set, |id| id).await?);
+        }
+        Ok(plan)
     }
 
     /// With `search`, the rows are searched for values that do not fit a new type. That takes a while, so

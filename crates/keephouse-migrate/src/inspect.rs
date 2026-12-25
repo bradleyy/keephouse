@@ -111,6 +111,20 @@ impl Engine {
             let message = "there is not an address for every host, so this does not compare them";
             (self.listener)(&Event::Warning { message: message.into() });
         }
+        match self.emptied(set, |id| id).await {
+            Ok(emptied) => findings.extend(emptied.map(|refusal| Finding {
+                check: format!("migrations/{}", refusal.rule),
+                severity: Severity::Critical,
+                subject: self.cluster.database.clone(),
+                message: refusal.reason,
+                evidence: Vec::new(),
+                fix: refusal.fix,
+            })),
+            Err(error) => unchecked.push(Unchecked {
+                subject: format!("whether `{}` was deleted and created again", self.cluster.database),
+                reason: brief(error),
+            }),
+        }
         findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
         Ok(CheckReport { format: FORMAT, findings, unchecked })
     }

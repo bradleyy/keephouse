@@ -34,12 +34,14 @@ pub mod report;
 use std::collections::BTreeSet;
 
 use futures_util::future::join_all;
+use keephouse_core::sql::literal;
 use keephouse_core::{Error, Refusal, Result};
 use tokio::time::Instant;
 
-use crate::cluster::Target;
+use crate::cluster::{self, Target};
 use crate::engine::{Engine, Listener, Options};
 use crate::files::Set;
+use crate::history::{History, Past};
 use crate::ledger::Ledger;
 use crate::route::Route;
 use book::{Book, Waiting};
@@ -175,14 +177,49 @@ impl CatchUp {
 }
 
 impl Engine {
-    /// Whether the migrations should have left a table in their database, as the ledger has it.
+    /// Why nobody should build on the ledger: somebody has deleted the database and created it again, or its tables. The
+    /// ledger is in another database and still says that everything is applied, so a run would find nothing to do.
+    /// `name` turns the id of a migration into the one that people know.
     ///
     /// # Errors
     /// When no server can read the ledger.
-    pub async fn expects_tables(&self, set: &Set) -> Result<bool> {
-        let (records, _) = Ledger::new(self.cluster.clone()).entries().await?;
+    pub async fn emptied(&self, set: &Set, name: impl Fn(&str) -> &str) -> Result<Option<Refusal>> {
         let database = &self.cluster.database;
-        Ok(Book::read(records, set, database)?.expects_tables(database))
+        let look = cluster::Look::default().param("database", literal(database)).select(
+            "SELECT 'tables', '', toJSONString(toUInt32(count())) FROM system.tables WHERE database = {database:String}",
+        );
+        // What is wrong with a host that does not answer is said elsewhere.
+        let sights = self.cluster.everywhere(&look).await;
+        let counts = sights.iter().flatten().filter_map(|sight| sight.json::<u32>("tables").ok()).flatten();
+        if counts.map(|(_, tables)| tables).max() != Some(0) {
+            return Ok(None);
+        }
+        let (records, (last, _)) = Ledger::new(self.cluster.clone()).entries().await?;
+        let mut applied = History::fold(records.clone(), last)?.migrations;
+        applied.retain(|_, past| past.open.is_empty() && past.applied.is_some());
+        // Who has said that a migration is applied needs no table. Others need not leave one behind either, so what they
+        // should have left decides.
+        let is_by_word = |past: &Past| past.applied.as_ref().is_some_and(|applied| applied.by_word);
+        if applied.values().all(is_by_word) || !Book::read(records, set, database)?.expects_tables(database) {
+            return Ok(None);
+        }
+        // In the order in which they can go. One of an application may have several names in the ledger.
+        let others = applied.keys().filter(|id| set.find(id).is_none());
+        let known = set.migrations.iter().map(|m| &m.id).filter(|id| applied.contains_key(*id));
+        let mut names: Vec<&str> = Vec::new();
+        for id in known.chain(others).rev().map(|id| name(id)) {
+            if !names.contains(&id) {
+                names.push(id);
+            }
+        }
+        let many = if names.len() == 1 { "1 migration is".into() } else { format!("{} migrations are", names.len()) };
+        let reason = format!(
+            "{many} applied to the database `{database}`, and it has no table: it was deleted and created again, or its \
+             tables were"
+        );
+        let commands: Vec<String> = names.iter().map(|id| format!("`kh migrate settle {id} --not-run`")).collect();
+        let fix = format!("If `{database}` is the right one, say so with {}", commands.join(", "));
+        Ok(Some(Refusal::new("database-emptied", reason).with_fix(fix)))
     }
 }
 
