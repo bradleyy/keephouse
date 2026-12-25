@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 
 use super::keeper::Ensemble;
 use super::replicas::takes_inserts;
-use crate::common::{HIDES_TABLES, Recent, loaded};
+use crate::common::{HIDES_TABLES, Recent, loaded, shell};
 use crate::gaps::shows_all_rows;
 use crate::{Gaps, ask_each};
 
@@ -357,11 +357,6 @@ pub(super) fn array(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().map(|item| literal(&item)).collect::<Vec<_>>().join(","))
 }
 
-/// Text as one word for the shell.
-pub(super) fn shell(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 pub(super) fn is_loopback(address: &str) -> bool {
     address.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
 }
@@ -391,11 +386,6 @@ mod tests {
         assert_eq!(operation.kind.as_deref(), Some("restart"));
         assert_eq!(operation.about, "`restart:s1r2:0193` from ops-1:77, which is running and at step `stop`");
         assert_eq!(running(61), None);
-    }
-
-    #[test]
-    fn text_stays_one_word_in_the_shell() {
-        assert_eq!(shell("it's $(here)"), r"'it'\''s $(here)'");
     }
 
     #[tokio::test]

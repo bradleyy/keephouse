@@ -8,9 +8,10 @@ use keephouse_core::{Error, Node, Phase, Result};
 use keephouse_server::system::ClusterMember;
 use serde::Deserialize;
 
-use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback, shell};
+use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback};
 use super::replicas::SEPARATE_TWINS;
 use super::{Seen, ago, finding, names};
+use crate::common::shell;
 use crate::gaps::shows_all_rows;
 
 pub(super) async fn macros(look: &Look<'_>) -> Seen {

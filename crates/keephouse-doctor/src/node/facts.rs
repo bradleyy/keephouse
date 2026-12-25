@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::Gaps;
-use crate::common::{HIDES_TABLES, Recent, finding, loaded};
+use crate::common::{HIDES_TABLES, Recent, finding, loaded, shell};
 use crate::gaps::shows_all_rows;
 
 /// The start of a script that needs the server's process: sets `pid`, or leaves it empty. The server's
@@ -148,9 +148,9 @@ impl At<'_> {
     /// Run a script and read the lines it prints: a key, then values, all separated by tabs. Values that
     /// are not there have an empty text. Give `args` as `$1`, `$2` and so on.
     pub async fn facts(&self, label: &str, body: &str, args: &[&str]) -> Result<Facts> {
-        let args: Vec<_> = args.iter().map(|arg| format!(" '{}'", arg.replace('\'', r"'\''"))).collect();
+        let args: Vec<_> = args.iter().map(|arg| shell(arg)).collect();
         // The last line proves that the output is whole.
-        let body = format!("export LC_ALL=C\nset --{}\n{body}\nprintf 'end\\n'\n", args.concat());
+        let body = format!("export LC_ALL=C\nset -- {}\n{body}\nprintf 'end\\n'\n", args.join(" "));
         let output = self.cx.exec.run(self.node, &Script::new(label, body)).await?;
         let fail = |status: String, stderr: String| Error::Exec { node: self.node.name.clone(), status, stderr };
         if output.truncated {

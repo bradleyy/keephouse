@@ -33,6 +33,11 @@ pub(crate) fn ago(secs: u64) -> String {
     }
 }
 
+/// Text as one word for the shell.
+pub(crate) fn shell(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// Why lists of tables are not complete when [`system::sees_every_table`] says no.
 pub(crate) const HIDES_TABLES: &str = "the ClickHouse user that kh uses may not see every table; run GRANT SHOW ON *.* TO that \
     user, and drop row policies on system tables that apply to it";
@@ -85,6 +90,11 @@ mod tests {
     #[test]
     fn durations_read_well() {
         assert_eq!([ago(119), ago(120), ago(7200), ago(172_800)], ["119 s", "2 min", "2 h", "2 days"]);
+    }
+
+    #[test]
+    fn text_stays_one_word_in_the_shell() {
+        assert_eq!(shell("it's $(here)"), r"'it'\''s $(here)'");
     }
 
     #[tokio::test(start_paused = true)]
