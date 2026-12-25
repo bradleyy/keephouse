@@ -213,16 +213,7 @@ async fn a_missing_right_is_named() {
     if scene.ask(hidden).await == [1, 1] {
         let check = scene.engine().await.check(&scene.set()).await.unwrap();
         let unchecked: Vec<&str> = check.unchecked.iter().map(|u| u.subject.as_str()).collect();
-        assert_eq!(
-            unchecked,
-            [
-                "rights.t on ch1:9000",
-                "rights.t on ch2:9000",
-                "rights.w on ch1:9000",
-                "rights.w on ch2:9000",
-                "differences between the hosts"
-            ]
-        );
+        assert_eq!(unchecked, ["differences between the hosts"]);
         let refused = scene.engine().await.plan(&scene.set(), &Request::default()).await.unwrap().refusals;
         assert_eq!(refused[0].rule, "cannot-see-definition", "{refused:?}");
     }

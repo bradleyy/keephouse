@@ -189,7 +189,7 @@ fn a_moved_partition_is_no_small_change() {
     }
     let moved = |bytes| {
         let mut estimate = Estimate::default();
-        room(&name(), &table(), &Work::Partition, bytes, Some(1), &mut estimate);
+        room(&name(), &table(), &Work::Partition, bytes, &mut estimate);
         (estimate.cost.bytes, estimate.cost.needs_free, estimate.cost.free, estimate.notes.concat())
     };
     // The free space of the disks together says nothing about the one it moves to.
@@ -243,13 +243,13 @@ fn an_error_about_rows_does_not_show_them() {
 fn room_and_waiting_are_told() {
     let look = |table: &Table| {
         let mut estimate = Estimate::default();
-        room(&name(), table, &Work::Everything, Work::Everything.bytes(table), Some(100), &mut estimate);
+        room(&name(), table, &Work::Everything, Work::Everything.bytes(table), &mut estimate);
         estimate
     };
     let well = look(&table());
     assert_eq!(rules(&well), [""; 0]);
     assert_eq!(well.notes.len(), 1);
-    assert_eq!((well.cost.bytes, well.cost.needs_free, well.cost.seconds), (Some(1000), Some(1000), Some(10)));
+    assert_eq!((well.cost.bytes, well.cost.needs_free), (Some(1000), Some(1000)));
 
     assert_eq!(rules(&look(&Table { free: Some(549), ..table() })), ["disk-space"]);
     let tight = look(&Table { free: Some(551), merging: 2048, unfinished: 2, ..table() });
@@ -261,7 +261,7 @@ fn room_and_waiting_are_told() {
     }
 
     let mut nothing = Estimate::default();
-    room(&name(), &Table { free: Some(0), ..table() }, &Work::Nothing, Some(0), None, &mut nothing);
+    room(&name(), &Table { free: Some(0), ..table() }, &Work::Nothing, Some(0), &mut nothing);
     assert!(nothing.refusals.is_empty() && nothing.notes.is_empty());
 }
 

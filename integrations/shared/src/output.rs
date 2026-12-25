@@ -298,10 +298,9 @@ fn work(step: &PlannedStep) -> String {
         Rewrites::Table => parts.push("rewrites the table".to_owned()),
         Rewrites::Unknown => parts.push("nobody can say what it rewrites".to_owned()),
     }
-    if let (false, Some(Cost { rows, bytes, seconds, .. })) = (parts.is_empty(), &step.cost) {
+    if let (false, Some(Cost { rows, bytes, .. })) = (parts.is_empty(), &step.cost) {
         parts.extend(rows.map(|rows| format!("{rows} rows")));
         parts.extend(bytes.map(size));
-        parts.extend(seconds.map(|seconds| format!("about {seconds} s")));
     }
     if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) }
 }

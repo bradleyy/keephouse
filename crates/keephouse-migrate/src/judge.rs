@@ -430,31 +430,19 @@ impl Case<'_> {
         }
     }
 
-    /// For what no table shows: the probe, the reply and the query log. A probe can be true for other
-    /// reasons, so it counts only as long as neither the reply nor the log says otherwise.
+    /// For what no table shows: the reply and the query log.
     fn by_evidence(&self, hosts: &[&Facts], reply: &Reply) -> Effect {
-        let probes: Vec<&Result<bool, String>> = hosts.iter().filter_map(|f| f.probe.as_ref()).collect();
-        let doubt = probes.iter().find_map(|probe| match probe {
-            Ok(true) => None,
-            Ok(false) => Some("the server took it, but the probe says no".to_owned()),
-            Err(why) => Some(format!("the probe cannot be asked: {why}")),
-        });
-        let sure = !probes.is_empty() && doubt.is_none();
-        let done = |how| match &doubt {
-            None => Effect::Yes(if sure { How::Probe } else { how }),
-            Some(why) => Effect::Wait { why: why.clone(), working: false },
-        };
         let problem = match reply {
             // A `Replicated` database says yes before the other hosts have run it.
             Reply::Yes if hosts.iter().any(|f| f.behind) => {
                 let why = "a host has not carried out everything in the log of its database".into();
                 return Effect::Wait { why, working: true };
             }
-            Reply::Yes => return done(How::Reply),
+            Reply::Yes => return Effect::Yes(How::Reply),
             Reply::No(problem) => Some(problem.clone()),
             Reply::None => None,
         };
-        if self.harmless && !sure {
+        if self.harmless {
             return Effect::No(problem);
         }
         let because = problem.as_ref().map(|p| format!(". The server said: {}", p.message)).unwrap_or_default();
@@ -464,14 +452,7 @@ impl Case<'_> {
             return Effect::Trace;
         }
         match trace.flatten().max().unwrap_or(Trace::Unknown) {
-            Trace::Finished => done(How::Log),
-            Trace::Unknown if sure && problem.is_none() => Effect::Yes(How::Probe),
-            _ if self.harmless => Effect::No(problem),
-            // The probe said no before the statement was sent, and one host cannot be asked.
-            Trace::NotStarted if sure && problem.is_none() && self.away().is_some() => Effect::Yes(How::Probe),
-            Trace::NotStarted if sure && problem.is_none() => {
-                Effect::Unclear(unknown("the probe says yes, but no server has seen the statement"))
-            }
+            Trace::Finished => Effect::Yes(How::Log),
             Trace::NotStarted => Effect::No(problem),
             Trace::Stopped => Effect::Unclear(unknown(&format!(
                 "the statement began and did not end well, so a part of it may have taken effect{because}"
@@ -485,8 +466,8 @@ impl Case<'_> {
 
 fn unknown(message: &str) -> Problem {
     Problem::new("outcome-unknown", message).with_fix(
-        "Look at the data, then say with `kh migrate settle` whether the step is done. Putting `-- idempotent` or a \
-         `-- probe:` above such a statement helps keephouse to decide",
+        "Look at the data, then say with `kh migrate settle` whether the step is done. If running it twice does \
+         no harm, put `-- idempotent` above it",
     )
 }
 
@@ -707,46 +688,24 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_decides_only_what_nothing_else_does() {
-        let action = Action::Insert { table: Some(name("a")) };
-        let judge = |probe: bool, trace: Trace, reply| {
-            let now = [Trace::NotStarted, trace];
-            let now = now.map(|trace| Ok(Facts { probe: Some(Ok(probe)), trace: Some(trace), ..Facts::default() }));
-            judge(&action, &Route::Once, &Facts::default(), now, reply)
-        };
-        let done = Verdict::Done { how: How::Probe, unchecked: vec![] };
-        assert_eq!(judge(true, Trace::Finished, Reply::None), done);
-        assert_eq!(judge(true, Trace::Unknown, Reply::None), done);
-        assert!(matches!(judge(true, Trace::Stopped, Reply::None), Verdict::Unclear(_)));
-        assert!(matches!(judge(true, Trace::NotStarted, Reply::None), Verdict::Unclear(_)));
-        // The server's error is heard.
-        assert!(matches!(judge(true, Trace::NotStarted, no()), Verdict::NotRun(Some(_))));
-        assert!(matches!(judge(true, Trace::Stopped, no()), Verdict::Unclear(_)));
-        assert!(matches!(judge(false, Trace::Finished, Reply::None), Verdict::Wait { working: false, .. }));
-    }
-
-    #[test]
     fn a_host_that_is_left_behind_may_have_run_it() {
         let mut away = host(1, 1);
         away.left_behind = true;
         let hosts = [away, host(2, 1)];
-        let trace = |probe| Facts { trace: Some(Trace::NotStarted), probe, ..Facts::default() };
-        let judge = |action: &Action, route: &Route, probe, sent_anywhere, harmless: bool| {
-            let now = [Err("left behind".into()), Ok(trace(probe))];
+        let judge = |action: &Action, route: &Route, sent_anywhere, harmless: bool| {
+            let now = [Err("left behind".into()), Ok(Facts { trace: Some(Trace::NotStarted), ..Facts::default() })];
             let more = More { sent_anywhere, harmless: Some(harmless), ..More::default() };
             judge_hosts(action, route, &Facts::default(), (&hosts, &now), Reply::None, more)
         };
         let insert = Action::Insert { table: Some(name("a")) };
-        assert!(matches!(judge(&insert, &Route::Once, None, true, false), Verdict::Unclear(_)));
-        assert_eq!(judge(&insert, &Route::Once, None, true, true), Verdict::NotRun(None));
+        assert!(matches!(judge(&insert, &Route::Once, true, false), Verdict::Unclear(_)));
+        assert_eq!(judge(&insert, &Route::Once, true, true), Verdict::NotRun(None));
         // This run sent it, and not to that host.
-        assert_eq!(judge(&insert, &Route::Once, None, false, false), Verdict::NotRun(None));
-        let done = |how| Verdict::Done { how, unchecked: vec!["ch1:9000".into()] };
-        assert_eq!(judge(&insert, &Route::Once, Some(Ok(true)), true, false), done(How::Probe));
+        assert_eq!(judge(&insert, &Route::Once, false, false), Verdict::NotRun(None));
         // The host that was to do it for its shard.
         let part = Action::Run { table: Some(name("a")), reach: Reach::Parts, harmless: false, known: true };
         let route = Route::Hosts { hosts: vec!["ch1:9000".into()] };
-        assert!(matches!(judge(&part, &route, None, true, false), Verdict::Unclear(_)));
+        assert!(matches!(judge(&part, &route, true, false), Verdict::Unclear(_)));
     }
 
     #[test]

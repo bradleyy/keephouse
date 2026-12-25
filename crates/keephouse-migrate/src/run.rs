@@ -249,11 +249,6 @@ impl Run<'_> {
         if already {
             return self.done(id, &step.fingerprint, How::Already, self.left_behind()).await;
         }
-        if let Some(probe) = &step.probe
-            && let Err(refusal) = probe_says_no(self.cluster(), probe).await
-        {
-            return Err(self.fail(id, refusal.into()).await);
-        }
         let shape = shape(self.cluster(), step, &action, facts.iter().flatten().next()).await;
         let route = match route(&action, shape, hosts) {
             Ok(route) => route,
@@ -465,9 +460,6 @@ impl Run<'_> {
                 facts.fill(Err(format!("the queue of ON CLUSTER cannot be read: {}", brief(error))));
                 BTreeMap::new()
             });
-            if let Some(probe) = &sent.step.probe {
-                self.ask_probe(probe, &mut facts).await;
-            }
             for (facts, trace) in facts.iter_mut().zip(traces.iter().flatten()) {
                 if let Ok(facts) = facts {
                     facts.trace = Some(*trace);
@@ -548,15 +540,6 @@ impl Run<'_> {
 
     async fn facts(&self, action: &Action, tag: Option<&str>) -> Vec<Result<Facts, String>> {
         read(self.cluster(), action, tag).await
-    }
-
-    async fn ask_probe(&self, probe: &str, facts: &mut [Result<Facts, String>]) {
-        let look = facts::look_at_probe(probe, self.cluster());
-        for (facts, sight) in facts.iter_mut().zip(self.cluster().everywhere(&look).await) {
-            if let Ok(facts) = facts {
-                facts.probe = Some(sight.map(|s| facts::probed(&s)));
-            }
-        }
     }
 
     /// What the query logs say. A host that cannot say counts as unknown.
@@ -680,28 +663,6 @@ pub(crate) async fn shape(cluster: &Cluster, step: &Step, action: &Action, live:
         _ => false,
     };
     Shape { in_keeper, ..shape }
-}
-
-/// Make sure that a probe can show something: before the statement ran, it has to say no.
-pub(crate) async fn probe_says_no(cluster: &Cluster, probe: &str) -> Result<(), Refusal> {
-    let look = facts::look_at_probe(probe, cluster);
-    for (host, sight) in cluster.hosts.iter().zip(cluster.everywhere(&look).await).filter(|(h, _)| !h.left_behind) {
-        match sight {
-            Ok(sight) if facts::probed(&sight) => {
-                let reason =
-                    format!("the probe says yes on {} before the statement ran, so it shows nothing", label(host));
-                return Err(Refusal::new("probe-already-true", reason).with_fix(
-                    "Write one that is true only when every row has arrived, for example by comparing counts",
-                ));
-            }
-            Ok(_) => {}
-            Err(why) => {
-                let reason = format!("the probe cannot be asked on {}: {why}", label(host));
-                return Err(Refusal::new("probe-fails", reason).with_fix("Correct it, or remove it"));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn refused(code: i32, message: &str) -> Problem {

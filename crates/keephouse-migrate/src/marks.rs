@@ -1,15 +1,12 @@
-//! The comments that mean something: `-- requires:`, `-- probe:`, `-- idempotent`, `-- rebuild` and
-//! `-- down`.
+//! The comments that mean something: `-- requires:`, `-- idempotent`, `-- rebuild` and `-- down`.
 //!
-//! A comment that looks like a mark but is not one is an error. If it were ignored, a file would run
-//! too early, or its `down` part would run with the rest. For that reason no comment may begin with the
-//! word `down`, whatever stands around it, unless it is the mark.
+//! One that is written wrong is an error. If a missed `-- down` were ignored, the part that undoes the migration
+//! would run with the rest. So no other comment may begin with the word `down`, whatever stands around it.
 
 /// What a comment asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mark {
     Requires(Vec<String>),
-    Probe(String),
     Idempotent,
     Rebuild,
     Down,
@@ -52,68 +49,19 @@ pub(crate) fn read(comment: &str) -> Result<Option<Mark>, String> {
                 return Err("write `-- requires: name`, with a colon, or begin the comment with another word".into());
             }
         },
-        "require" | "needs" | "after" | "dependency" | "dependencies" | "depends" if value.is_some() => {
-            return Err("write `-- requires: name`".into());
-        }
-        "depends_on" | "depends-on" => return Err("write `-- requires: name`".into()),
-        "probe" => match value {
-            Some(sql) if !sql.is_empty() => Mark::Probe(sql.trim_end_matches(';').trim().to_owned()),
-            _ => return Err("write `-- probe: SELECT ...`, on one line".into()),
-        },
         // What follows the colon is the reason, for whoever reads the file.
         "idempotent" if rest.is_empty() || value.is_some() => Mark::Idempotent,
         "idempotent" => return Err("write `-- idempotent`, or `-- idempotent: why it is`".into()),
         "rebuild" if rest.is_empty() => Mark::Rebuild,
         "rebuild" if value.is_some() => return Err("write `-- rebuild` and nothing after it".into()),
         "down" if ends => Mark::Down,
-        "up" if ends => {
-            return Err("there is no `-- up` mark: everything above `-- down` runs. Remove this line".into());
-        }
         _ if is_undo(&first) && second.is_empty() => return Err("write `-- down`".into()),
-        "goose" | "migrate" | "micrate" | "dbmate" if is_direction(value.unwrap_or(rest)) => {
-            return Err("this mark belongs to another migration tool. The part that undoes a migration follows \
-                        `-- down`, and nothing marks the other part"
-                .into());
-        }
-        _ if value.is_some() && (word.starts_with("requir") || distance(&word, "requires") <= 2) => {
-            return Err("write `-- requires: name`".into());
-        }
-        _ if names_another_tool(comment) => {
-            return Err("this names a migration of the application, and only `-- requires: name` waits for one. \
-                        Write that, or word the comment without the colon"
-                .into());
-        }
         _ => return Ok(None),
     };
     if inside.is_none() {
         return Err("a mark has to stand in a `--` comment".into());
     }
     Ok(Some(mark))
-}
-
-/// Whether a word begins with the sign of another tool's migration, as in `cot:shop:m_0001_initial`.
-fn names_another_tool(comment: &str) -> bool {
-    comment
-        .split(|c: char| c.is_whitespace() || "(,;`'\"".contains(c))
-        .any(|word| ["cot:", "rustango:"].iter().any(|tool| word.to_ascii_lowercase().starts_with(tool)))
-}
-
-/// How many letters have to be added, removed or replaced to make one word of the other.
-fn distance(a: &str, b: &str) -> usize {
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.bytes().enumerate() {
-        let mut corner = std::mem::replace(&mut row[0], i + 1);
-        for (j, y) in b.bytes().enumerate() {
-            let next = (corner + usize::from(x != y)).min(row[j] + 1).min(row[j + 1] + 1);
-            corner = std::mem::replace(&mut row[j + 1], next);
-        }
-    }
-    row[b.len()]
-}
-
-fn is_direction(text: &str) -> bool {
-    let word = text.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
-    ["up", "down", "statementbegin", "statementend", "no"].iter().any(|w| word.eq_ignore_ascii_case(w))
 }
 
 #[cfg(test)]
@@ -127,7 +75,6 @@ mod tests {
             ("-- requires: 0001_a", names(&["0001_a"])),
             ("--requires:shop/0001_a", names(&["shop/0001_a"])),
             ("-- Requires : cot:shop:0002_b, 0001_a", names(&["cot:shop:0002_b", "0001_a"])),
-            ("-- probe: SELECT 1;", Some(Mark::Probe("SELECT 1".into()))),
             ("-- idempotent", Some(Mark::Idempotent)),
             ("-- idempotent: the table is emptied first", Some(Mark::Idempotent)),
             ("-- rebuild", Some(Mark::Rebuild)),
@@ -152,28 +99,14 @@ mod tests {
     #[test]
     fn a_near_miss_is_an_error() {
         for text in [
-            "-- require: 0001_a",
             "-- requires 0001_a",
             "-- requires:",
             "-- requires: a b",
-            "-- requries: 0001_a",
-            "-- requiers: 0001_a",
-            "-- required: 0001_a",
-            "-- requirement: 0001_a",
-            "-- cot: shop:m_0001_initial",
-            "-- cot:shop:m_0001_initial",
-            "-- needs cot:shop:m_0001_initial",
-            "-- run after (cot:shop:0001_initial)",
-            "-- depends_on: 0001_a",
-            "-- depends-on 0001_a",
             "/* requires: 0001_a */",
             "# requires: 0001_a",
-            "-- probe SELECT 1",
-            "-- probe:",
             "-- idempotent insert",
             "/* idempotent */",
             "-- rebuild: t",
-            "-- up",
             "-- rollback",
             "-- down migration",
             "-- down ----",
@@ -190,7 +123,6 @@ mod tests {
             "/* down */",
             "-- migrate:down",
             "-- +goose Down",
-            "-- +goose StatementBegin",
         ] {
             assert!(read(text).is_err(), "{text}: {:?}", read(text));
         }

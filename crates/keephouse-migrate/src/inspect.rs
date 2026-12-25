@@ -1,6 +1,6 @@
 //! What was applied, and whether the servers still have it. Changes nothing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use keephouse_core::check::{Finding, Severity};
@@ -8,14 +8,14 @@ use keephouse_core::sql::literal;
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Result};
 
-use crate::action::{Action, Name, Thing, is_access};
+use crate::action::is_access;
 use crate::catchup::CatchUp;
-use crate::catchup::report::{Comparison, Gap, What};
+use crate::catchup::report::Comparison;
 use crate::cluster::Look;
 use crate::cost::rows_problem;
 use crate::engine::{Engine, missed};
-use crate::files::{Direction, Set};
-use crate::history::{Attempt, History, Past};
+use crate::files::{Direction, Set, Step};
+use crate::history::{Attempt, Past};
 use crate::ledger::Ledger;
 use crate::planning::has_changed;
 use crate::rebuild;
@@ -63,10 +63,8 @@ impl Engine {
         })
     }
 
-    /// Compare the servers with what the applied migrations gave them, and with each other.
-    ///
-    /// With a connection to every host this has the findings of [`CatchUp::compare`] too, which knows why a host is
-    /// different and whether `kh migrate repair` can help.
+    /// The state of the migrations, the mutations that fail in their databases, and with a connection to every host the
+    /// findings of [`CatchUp::compare`].
     ///
     /// # Errors
     /// When no server answers. A host that does not is in [`CheckReport::unchecked`].
@@ -75,14 +73,11 @@ impl Engine {
         let mut findings: Vec<Finding> = status.migrations.iter().filter_map(about).collect();
         let history = Ledger::new(self.cluster.clone()).read().await?;
         let mut unchecked = status.unchecked;
-        let objects = expected(set, &history, &self.cluster.database);
-        let mut on_hosts = Vec::new();
-        if !objects.is_empty() {
-            on_hosts = self.compare(&objects, &mut unchecked).await;
-        }
         findings.extend(rebuild::held_back(&self.cluster, set, &history).await);
         let applied = set.migrations.iter().filter(|m| history.is_applied(&m.id));
-        if applied.flat_map(|m| &m.up).any(|step| is_access(&step.sql)) {
+        let steps: Vec<&Step> = applied.flat_map(|m| &m.up).collect();
+        findings.extend(self.failing_mutations(&steps, &mut unchecked).await);
+        if steps.iter().any(|step| is_access(&step.sql)) {
             let subject = "roles, policies, quotas, profiles and grants".into();
             let reason = "the migrations make some, and a check does not compare them between the hosts".into();
             unchecked.push(Unchecked { subject, reason });
@@ -90,7 +85,6 @@ impl Engine {
         if self.cluster.is_direct() {
             match self.compare_hosts(set).await {
                 Ok(comparison) => {
-                    on_hosts.retain(|found| !found.is_explained(&comparison));
                     findings.extend(comparison.findings());
                     // One that did not answer or that nobody asked has said so. Any other can have several reasons, one
                     // for each table, and that something is outstanding from before is only one of them.
@@ -118,7 +112,6 @@ impl Engine {
                            steps that a host has missed";
             (self.listener)(&Event::Warning { message: message.into() });
         }
-        findings.extend(on_hosts.into_iter().map(|found| found.finding));
         findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
         Ok(CheckReport { format: FORMAT, findings, unchecked })
     }
@@ -136,135 +129,37 @@ impl Engine {
         })
     }
 
-    async fn compare(&self, objects: &BTreeSet<Object>, unchecked: &mut Vec<Unchecked>) -> Vec<OnHosts> {
-        let array =
-            |names: BTreeSet<String>| format!("[{}]", names.iter().map(|n| literal(n)).collect::<Vec<_>>().join(", "));
-        let names = |thing: Thing| objects.iter().filter(move |o| o.thing == thing).map(|o| &o.name);
-        let texts = |thing: Thing| array(names(thing).map(ToString::to_string).collect());
-        let of = "has({databases:Array(String)}, database) AND has({names:Array(String)}, concat(database, '.',";
+    /// Also those that no migration made: whoever runs migrations from an application has no `kh doctor`.
+    async fn failing_mutations(&self, steps: &[&Step], unchecked: &mut Vec<Unchecked>) -> Vec<Finding> {
+        let database = |step: &&Step| {
+            step.action.clone().within(&self.cluster.database).object()?.database.as_deref().map(literal)
+        };
+        let databases: BTreeSet<String> = steps.iter().filter_map(database).collect();
         let look = Look::default()
-            .param("databases", array(names(Thing::Table).filter_map(|n| n.database.clone()).collect()))
-            .param("names", texts(Thing::Table))
-            .param("own_databases", texts(Thing::Database))
-            .param("functions", texts(Thing::Function))
-            .select(format!(
-                "SELECT 'table', concat(database, '.', name), \
-                 if(create_table_query = '', '', lower(hex(sipHash128(create_table_query)))) \
-                 FROM system.tables WHERE {of} name))"
-            ))
+            .param("databases", format!("[{}]", databases.into_iter().collect::<Vec<_>>().join(", ")))
             .select(
-                "SELECT 'database', name, lower(hex(sipHash128(engine_full))) FROM system.databases \
-                 WHERE has({own_databases:Array(String)}, name)",
-            )
-            .select(
-                "SELECT 'function', name, lower(hex(sipHash128(create_query))) FROM system.functions \
-                 WHERE origin = 'SQLUserDefined' AND has({functions:Array(String)}, name)",
-            )
-            .select(format!(
-                "SELECT 'path', concat(database, '.', table), zookeeper_path FROM system.replicas WHERE {of} table))"
-            ))
-            .select(format!(
                 "SELECT 'failing', concat(database, '.', table), toJSONString((mutation_id, latest_fail_reason)) \
-                 FROM system.mutations WHERE NOT is_done AND latest_fail_reason != '' AND {of} table))"
-            ));
-        let sights = self.cluster.everywhere(&look).await;
-        let mut hosts = Vec::new();
-        for (host, sight) in self.cluster.hosts.iter().zip(&sights) {
-            match sight {
-                Ok(sight) => hosts.push((host, sight)),
-                Err(_) if unchecked.iter().any(|known| known.subject == label(host)) => {}
-                Err(reason) => unchecked.push(Unchecked { subject: label(host), reason: reason.clone() }),
-            }
-        }
+                 FROM system.mutations WHERE NOT is_done AND latest_fail_reason != '' \
+                 AND has({databases:Array(String)}, database) ORDER BY mutation_id LIMIT 1 BY database, table",
+            );
         let mut findings = Vec::new();
-        for object in objects {
-            let name = object.name.to_string();
-            let kind = object.thing.as_str();
-            let shown = if object.thing == Thing::Table { name.clone() } else { format!("the {kind} {name}") };
-            let value = |sight: &crate::cluster::Sight, kind: &str| {
-                sight.of(kind).find(|(n, _)| *n == name).map(|(_, value)| value.to_owned())
-            };
-            let mut find = |check: &str, hosts: Vec<String>, message: String, evidence: Vec<String>, fix: &str| {
-                let finding = Finding {
-                    check: format!("migrations/{check}"),
+        for (host, sight) in self.cluster.hosts.iter().zip(self.cluster.everywhere(&look).await) {
+            let host = label(host);
+            match sight.and_then(|sight| sight.json::<(String, String)>("failing").map_err(brief)) {
+                Ok(failing) => findings.extend(failing.into_iter().map(|(table, (id, reason))| Finding {
+                    check: "migrations/mutation-failing".into(),
                     severity: Severity::Critical,
-                    subject: name.clone(),
-                    message,
-                    evidence,
-                    fix: Some(fix.to_owned()),
-                };
-                findings.push(OnHosts { finding, hosts });
-            };
-            let without: Vec<String> =
-                hosts.iter().filter(|(_, s)| value(s, kind).is_none()).map(|(h, _)| label(h)).collect();
-            if !without.is_empty() {
-                let message = format!("{shown} is missing on {}", without.join(", "));
-                let fix = "Bring the hosts up to date: `kh migrate repair`";
-                find("object-missing", without, message, vec![], fix);
-            }
-            let mut definitions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut paths: BTreeMap<u32, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-            for (host, sight) in &hosts {
-                let definition = value(sight, kind);
-                if definition.as_deref() == Some("") {
-                    let reason = "the user may not see how it is defined. GRANT SHOW COLUMNS ON *.* to it".into();
-                    unchecked.push(Unchecked { subject: format!("{name} on {}", label(host)), reason });
-                } else if let Some(definition) = definition {
-                    definitions.entry(definition).or_default().push(label(host));
-                }
-                if object.thing != Thing::Table {
-                    continue;
-                }
-                if let Some(path) = value(sight, "path") {
-                    paths.entry(host.shard).or_default().entry(path).or_default().push(label(host));
-                }
-                if let Some(failing) = value(sight, "failing") {
+                    message: format!("a mutation of {table} fails on {host}, and later ones wait for it"),
+                    subject: table,
                     // The server quotes the value that it fails on, which is nobody's business.
-                    let (id, reason): (String, String) = serde_json::from_str(&failing).unwrap_or_default();
-                    let evidence = format!("mutation {id}: {}", rows_problem(None, &reason).message);
-                    let message = format!("a mutation of {name} fails on {}, and later ones wait for it", label(host));
-                    let fix = "Repair the rows it fails on, or stop it with KILL MUTATION";
-                    find("mutation-failing", vec![label(host)], message, vec![evidence], fix);
-                }
-            }
-            if definitions.len() > 1 {
-                let on = definitions.values().flatten().cloned().collect();
-                let groups: Vec<String> = definitions.into_values().map(|h| h.join(", ")).collect();
-                let message = format!("{shown} is not defined the same on every host");
-                let fix = "Compare what SHOW CREATE says on these hosts";
-                find("definition-differs", on, message, groups, fix);
-            }
-            for (shard, paths) in paths.into_iter().filter(|(_, paths)| paths.len() > 1) {
-                let on = paths.values().flatten().cloned().collect();
-                let evidence = paths.into_iter().map(|(path, h)| format!("{}: {path}", h.join(", "))).collect();
-                let message = format!("the hosts of shard {shard} do not replicate {name} to each other");
-                let fix = "Make the table again on the host whose path is wrong";
-                find("split-replica", on, message, evidence, fix);
+                    evidence: vec![format!("mutation {id}: {}", rows_problem(None, &reason).message)],
+                    fix: Some("Repair the rows it fails on, or stop it with KILL MUTATION".into()),
+                })),
+                Err(_) if unchecked.iter().any(|known| known.subject == host) => {}
+                Err(reason) => unchecked.push(Unchecked { subject: host, reason }),
             }
         }
         findings
-    }
-}
-
-/// A finding of the first look, and the hosts that it is about.
-struct OnHosts {
-    finding: Finding,
-    hosts: Vec<String>,
-}
-
-impl OnHosts {
-    /// Whether the comparison of the hosts says the same. It knows more about it.
-    fn is_explained(&self, comparison: &Comparison) -> bool {
-        let explains = |gap: &&Gap| {
-            let is_this = !matches!(gap.what, What::Rows | What::Unseen);
-            is_this && gap.object == self.finding.subject && self.hosts.contains(&gap.host)
-        };
-        let explained: BTreeSet<&str> = comparison.gaps.iter().filter(explains).map(|gap| gap.host.as_str()).collect();
-        match self.finding.check.as_str() {
-            "migrations/object-missing" => explained.len() == self.hosts.len(),
-            "migrations/definition-differs" | "migrations/split-replica" => !explained.is_empty(),
-            _ => false,
-        }
     }
 }
 
@@ -331,91 +226,4 @@ fn about(status: &MigrationStatus) -> Option<Finding> {
         evidence: problem.into_iter().collect(),
         fix: Some(fix.into()),
     })
-}
-
-/// Something that the applied migrations left behind.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Object {
-    thing: Thing,
-    name: Name,
-}
-
-fn expected(set: &Set, history: &History, database: &str) -> BTreeSet<Object> {
-    let mut objects = BTreeSet::new();
-    let applied = set.migrations.iter().filter(|m| history.is_applied(&m.id));
-    for step in applied.flat_map(|m| &m.up) {
-        match step.action.clone().within(database) {
-            Action::Create { thing, name, .. } | Action::Replace { thing, name, .. } => {
-                objects.insert(Object { thing, name });
-            }
-            Action::Drop { thing, name, .. } => {
-                if thing == Thing::Database {
-                    objects.retain(|o| o.name.database.as_ref() != Some(&name.name));
-                }
-                objects.remove(&Object { thing, name });
-            }
-            Action::Rename { thing, from, to } => {
-                if thing == Thing::Database {
-                    objects = objects.into_iter().map(|o| o.moved(&from.name, &to.name)).collect();
-                }
-                if objects.remove(&Object { thing, name: from }) {
-                    objects.insert(Object { thing, name: to });
-                }
-            }
-            _ => {}
-        }
-    }
-    objects
-}
-
-impl Object {
-    /// Where a table is after its database has another name.
-    fn moved(mut self, from: &str, to: &str) -> Self {
-        if self.name.database.as_deref() == Some(from) {
-            self.name.database = Some(to.to_owned());
-        }
-        self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catchup::report::{Cause, Remedy};
-
-    #[test]
-    fn a_comparison_of_the_hosts_knows_more() {
-        let found = |check: &str, subject: &str, hosts: &[&str]| OnHosts {
-            finding: Finding {
-                check: format!("migrations/{check}"),
-                severity: Severity::Critical,
-                subject: subject.into(),
-                message: "m".into(),
-                evidence: vec![],
-                fix: None,
-            },
-            hosts: hosts.iter().map(ToString::to_string).collect(),
-        };
-        let gap = |host: &str, what| Gap {
-            host: host.into(),
-            object: "d.t".into(),
-            what,
-            cause: Cause::Joined,
-            message: "m".into(),
-            remedy: Remedy::Person { advice: "a".into() },
-        };
-        let says = |gaps: Vec<Gap>, found: OnHosts| {
-            let (cluster, database) = (None, "d".into());
-            let comparison =
-                Comparison { format: FORMAT, cluster, database, compared: vec![], gaps, outstanding: vec![] };
-            found.is_explained(&comparison)
-        };
-        let missing = || vec![gap("ch1", What::Missing)];
-        assert!(says(missing(), found("object-missing", "d.t", &["ch1"])));
-        assert!(!says(missing(), found("object-missing", "d.u", &["ch1"])));
-        assert!(!says(missing(), found("object-missing", "d.t", &["ch1", "ch2"])), "ch2 lacks it too");
-        assert!(!says(missing(), found("mutation-failing", "d.t", &["ch1"])));
-        assert!(says(vec![gap("ch2", What::Differs)], found("definition-differs", "d.t", &["ch1", "ch2"])));
-        assert!(!says(vec![gap("ch2", What::Rows)], found("definition-differs", "d.t", &["ch1", "ch2"])));
-    }
 }

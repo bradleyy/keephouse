@@ -304,10 +304,17 @@ impl Ledger {
         })
     }
 
-    /// Everything that was recorded for this database, and the hosts that could not be asked.
+    /// Everything that was recorded for this database.
     pub async fn read(&self) -> Result<History> {
+        let (entries, (last, age)) = self.entries().await?;
+        let silent = Duration::from_millis(age.try_into().unwrap_or(0));
+        Ok(History { silent, ..History::fold(entries, last)? })
+    }
+
+    /// The records, with the number of the newest one that any host has, and its age.
+    pub async fn entries(&self) -> Result<(Vec<Entry>, (u64, i64))> {
         if matches!(self.table().await?, Table::Missing) {
-            return Ok(History::default());
+            return Ok((Vec::new(), (0, 0)));
         }
         let look = Look::default()
             .select(
@@ -320,7 +327,6 @@ impl Ledger {
             )
             .param("scope", &self.cluster.database);
         let mut entries = Vec::new();
-        // The newest record that any host has, and its age.
         let mut newest = (0, i64::MAX);
         for sight in answered(self.cluster.everywhere(&look).await)? {
             for (run, (seq, epoch, at, detail)) in sight.json::<(u64, u64, i64, String)>("entry")? {
@@ -332,8 +338,7 @@ impl Ledger {
                 }
             }
         }
-        let silent = Duration::from_millis(newest.1.try_into().unwrap_or(0));
-        Ok(History { silent, ..History::fold(entries, newest.0)? })
+        Ok((entries, newest))
     }
 
     /// Take the number `seq` for this record, or say who has it.

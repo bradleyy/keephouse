@@ -23,7 +23,7 @@ use crate::planning::{Request, Selection, select};
 use crate::preflight::preflight;
 use crate::report::{Event, FORMAT, How, Plan, PlannedMigration, PlannedStep, Problem, Undo};
 use crate::route::{Route, Shape, label, route};
-use crate::run::{Halt, Run, is_at_rest, probe_says_no, read, shape, text};
+use crate::run::{Halt, Run, is_at_rest, read, shape, text};
 use crate::{cost, rebuild};
 
 /// Receives the events of a run, in order.
@@ -248,10 +248,6 @@ impl Engine {
         } else if !unsettled && !touched.any(&action) {
             // What an earlier step of this plan works on will look different by then.
             refusals.extend(preflight(&action, &self.cluster.hosts, &facts).err().unwrap_or_default());
-            // Before anything ran. Earlier steps may bring what the probe asks for.
-            if let Some(probe) = step.probe.as_ref().filter(|_| touched.0.is_empty()) {
-                refusals.extend(probe_says_no(&self.cluster, probe).await.err());
-            }
         }
         let takes_view = matches!(action, Action::Drop { .. } | Action::Replace { .. });
         if takes_view && facts.iter().flatten().any(|f| f.has_inner) {
@@ -298,7 +294,7 @@ impl Engine {
             let note = "The database hands this to its shards, and might do so twice if a host dies at that moment";
             planned.notes.push(note.into());
         }
-        if matches!(action, Action::Insert { .. } | Action::Run { .. }) && step.probe.is_none() {
+        if matches!(action, Action::Insert { .. } | Action::Run { .. }) {
             planned.notes.push("Its effect cannot be seen, so the server's word is all there is".into());
         }
         touched.add(&action, shape);

@@ -250,11 +250,8 @@ impl Run {
                 return Ok(None);
             }
         }
-        // Migrations need not leave a table behind, so what they should have left decides. The second one is that of a
-        // comparison of the hosts, which the engine makes where it can reach each by itself.
-        let checks = ["migrations/object-missing", "migrations/host-lacks-object"];
-        let report = engine.check(&self.set).await?;
-        let is_missing = report.findings.iter().any(|finding| checks.contains(&finding.check.as_str()));
+        // Migrations need not leave a table behind, so what they should have left decides.
+        let is_missing = engine.expects_tables(&self.set).await?;
         Ok(is_missing.then(|| emptied(&self.settings.database, &applied, self.out.tenant.as_deref())))
     }
 

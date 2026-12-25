@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Scene, Wire, rules};
 use keephouse_core::Error;
@@ -218,6 +218,16 @@ async fn a_failed_mutation_is_explained_and_can_be_settled() {
         scene.ask("SELECT toString(groupArray(s)) FROM (SELECT s FROM t ORDER BY id)").await,
         vec![json!("['13','1']"); 2]
     );
+
+    // One that no migration made.
+    scene
+        .run(1, "ALTER TABLE t UPDATE s = toString(toUInt64(concat('x', s))) WHERE 1 SETTINGS mutations_sync = 0")
+        .await;
+    let engine = scene.engine().await;
+    let start = Instant::now();
+    while !engine.check(&scene.set()).await.unwrap().findings.iter().any(|f| f.check == "migrations/mutation-failing") {
+        assert!(start.elapsed() < Duration::from_secs(60), "it is not found");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -406,32 +416,6 @@ async fn others_can_see_a_migration_at_work() {
     assert_eq!(states, [("0001_t", State::Applied), ("0002_t", State::Partly)]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn probes_and_marks_decide_about_raw_statements() {
-    let scene = Scene::new("probes").await;
-    scene.file("0001_t.sql", &format!("{TABLE}-- probe: SELECT count() = 2 FROM {{database:Identifier}}.t\nINSERT INTO t VALUES (1, 'a'), (2, 'b');"));
-    let wire = Arc::new(Wire { lose_reply_of: Some("INSERT INTO t".to_owned()).into(), ..scene.wire() });
-    for target in [scene.target(wire.clone()), scene.balanced(wire.clone())] {
-        *wire.lose_reply_of.lock().unwrap() = Some("INSERT INTO t".into());
-        let engine = scene.engine_with(target, scene.options()).await;
-        engine.apply(&scene.set(), &Request::default(), None).await.unwrap();
-        assert!(scene.events.lock().unwrap().iter().any(|e| matches!(e, Event::StepFinished { how: How::Probe, .. })));
-        scene.events.lock().unwrap().clear();
-        scene.run(1, "DROP TABLE t ON CLUSTER main SYNC").await;
-        engine.forget().await.unwrap();
-    }
-    // The server says yes and the probe says no: that is not done.
-    scene.file(
-        "0001_t.sql",
-        &format!("{TABLE}-- probe: SELECT count() = 3 FROM t\nINSERT INTO t VALUES (1, 'a'), (2, 'b');"),
-    );
-    assert_eq!(rules(scene.apply().await.unwrap_err()), ["outcome-unknown"]);
-    scene.engine().await.settle(&scene.set(), "0001_t", Some(2), Ruling::Done).await.unwrap();
-    assert_eq!(scene.apply().await.unwrap(), ["0001_t"]);
-    assert_eq!(scene.ran("INSERT INTO t").await, 3);
-}
-
 /// What `kh migrate check` is for: somebody changed a server behind the ledger's back.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
@@ -472,17 +456,9 @@ async fn check_finds_what_differs() {
             "migrations/split-replica differs.t on ch2:9000"
         ]
     );
-    // With one address for both hosts nobody can ask each of them why.
+    // With one address for both hosts it compares nothing.
     let balanced = scene.engine_with(scene.balanced(Arc::new(scene.wire())), scene.options()).await;
-    assert_eq!(
-        checks(&balanced).await,
-        [
-            "migrations/definition-differs differs.t",
-            "migrations/definition-differs differs.w",
-            "migrations/object-missing differs.v",
-            "migrations/split-replica differs.t"
-        ]
-    );
+    assert_eq!(checks(&balanced).await, [""; 0]);
     scene.file("0002_v.sql", "CREATE VIEW v AS SELECT 1;");
     assert_eq!(scene.refusals().await, ["hosts-differ"]);
 }
@@ -507,7 +483,7 @@ async fn check_names_the_hosts_that_it_could_not_look_at() {
     let (all, one) = (|| scene.target(Arc::new(scene.wire())), || scene.balanced(Arc::new(scene.wire())));
     assert_eq!(ask(all()).await, (1, BTreeSet::new(), false));
     // It says that it looks for less.
-    assert_eq!(ask(one()).await, (1, BTreeSet::new(), true));
+    assert_eq!(ask(one()).await, (0, BTreeSet::new(), true));
     for host in [1, 2] {
         scene.root(host, "REVOKE SELECT ON system.mutations FROM no_right").await;
     }

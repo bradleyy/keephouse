@@ -86,22 +86,13 @@ async fn an_alter_that_was_never_sent_is_sent() {
 #[ignore = "needs Docker"]
 async fn an_insert_that_fails_half_way_is_not_done() {
     let scene = with_table(Scene::new("half_way").await).await;
-    // Old documentation had such a probe. The first rows make it say yes.
-    let probe = "-- probe: SELECT count() > 0 FROM {database:Identifier}.t\n";
-    scene.file("0002_i.sql", &format!("{probe}INSERT INTO t SELECT number, toString(throwIf(number = 2900000, 'bad row')) FROM numbers(3000000) SETTINGS max_threads = 1;"));
+    scene.file("0002_i.sql", "INSERT INTO t SELECT number, toString(throwIf(number = 2900000, 'bad row')) FROM numbers(3000000) SETTINGS max_threads = 1;");
     assert_eq!(scene.stopped_by().await, ["outcome-unknown"]);
     scene.sync("t").await;
     let rows = scene.ask("SELECT count() FROM t").await[0].as_u64().unwrap();
     assert!(rows > 0 && rows < 3_000_000, "{rows}");
     scene.engine().await.settle(&scene.set(), "0002_i", None, Ruling::NotRun).await.unwrap();
-    // Now it says yes before the statement ran.
-    assert_eq!(scene.refusals().await, ["probe-already-true"]);
-    assert_eq!(scene.stopped_by().await, ["probe-already-true"]);
-    scene.file(
-        "0002_i.sql",
-        "-- probe: SELECT count() > 0 FROM {database:Identifier}.nope\nINSERT INTO t VALUES (1, 'a');",
-    );
-    assert_eq!(scene.refusals().await, ["probe-fails"]);
+    assert!(scene.refusals().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -43,16 +43,6 @@ pub enum Thing {
     Function,
 }
 
-impl Thing {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Table => "table",
-            Self::Database => "database",
-            Self::Function => "function",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Part {
@@ -237,17 +227,16 @@ impl Action {
         }
     }
 
-    /// What a mark on this statement gets wrong.
-    pub(crate) fn wrong_mark(&self, idempotent: bool, probe: bool) -> Option<&'static str> {
-        const OWN: &str = "keephouse can see for itself whether this statement took effect. Remove the mark above it";
-        const TWICE: &str = "this statement may be run twice as it is. Remove `-- idempotent`";
-        let sees = !matches!(self, Self::Insert { .. } | Self::Run { .. });
-        if probe && sees {
-            Some(OWN)
-        } else if idempotent && (self.harmless() || matches!(self, Self::Exchange { .. } | Self::Rebuild { .. })) {
-            Some(if sees { OWN } else { TWICE })
-        } else {
-            None
+    /// Why `-- idempotent` says nothing new about this statement.
+    pub(crate) fn needless_mark(&self) -> Option<&'static str> {
+        match self {
+            Self::Run { harmless: true, .. } => {
+                Some("this statement may be run twice as it is. Remove `-- idempotent`")
+            }
+            Self::Run { .. } | Self::Insert { .. } | Self::Mutate { .. } | Self::Replace { holds_data: true, .. } => {
+                None
+            }
+            _ => Some("keephouse can see for itself whether this statement took effect. Remove the mark above it"),
         }
     }
 }
@@ -385,7 +374,7 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
                  name of the table"
                 .into())
         }
-        Kind::Select => Err("a SELECT changes nothing. To check a step, write it as `-- probe: SELECT ...`".into()),
+        Kind::Select => Err("a SELECT changes nothing".into()),
         Kind::Other => Ok(Meaning {
             action: Action::Run { table: None, reach: Reach::Once, harmless: false, known: false },
             rewrites: Rewrites::Unknown,

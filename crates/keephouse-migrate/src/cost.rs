@@ -7,8 +7,7 @@
 //!
 //! Rows, sizes and free space are what the servers say now. `bytes` and `needs_free` are estimates: they
 //! take the size that the data has today, and a new type may need more or less. ClickHouse also leaves
-//! out parts without a row to change, or that have the index already, and then writes less. `seconds`
-//! is an estimate from the speed of recent merges, so it is `None` on a server that merged little.
+//! out parts without a row to change, or that have the index already, and then writes less.
 
 mod convert;
 mod live;
@@ -107,7 +106,7 @@ pub(crate) async fn examine(
         Work::Partition => partition(cluster, name, step).await,
         _ => work.bytes(&table),
     };
-    room(name, &table, &work, bytes, live::speed(cluster).await, &mut estimate);
+    room(name, &table, &work, bytes, &mut estimate);
     if rebuilds {
         let other = recomputed(cluster, name, step, &table).await;
         if !other.is_empty() {
@@ -586,14 +585,13 @@ async fn partition(cluster: &Cluster, name: &Name, step: &Step) -> Option<u64> {
     sights.iter().flatten().flat_map(|sight| sight.of("moved")).filter_map(|(_, bytes)| bytes.parse().ok()).max()
 }
 
-/// How much is written, the room for it and what it waits for. `speed` is in bytes per second.
-fn room(name: &Name, table: &Table, work: &Work, bytes: Option<u64>, speed: Option<u64>, estimate: &mut Estimate) {
+/// How much is written, the room for it and what it waits for.
+fn room(name: &Name, table: &Table, work: &Work, bytes: Option<u64>, estimate: &mut Estimate) {
     let cost = &mut estimate.cost;
     cost.bytes = bytes;
     cost.free = table.free;
     if *work == Work::Nothing || table.parts == 0 {
         cost.needs_free = Some(0);
-        cost.seconds = Some(0);
         return;
     }
     if matches!(work, Work::Partition | Work::Unknown) {
@@ -611,7 +609,6 @@ fn room(name: &Name, table: &Table, work: &Work, bytes: Option<u64>, speed: Opti
     let reserved = table.largest_part + table.largest_part / 10;
     let needs = bytes.unwrap_or(0).max(reserved);
     cost.needs_free = Some(needs);
-    cost.seconds = bytes.zip(speed).map(|(bytes, speed)| bytes / speed.max(1));
     if let Some(free) = table.free {
         if free < reserved {
             let reason = format!(

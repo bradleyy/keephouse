@@ -72,13 +72,12 @@ fn work(step: &PlannedStep) -> Option<String> {
         Rewrites::Table => "Writes the whole table again",
         Rewrites::Unknown => return Some("Nobody can say how much of the table it writes again.".into()),
     };
-    let Some(Cost { rows, bytes, needs_free, free, seconds }) = &step.cost else {
+    let Some(Cost { rows, bytes, needs_free, free }) = &step.cost else {
         return Some(format!("{what}. How much that is depends on a step before it."));
     };
     let parts = [
         rows.map(|rows| format!("{rows} rows")),
         bytes.map(size),
-        seconds.map(|seconds| format!("about {seconds} s")),
         needs_free.map(|needs| {
             let has = free.map_or("nobody can say how much is".into(), |free| format!("has {}", size(free)));
             format!("needs {} free and {has}", size(needs))
