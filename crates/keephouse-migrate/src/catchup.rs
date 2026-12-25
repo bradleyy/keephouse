@@ -42,7 +42,7 @@ use crate::engine::{Engine, Listener, Options};
 use crate::files::Set;
 use crate::ledger::Ledger;
 use crate::route::Route;
-use book::{Book, Sort, Waiting};
+use book::{Book, Waiting};
 use crew::Crew;
 use examine::{Examined, Examiner, Open};
 use host::{Evidence, Hosts, View};
@@ -182,11 +182,7 @@ impl Engine {
     pub async fn expects_tables(&self, set: &Set) -> Result<bool> {
         let (records, _) = Ledger::new(self.cluster.clone()).entries().await?;
         let database = &self.cluster.database;
-        let book = Book::read(records, set, database)?;
-        Ok(book.items.iter().any(|(item, expect)| {
-            let is_open = expect.deeds.last().is_some_and(|deed| book.deeds[*deed].open);
-            expect.present && !is_open && item.sort == Sort::Table && item.name.database.as_ref() == Some(database)
-        }))
+        Ok(Book::read(records, set, database)?.expects_tables(database))
     }
 }
 

@@ -108,8 +108,7 @@ impl Engine {
                 }
             }
         } else {
-            let message = "there is not an address for every host, so this does not look for changes by hand and for \
-                           steps that a host has missed";
+            let message = "there is not an address for every host, so this does not compare them";
             (self.listener)(&Event::Warning { message: message.into() });
         }
         findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
@@ -134,7 +133,8 @@ impl Engine {
         let database = |step: &&Step| {
             step.action.clone().within(&self.cluster.database).object()?.database.as_deref().map(literal)
         };
-        let databases: BTreeSet<String> = steps.iter().filter_map(database).collect();
+        let mut databases = BTreeSet::from([literal(&self.cluster.database)]);
+        databases.extend(steps.iter().filter_map(database));
         let look = Look::default()
             .param("databases", format!("[{}]", databases.into_iter().collect::<Vec<_>>().join(", ")))
             .select(

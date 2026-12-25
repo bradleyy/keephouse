@@ -297,8 +297,8 @@ GRANT SELECT ON system.* TO migrator;
 ```
 
 `repair` needs to see everything, because it must not take what is hidden for missing. It refuses with 65 and names what
-it lacks. `check` still compares what it can see then, but exits with 1. The last of these is needed only after a machine
-was replaced:
+it lacks. `check` then does not compare the servers, says so and exits with 1. The last of these is needed only after a
+machine was replaced:
 
 ```sql
 GRANT SHOW DATABASES, SHOW TABLES, SHOW DICTIONARIES, SHOW COLUMNS ON *.* TO migrator;
