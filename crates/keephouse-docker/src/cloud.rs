@@ -66,12 +66,8 @@ impl Cloud for Docker {
         image::with_version(&one(like).await?.config.image, version).await.map(Some)
     }
 
-    /// The new node still boots, and takes commands only after [`Cloud::wait_ready`]. It is not in traffic:
-    /// [`Cloud::attach_traffic`] does that. The name in its tag
-    /// `keephouse:host` leads to it at once when no other node has that name, and otherwise only after
-    /// [`Cloud::point_name`].
-    ///
-    /// The image has to be a node image, from [`LocalCluster::node_image`](crate::LocalCluster::node_image).
+    /// The image has to be from [`LocalCluster::node_image`](crate::LocalCluster::node_image). The name in the tag
+    /// `keephouse:host` leads to the new node at once when no other node has it.
     async fn launch(&self, request: &LaunchRequest) -> Result<Node> {
         machine::launch(request).await
     }

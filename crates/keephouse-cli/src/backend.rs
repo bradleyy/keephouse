@@ -168,9 +168,8 @@ pub struct Prepared {
     pub plan: Plan,
     /// Its lease is the lock only when it comes from [`Backend::begin`].
     pub cx: OpCx,
-    /// The one node the change is about. Its name is what the operator types to agree to a step that cannot be
-    /// undone; without a node it is the cluster's name, or the database's for a migration. A node that is removed after
-    /// the provider has forgotten its machine is not here, and goes by the name that the operator gave.
+    /// The one node the change is about, whose name the operator types to agree to what cannot be undone. Without one
+    /// it is the name of the cluster, or of the database. A node to remove whose machine is forgotten is not here.
     pub node: Option<Node>,
     /// An earlier run of this operation did not finish, and this one goes on from there.
     pub resumed: bool,
@@ -201,18 +200,14 @@ fn as_text<S: Serializer>(version: &Version, serializer: S) -> std::result::Resu
 /// The operations behind the commands. Tests put prepared answers in their place.
 #[async_trait]
 pub trait Backend: Send + Sync {
-    /// Look at the cluster and plan `change`, to show it. Must not change anything and must not take the lock: the
-    /// operator may read the plan for an hour, or want nothing but the plan.
+    /// Plan `change`, to show it. Changes nothing and takes no lock: the operator may read the plan for an hour.
     async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared>;
 
-    /// Take the lock, then look at the cluster and plan `change` again, once the operator has agreed to `shown`. The
-    /// shell runs the new plan if that is the same, and otherwise refuses. `shown` holds what a second look would settle
-    /// in another way, such as a name that is a moment.
+    /// Take the lock and plan `change` again, once the operator has agreed to `shown`, which settles what a second look
+    /// would decide in another way, such as a name that is a moment. The shell refuses a plan that is another one now.
     ///
-    /// The shell gives the lock back with `cx.lease.release()`, unless a step may still be running on its node. When this
-    /// fails after it took the lock, it has to give it back itself. After a Ctrl-C the shell sets `live.stop` and waits
-    /// for the answer, so whoever waits for the lock here should look at that flag. The lease of a migration takes its
-    /// lock when the first step starts, and the engine compares its plan with the files once more then.
+    /// The shell releases the lock. When this fails, it has to do that itself, and while it waits it has to look at
+    /// `live.stop`. The lease of a migration takes its lock when the first step starts.
     async fn begin(&self, target: &Target, change: &Change, shown: &Prepared, live: Live) -> Result<Prepared>;
 
     async fn status(&self, target: &Target) -> Result<doctor::ClusterStatus>;
@@ -230,10 +225,8 @@ pub trait Backend: Send + Sync {
         depth: backup::Depth,
     ) -> Result<backup::Report>;
 
-    /// What `goal` would run. A plan with refusals is an answer here, and an error of [`Backend::prepare`].
-    ///
-    /// Here and below a folder that is missing or empty is refused with the rule `no-files`: in a deployment it was
-    /// forgotten.
+    /// What `goal` would run. A plan with refusals is an answer here, and an error of [`Backend::prepare`]. A folder
+    /// without files is refused, here and below: in a deployment it was forgotten.
     async fn plan_migrations(&self, target: &Target, files: &Migrations, goal: &migrate::Goal)
     -> Result<migrate::Plan>;
 
