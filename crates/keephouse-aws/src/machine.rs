@@ -203,6 +203,11 @@ fn odd_tags(machine: &Machine, problems: &[String]) -> Refusal {
     ))
 }
 
+pub(crate) fn stop_protected(id: &NodeId) -> Refusal {
+    Refusal::new("stop-protection", format!("AWS protects machine {id} against being stopped"))
+        .with_fix("Turn off its stop protection")
+}
+
 impl Aws {
     /// Instances that match, page by page.
     pub(crate) async fn instances(&self, wanted: Filter) -> Result<Vec<Instance>> {
@@ -387,9 +392,7 @@ impl Aws {
             let sent = self.ec2.stop_instances().instance_ids(id.as_str()).send().await;
             if let Err(e) = sent {
                 if e.code() == Some("OperationNotPermitted") {
-                    let no =
-                        Refusal::new("stop-protection", format!("AWS protects machine {id} against being stopped"));
-                    return Err(no.with_fix("Turn off its stop protection").into());
+                    return Err(stop_protected(id).into());
                 }
                 // The request may have worked and its answer got lost.
                 if !matches!(state(&self.instance(id).await?), Some(NodeState::Stopping | NodeState::Stopped)) {
