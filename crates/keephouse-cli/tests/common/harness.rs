@@ -132,26 +132,6 @@ impl<'a> Kh<'a> {
     }
 
     pub async fn run(self, line: &str) -> Ran {
-        self.start(line).await.0
-    }
-
-    /// The same, and wait for what is printed after the end. On a stopped clock the time that a command gives its last
-    /// words is over at once.
-    pub async fn run_to_the_last_word(self, line: &str) -> Ran {
-        let (ran, streams, folder) = self.start(line).await;
-        let is_written = || streams.iter().all(|stream| Arc::strong_count(&stream.text) == 1);
-        for _ in 0..10_000 {
-            if is_written() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(is_written(), "still printing");
-        let [out, err] = streams.map(|stream| stream.text().replace(&folder, "/work"));
-        Ran { out, err, ..ran }
-    }
-
-    async fn start(self, line: &str) -> (Ran, [Stream; 2], String) {
         let folder = tempfile::tempdir().unwrap();
         let config = "[clusters.prod]\nprovider = \"aws\"\nclickhouse_cluster = \"main\"\n";
         std::fs::write(folder.path().join("kh.toml"), format!("{config}{}", self.config)).unwrap();
@@ -172,7 +152,7 @@ impl<'a> Kh<'a> {
         let code = within(self.patience, run(args, shell)).await;
         let folder = folder.path().to_str().unwrap().to_owned();
         let words = |stream: &Stream| stream.text().replace(&folder, "/work");
-        (Ran { code, out: words(&out), err: words(&err) }, [out, err], folder)
+        Ran { code, out: words(&out), err: words(&err) }
     }
 }
 

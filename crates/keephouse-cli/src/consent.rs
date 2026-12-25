@@ -30,6 +30,7 @@ pub enum Question {
 }
 
 const RULE: &str = "not-confirmed";
+const NOBODY: &str = "nobody can be asked here: the input or output is not a terminal, or --json is set";
 
 /// # Errors
 /// When the flags do not agree to the plan and nobody can be asked.
@@ -39,30 +40,28 @@ pub fn decide(preview: &Preview, given: &Given, can_ask: bool) -> Result<Decisio
         return Err(Refusal::new(RULE, format!("--confirm says `{name}`, but this plan is about `{subject}`"))
             .with_fix("Check that this is the plan you meant"));
     }
-    let agreed = match preview.danger() {
-        Danger::None => true,
-        Danger::Reversible | Danger::Disruptive => given.yes,
-        Danger::Destructive => given.yes && given.confirm.is_some(),
-    };
-    if agreed {
-        return Ok(Decision::Go);
-    }
-    let destructive = preview.danger() == Danger::Destructive;
     let why = preview.no_way_back.unwrap_or("a step cannot be undone");
-    if can_ask {
-        return Ok(Decision::Ask(if destructive {
-            Question::Name { name: subject.to_owned(), why }
-        } else {
-            Question::Yes
-        }));
+    match preview.danger() {
+        Danger::None => Ok(Decision::Go),
+        Danger::Reversible | Danger::Disruptive => yes(given.yes, can_ask),
+        Danger::Destructive if given.yes && given.confirm.is_some() => Ok(Decision::Go),
+        Danger::Destructive if can_ask => Ok(Decision::Ask(Question::Name { name: subject.to_owned(), why })),
+        Danger::Destructive => Err(Refusal::new(RULE, format!("{why}, and {NOBODY}"))
+            .with_fix(format!("Read the plan, then pass --yes --confirm {}", shell_word(subject)))),
     }
-    let nobody = "nobody can be asked here: the input or output is not a terminal, or --json is set";
-    Err(if destructive {
-        Refusal::new(RULE, format!("{why}, and {nobody}"))
-            .with_fix(format!("Read the plan, then pass --yes --confirm {}", shell_word(subject)))
-    } else {
-        Refusal::new(RULE, format!("this changes the cluster, and {nobody}")).with_fix("Read the plan, then pass --yes")
-    })
+}
+
+/// For what needs no more than a yes, which `given` is.
+///
+/// # Errors
+/// When nobody can be asked.
+pub fn yes(given: bool, can_ask: bool) -> Result<Decision, Refusal> {
+    match (given, can_ask) {
+        (true, _) => Ok(Decision::Go),
+        (false, true) => Ok(Decision::Ask(Question::Yes)),
+        (false, false) => Err(Refusal::new(RULE, format!("this changes the cluster, and {NOBODY}"))
+            .with_fix("Read what it does, then pass --yes")),
+    }
 }
 
 impl Question {

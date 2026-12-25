@@ -12,8 +12,8 @@ use common::{FakeBackend, comparison, gap, node, planned, plans};
 use harness::{Kh, SCREEN, Stream, keyboard};
 use keephouse_cli::backend::backup;
 use keephouse_cli::backend::doctor::{
-    Checked, ClusterStatus, Counts, Difference, DiskStatus, Health, KeeperHealth, KeeperStatus, Listed, NodeStatus,
-    Outcome, Probe, Problem, Report, ServerStatus, ShardStatus, Silenced, TableStatus, Unchecked,
+    Checked, ClusterStatus, Counts, Difference, DiskStatus, Health, KeeperHealth, KeeperStatus, NodeStatus, Outcome,
+    Probe, Problem, Report, ServerStatus, ShardStatus, Silenced, TableStatus, Unchecked,
 };
 use keephouse_cli::backend::migrate::{self, Cost, Remedy, Rewrites, State, Undo};
 use keephouse_cli::backend::{Details, local};
@@ -438,14 +438,13 @@ async fn doubt_is_not_health() {
 
 #[tokio::test]
 async fn the_checks_are_listed_without_a_cluster() {
-    let listed = Listed { id: "keeper/quorum".into(), about: "Keeper has a leader and a majority".into() };
-    let backend = FakeBackend { listed: vec![listed], ..FakeBackend::default() };
-    insta::assert_snapshot!(on_a_screen(&backend, "doctor --list").await.out, @"
-    CHECK          WHAT IT LOOKS FOR
-    keeper/quorum  Keeper has a leader and a majority
-    ");
+    let backend = FakeBackend::default();
+    let ran = Kh::new(&backend).run("doctor --list").await;
+    assert!(ran.code == ExitCode::Ok && ran.out.starts_with("CHECK "), "{}", ran.out);
     let json = Kh::new(&backend).run("doctor --list --json").await.out;
-    assert_eq!(json, "{\"checks\":[{\"id\":\"keeper/quorum\",\"about\":\"Keeper has a leader and a majority\"}]}\n");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let is_listed = |id| json["checks"].as_array().unwrap().iter().any(|c| c["id"] == id && c["about"].is_string());
+    assert!(is_listed("keeper/quorum") && is_listed("replication/lag"), "{json}");
     assert!(backend.asked.lock().unwrap().is_empty());
 }
 

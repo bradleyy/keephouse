@@ -569,16 +569,11 @@ Example:
         /// ClickHouse version, such as 26.8 or 26.8.74.6
         #[arg(long, value_parser = version)]
         version: Option<String>,
-        #[command(flatten)]
-        consent: Consent,
     },
 
     /// Destroy the local cluster and its data
-    #[command(after_help = "Example:\n  kh local down --yes --confirm local")]
-    Down {
-        #[command(flatten)]
-        consent: Consent,
-    },
+    #[command(after_help = "Example:\n  kh local down --yes")]
+    Down,
 
     /// Show the local cluster
     #[command(after_help = "\

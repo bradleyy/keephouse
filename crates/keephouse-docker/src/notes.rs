@@ -14,25 +14,6 @@ use crate::container::{BASE, Container, REQUEST, Seen, TOKEN, Tags, inspect, oth
 
 /// What the node was, as JSON.
 const NODE: &str = "keephouse.local/terminated";
-/// How it went.
-const END: &str = "keephouse.local/end";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum End {
-    /// Somebody had a permit to remove it, so nobody misses it.
-    Removed,
-    /// An accident.
-    Lost,
-}
-
-impl End {
-    fn word(self) -> &'static str {
-        match self {
-            Self::Removed => "removed",
-            Self::Lost => "lost",
-        }
-    }
-}
 
 pub(crate) struct Note {
     pub node: Node,
@@ -45,19 +26,14 @@ impl Note {
     pub fn is_recent(&self) -> bool {
         Timestamp::now().duration_since(self.at) < SignedDuration::from_hours(1)
     }
-
-    pub fn removed_after(&self, moment: Timestamp) -> bool {
-        self.at > moment && self.labels.get(END).is_some_and(|end| end == End::Removed.word())
-    }
 }
 
 /// Note what a machine was, right before it goes. If it stays after all, the note means nothing.
-pub(crate) async fn write(container: &Container, seen: &Seen, end: End) -> Result<()> {
+pub(crate) async fn write(container: &Container, seen: &Seen) -> Result<()> {
     let node = Node { state: NodeState::Terminated, address: None, data_disks: None, ..container.node(seen)? };
     let mut labels = vec![
         format!("{BASE}={}", container.base()),
         format!("{NODE}={}", serde_json::to_string(&node).map_err(other)?),
-        format!("{END}={}", end.word()),
     ];
     for key in [TOKEN, REQUEST] {
         labels.extend(container.config.labels.get(key).map(|value| format!("{key}={value}")));

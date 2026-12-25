@@ -40,6 +40,22 @@ impl Layout {
         servers: impl IntoIterator<Item = &'a Node>,
         keepers: &[Member],
     ) -> Result<Self> {
+        let place = |node: &'a Node| {
+            let shard = node.shard.as_deref().map(|shard| (shard, node.host.as_str()));
+            shard.ok_or_else(|| Error::Config(format!("node {} has no shard, so it cannot serve queries", node.id)))
+        };
+        Self::of_hosts(clickhouse_cluster, servers.into_iter().map(place).collect::<Result<Vec<_>>>()?, keepers)
+    }
+
+    /// The same for servers that are not there yet, each with its shard and its host.
+    ///
+    /// # Errors
+    /// As [`Layout::new`].
+    pub fn of_hosts<'a>(
+        clickhouse_cluster: &str,
+        servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        keepers: &[Member],
+    ) -> Result<Self> {
         plain("cluster name", clickhouse_cluster, "_-")?;
         if clickhouse_cluster.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
             // The name is an XML element.
@@ -47,11 +63,8 @@ impl Layout {
         }
         let mut shards: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut hosts = BTreeMap::new();
-        for node in servers {
-            let Some(shard) = node.shard.as_deref() else {
-                return Err(Error::Config(format!("node {} has no shard, so it cannot serve queries", node.id)));
-            };
-            let host = plain("host name", &node.host, "._-")?;
+        for (shard, host) in servers {
+            plain("host name", host, "._-")?;
             if hosts.insert(host, shard).is_some_and(|other| other != shard) {
                 return Err(Error::Config(format!("host {host} is in two shards")));
             }
@@ -141,6 +154,37 @@ impl Layout {
         text += "        </raft_configuration>\n    </keeper_server>\n</clickhouse>\n";
         NodeFile::config("/etc/clickhouse-keeper/keeper_config.d/zz-keephouse-members.xml", text)
     }
+
+    /// `{shard}`, `{replica}` and the other values of one server.
+    ///
+    /// # Errors
+    /// When a value cannot be used.
+    pub fn macros_file(&self, shard: &str, replica: &str, host: &str) -> Result<NodeFile> {
+        for (what, name) in [("shard", shard), ("replica", replica)] {
+            if name.contains(['/', '{', '}']) {
+                // Both become part of a path in Keeper, where a slash starts a new level, and ClickHouse looks for
+                // more macros inside of them. No replicated table could be used.
+                return Err(Error::Config(format!("the {what} name `{name}` must not contain `/`, `{{` or `}}`")));
+            }
+        }
+        let text = format!(
+            "<clickhouse>
+    <macros>
+        <cluster>{cluster}</cluster>
+        <shard>{shard}</shard>
+        <replica>{replica}</replica>
+    </macros>
+    <!-- Other replicas fetch parts from this name. It is stored in Keeper. -->
+    <interserver_http_host>{host}</interserver_http_host>
+</clickhouse>
+",
+            cluster = self.clickhouse_cluster,
+            shard = xml("shard", shard)?,
+            replica = xml("replica", replica)?,
+            host = plain("host name", host, "._-")?,
+        );
+        Ok(NodeFile::config("/etc/clickhouse-server/config.d/20-keephouse-node.xml", text))
+    }
 }
 
 /// Sorts names by their text, and the numbers in them by their value. The name itself decides between `1`
@@ -164,31 +208,4 @@ enum Part<'a> {
     /// How many digits, and the digits: a number may be too large for any integer type.
     Number(usize, &'a str),
     Text(&'a str),
-}
-
-/// `{shard}`, `{replica}` and the other values of one server.
-pub(crate) fn macros_file(cluster: &str, shard: &str, replica: &str, host: &str) -> Result<NodeFile> {
-    for (what, name) in [("shard", shard), ("replica", replica)] {
-        if name.contains(['/', '{', '}']) {
-            // Both become part of a path in Keeper, where a slash starts a new level, and ClickHouse looks for
-            // more macros inside of them. No replicated table could be used.
-            return Err(Error::Config(format!("the {what} name `{name}` must not contain `/`, `{{` or `}}`")));
-        }
-    }
-    let text = format!(
-        "<clickhouse>
-    <macros>
-        <cluster>{cluster}</cluster>
-        <shard>{shard}</shard>
-        <replica>{replica}</replica>
-    </macros>
-    <!-- Other replicas fetch parts from this name. It is stored in Keeper. -->
-    <interserver_http_host>{host}</interserver_http_host>
-</clickhouse>
-",
-        shard = xml("shard", shard)?,
-        replica = xml("replica", replica)?,
-        host = plain("host name", host, "._-")?,
-    );
-    Ok(NodeFile::config("/etc/clickhouse-server/config.d/20-keephouse-node.xml", text))
 }

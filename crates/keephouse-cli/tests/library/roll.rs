@@ -110,11 +110,7 @@ pub fn learn(sim: SimCluster) -> SimCluster {
         let note = script.body.split_whitespace().find(|word| word.starts_with("/run/keephouse/tried-")).unwrap();
         says(format!("sum\n{}", file(ask.machine(), note).unwrap_or_default()))
     });
-    // The fact `trial` is what the new version says against the configuration.
-    sim.on_script("start ClickHouse on a copy of the configuration", |ask, _| {
-        let verdict = fact(ask.machine(), "trial");
-        says(if verdict.is_empty() { "ready\n9\t\t0\n".into() } else { verdict })
-    });
+    sim.on_script("start ClickHouse on a copy of the configuration", |_, _| says("ready\n9\t\t0\n"));
     sim.on_script("look at a configuration file", |ask, script| {
         let found = named(ask, script);
         says(if found.is_empty() { "absent\n".into() } else { found })
@@ -131,11 +127,6 @@ pub fn learn(sim: SimCluster) -> SimCluster {
     sim.on_script("take a Keeper snapshot", |ask, _| {
         put(ask.machine_mut(), "snapshot", "fresh");
         says("")
-    });
-    // The fact `reload` is why the running server cannot load its files again.
-    sim.on_sql("SYSTEM RELOAD CONFIG", |ask, _| match fact(ask.machine(), "reload") {
-        error if error.is_empty() => Ok(Rows::default()),
-        error => Err(ask.sql_error(347, &error)),
     });
     sim.on_sql("SYSTEM SYNC REPLICA ... LIGHTWEIGHT", |_, _| Ok(Rows::default()));
     sim.on_sql("SELECT r.database AS database, r.view AS view, ...", |_, _| Ok(Rows::default()));

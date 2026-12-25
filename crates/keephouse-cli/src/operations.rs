@@ -1,24 +1,23 @@
 //! The backend of the `kh` program.
 
-use std::path::{Path, PathBuf};
-
 use async_trait::async_trait;
 use keephouse_core::Result;
 use keephouse_core::event::Silent;
 use keephouse_core::plan::StopFlag;
+use keephouse_docker::LocalCluster;
 
 use crate::backend::migrate::{CheckReport, Comparison, Goal, Plan, Status};
 use crate::backend::{
     Backend, BackupPlace, Change, Live, Made, Migrations, Prepared, Target, Verdict, Wish, backup, doctor, local,
 };
-use crate::local::Local;
 use crate::reach::Reach;
 use crate::{inspect, migrations, ops};
 
 /// Every operation.
 #[derive(Clone, Default)]
 pub struct Operations {
-    pub local: Local,
+    /// Stands at the front of the names of local clusters in Docker, in place of `kh-`. For tests.
+    pub prefix: Option<String>,
     /// Work on this cluster, and not on the one that the configuration leads to. For tests.
     pub reach: Option<Reach>,
 }
@@ -39,6 +38,14 @@ impl Operations {
         self.reach_database(target, files.database.as_deref()).await
     }
 
+    fn local(&self, target: &Target) -> Result<LocalCluster> {
+        let cluster = LocalCluster::new(target.cluster.as_str())?;
+        match &self.prefix {
+            Some(prefix) => cluster.with_prefix(prefix),
+            None => Ok(cluster),
+        }
+    }
+
     async fn migrate(&self, target: &Target, files: &Migrations, change: &Change, live: Live) -> Result<Prepared> {
         // Whether the files are good is found out before anything looks at the cluster. The same goes for the others.
         let set = migrations::read(files)?;
@@ -55,7 +62,6 @@ fn quietly() -> Live {
 impl Backend for Operations {
     async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared> {
         match change {
-            Change::LocalUp(_) | Change::LocalDown => self.local.prepare(target, change, live).await,
             Change::Migrate { files, .. } | Change::RepairHosts(files) => {
                 self.migrate(target, files, change, live).await
             }
@@ -65,7 +71,6 @@ impl Backend for Operations {
 
     async fn begin(&self, target: &Target, change: &Change, shown: &Prepared, live: Live) -> Result<Prepared> {
         match change {
-            Change::LocalUp(_) | Change::LocalDown => self.local.begin(target, change, shown, live).await,
             Change::Migrate { files, .. } | Change::RepairHosts(files) => {
                 self.migrate(target, files, change, live).await
             }
@@ -75,10 +80,6 @@ impl Backend for Operations {
 
     async fn status(&self, target: &Target) -> Result<doctor::ClusterStatus> {
         inspect::status(&self.reach(target).await?, target).await
-    }
-
-    fn checks(&self) -> Result<Vec<doctor::Listed>> {
-        Ok(inspect::checks())
     }
 
     async fn doctor(&self, target: &Target, wanted: &[String]) -> Result<doctor::Report> {
@@ -121,16 +122,22 @@ impl Backend for Operations {
         migrations::settle(&self.reach_for(target, files).await?, target, files, &set, verdict).await
     }
 
-    async fn new_migration(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        migrations::new(dir, name)
-    }
-
     async fn make_migration(&self, target: &Target, files: &Migrations, wish: &Wish) -> Result<Made> {
         let declared = migrations::declared(files, wish)?;
         migrations::make(&self.reach_for(target, files).await?, target, files, &declared, wish).await
     }
 
+    async fn local_up(&self, target: &Target, wanted: local::Wanted) -> Result<()> {
+        let cluster = self.local(target)?;
+        let (shape, version) = cluster.resolve(wanted).await?;
+        cluster.up(shape, &version).await.map(drop)
+    }
+
+    async fn local_down(&self, target: &Target) -> Result<()> {
+        self.local(target)?.down().await
+    }
+
     async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>> {
-        self.local.local_status(target).await
+        self.local(target)?.status().await
     }
 }

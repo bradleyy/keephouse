@@ -5,8 +5,7 @@ use keephouse_core::{Node, Refusal, Result};
 use serde::Serialize;
 
 use crate::backend::migrate::{Gap, Goal, Plan};
-use crate::backend::nodes::{NewRoles, Restart, Service};
-use crate::backend::{Change, Details, Prepared, Target};
+use crate::backend::{Change, Details, NewRoles, Prepared, Restart, Service, Target};
 
 /// A plan as it is shown, before anything ran.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -94,13 +93,10 @@ impl Preview {
         })
     }
 
-    /// Whether `prepared` is the plan that was shown. What is done by now does not count: consent covers a step that
-    /// has to run again, as [`Preview::danger`] says.
+    /// Whether `prepared` is the plan that was shown. What is done by now does not count.
     ///
-    /// When both go on where an earlier run stopped, or give it up, the provider may have shown only now what that run
-    /// did last. Then steps that it has done may be missing, the checks may be others, because they change nothing, a
-    /// machine that is gone is not described any more, and a title may say what is known now. Nothing may be there that
-    /// was not shown, and a step that destroys something needs the same words, which say what that is.
+    /// When both go on after an earlier run, the provider may show only now what that run did last. Then steps may be
+    /// missing and titles may differ, but no step that changes something may be new, and what destroys needs the same words.
     pub fn is_still(&self, prepared: &Prepared) -> bool {
         let about = |node: &Option<Node>| node.as_ref().map(|n| (n.id.clone(), n.name.clone()));
         let is_same = about(&self.node) == about(&prepared.node) && self.will_not == prepared.plan.will_not;
@@ -240,17 +236,6 @@ pub fn title(change: &Change) -> String {
         Change::RepairHosts(files) => {
             format!("bring hosts up to date with the migrations in {}", files.dir.display())
         }
-        Change::LocalUp(wanted) => {
-            let given = [
-                wanted.shards.map(|n| format!(" --shards {n}")),
-                wanted.replicas.map(|n| format!(" --replicas {n}")),
-                wanted.keepers.map(|n| format!(" --keepers {n}")),
-                wanted.version.as_ref().map(|v| format!(" --version {v}")),
-            ];
-            let given: String = given.into_iter().flatten().collect();
-            format!("start it in Docker{}{given}", if given.is_empty() { "" } else { " with" })
-        }
-        Change::LocalDown => "destroy it and its data in Docker".into(),
     }
 }
 

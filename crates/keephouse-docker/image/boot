@@ -1,13 +1,5 @@
 # The first program of a node: makes the machine ready and hands over to systemd.
 
-# A stop erases a local disk, as on EC2. Docker mounts an empty one at each start. Kiri keeps the one it has until the
-# volume is removed, so there this erases it.
-data=/var/lib/clickhouse
-if [ "$(findmnt -no FSTYPE "$data" | tail -n 1)" = tmpfs ] && ! find "$data" -mindepth 1 -delete; then
-  echo 'the local disk could not be erased, so this machine does not start' >&2
-  exit 1
-fi
-
 # systemd needs cgroups that it can write to. Docker gives them to a container that asks. Kiri knows the request and
 # still mounts them read-only, so there `kh` also lets this container mount. systemd and all it starts cannot get that
 # right back, and what `kh` runs in the node gives it up as well (src/exec.rs). A plain `docker exec` still has it.

@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -225,7 +224,6 @@ pub struct FakeBackend {
     pub details: Option<Details>,
     pub status: Option<doctor::ClusterStatus>,
     pub report: Option<doctor::Report>,
-    pub listed: Vec<doctor::Listed>,
     pub catalogue: Option<backup::Catalogue>,
     pub verified: Option<backup::Report>,
     pub plan: Option<migrate::Plan>,
@@ -234,7 +232,6 @@ pub struct FakeBackend {
     pub comparison: Option<migrate::Comparison>,
     /// What happens while the hosts are compared.
     pub comparing: Does,
-    pub new_file: Option<PathBuf>,
     pub made: Option<Made>,
     /// What making a migration still needs to know.
     pub question: Option<Refusal>,
@@ -298,10 +295,6 @@ impl FakeBackend {
     /// `what` is all that the shell passed on.
     async fn answer<T: Clone>(&self, target: &Target, what: impl Debug, value: Option<&T>) -> Result<T> {
         self.asked.lock().unwrap().push(format!("{}: {what:?}", target.cluster));
-        self.reply(value).await
-    }
-
-    async fn reply<T: Clone>(&self, value: Option<&T>) -> Result<T> {
         if self.hangs {
             std::future::pending::<()>().await;
         }
@@ -354,11 +347,9 @@ impl Backend for FakeBackend {
         prepared.cx.lease = Arc::new(SlowEnd { lease: prepared.cx.lease, does, stop });
         Ok(prepared)
     }
+
     async fn status(&self, target: &Target) -> Result<doctor::ClusterStatus> {
         self.answer(target, "status", self.status.as_ref()).await
-    }
-    fn checks(&self) -> Result<Vec<doctor::Listed>> {
-        Ok(self.listed.clone())
     }
     async fn doctor(&self, target: &Target, wanted: &[String]) -> Result<doctor::Report> {
         self.answer(target, ("doctor", wanted), self.report.as_ref()).await
@@ -397,16 +388,18 @@ impl Backend for FakeBackend {
     async fn settle_migration(&self, target: &Target, files: &Migrations, verdict: &Verdict) -> Result<()> {
         self.answer(target, ("settle", files, verdict), Some(&())).await
     }
-    async fn new_migration(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        self.asked.lock().unwrap().push(format!("no cluster: {:?}", ("new", dir, name)));
-        self.reply(self.new_file.as_ref()).await
-    }
     async fn make_migration(&self, target: &Target, files: &Migrations, wish: &Wish) -> Result<Made> {
         self.schema.lock().unwrap().clone_from(&wish.schema);
         if let Some(question) = &self.question {
             return Err(question.clone().into());
         }
         self.answer(target, ("make", files, wish), self.made.as_ref()).await
+    }
+    async fn local_up(&self, target: &Target, wanted: local::Wanted) -> Result<()> {
+        self.answer(target, ("local up", wanted), Some(&())).await
+    }
+    async fn local_down(&self, target: &Target) -> Result<()> {
+        self.answer(target, "local down", Some(&())).await
     }
     async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>> {
         self.answer(target, "local status", self.local.as_ref()).await

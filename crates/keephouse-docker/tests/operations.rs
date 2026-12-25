@@ -21,8 +21,8 @@ use keephouse_core::keeper::Keeper as _;
 use keephouse_core::lease::NoLease;
 use keephouse_core::plan::{OpCx, Plan, StopFlag};
 use keephouse_core::sql::Sql;
-use keephouse_core::{DiskKind, Node, NodeState, Result, Topology};
-use keephouse_docker::{CLICKHOUSE_CLUSTER, Docker, LocalCluster, LocalRole, Shape, user_data};
+use keephouse_core::{Node, NodeState, Result, Topology};
+use keephouse_docker::{CLICKHOUSE_CLUSTER, Docker, LocalCluster, Shape, user_data};
 use keephouse_keeper::KeeperClient;
 use keephouse_ops::begin::{Begun, MigrationLock, OperationId, begin};
 use keephouse_ops::observe::Service;
@@ -33,7 +33,7 @@ use keephouse_server::{Credentials, ExecSql};
 use killer::Killer;
 use tokio::task::LocalSet;
 
-const SHAPE: Shape = Shape { keepers: 1, shards: 1, replicas: 2, disks: DiskKind::Network };
+const SHAPE: Shape = Shape { keepers: 1, shards: 1, replicas: 2 };
 
 struct Loud(Instant);
 
@@ -137,8 +137,8 @@ async fn replace(cluster: &LocalCluster, topology: &Topology) {
     let server = sql(&node, "SELECT serverUUID()").await;
 
     let disk = node.data_disks.clone().unwrap().remove(0).id;
-    let user_data = |spec: &NodeSpec| Ok(first_boot(topology, spec).replacen("set -eu\n", SLOW_INSTALLATION, 1));
-    let setup = Setup { user_data: &user_data, settings: settings() };
+    let first_boot = |spec: &NodeSpec| Ok(user_data(spec)?.replacen("set -eu\n", SLOW_INSTALLATION, 1));
+    let setup = Setup { user_data: &first_boot, settings: settings() };
     let goes_on = Arc::new(AtomicBool::new(false));
     let cx = || {
         let events = Loud(Instant::now());
@@ -181,10 +181,13 @@ async fn replace(cluster: &LocalCluster, topology: &Topology) {
             Docker.run(&new, &Script::new("test", "touch /run/kh-local/go-on")).await.unwrap();
         });
     });
-    // The next step writes the lists of servers and Keeper nodes anew.
+    // The next step writes the lists of servers and Keeper nodes anew. Without this mark nobody could tell.
     let session = "SELECT client_id FROM system.zookeeper_connection";
     let (before, is_known) = tokio::sync::oneshot::channel();
     let peer = find(topology, "s1r2");
+    let list = "/etc/clickhouse-server/config.d/zz-keephouse-cluster.xml";
+    let mark = Script::new("test", format!("sed -i 's/Written by kh/Old/' {list}; grep Old {list}"));
+    assert!(Docker.run(&peer, &mark).await.unwrap().success());
     killer.after("terminate", async move { before.send(sql(&peer, session).await).unwrap() });
     killer.run(command).await.unwrap();
     killer.assert_killed_in(&[
@@ -213,7 +216,7 @@ async fn replace(cluster: &LocalCluster, topology: &Topology) {
     assert_eq!(sql(new, "SELECT id FROM only_here").await, "7");
     // For servers that were in the lists already that changes nothing.
     let peer = find(&after, "s1r2");
-    let look = Script::new("test", "grep 'Written by kh' /etc/clickhouse-server/config.d/zz-keephouse-cluster.xml");
+    let look = Script::new("test", format!("grep 'Written by kh' {list}"));
     assert!(Docker.run(&peer, &look).await.unwrap().success(), "the list was not written");
     sql(&peer, "SYSTEM RELOAD CONFIG").await;
     assert_eq!(sql(&peer, session).await, is_known.await.unwrap(), "the server opened a new session with Keeper");
@@ -237,11 +240,11 @@ async fn a_replacement_that_is_killed_again_and_again_keeps_the_disk_and_the_nam
     for version in ["26.3.84.3", "26.8.74.6", "26.12.5.12"] {
         let cluster = LocalCluster::new("operations").unwrap().with_prefix("kh-test-ops-").unwrap();
         cluster.down().await.unwrap();
-        let up = cluster.up(SHAPE, version).await.unwrap();
+        let topology = cluster.up(SHAPE, version).await.unwrap();
         // A task of its own, so that the cluster goes also when it fails.
         let work = {
             let cluster = cluster.clone();
-            async move { replace(&cluster, &up.topology).await }
+            async move { replace(&cluster, &topology).await }
         };
         let result = LocalSet::new().run_until(async { tokio::task::spawn_local(work).await }).await;
         cluster.down().await.unwrap();
@@ -266,7 +269,7 @@ async fn command(cluster: &LocalCluster, kind: &str, subject: &str, plan: impl A
     begun.execute(&plan).await.unwrap();
 }
 
-/// Local nodes have no secrets, and [`first_boot`] uses nothing of this.
+/// Local nodes have no secrets, and their user data uses nothing of this.
 fn settings() -> NewNodes {
     NewNodes {
         interserver_password: String::new(),
@@ -276,20 +279,9 @@ fn settings() -> NewNodes {
     }
 }
 
-fn first_boot(topology: &Topology, spec: &NodeSpec) -> String {
-    let role = match (&spec.server, spec.keeper_id) {
-        (Some(server), None) => LocalRole::Server { shard: server.shard.clone(), replica: server.replica.clone() },
-        (None, Some(id)) => LocalRole::Keeper { id },
-        both => panic!("no local node has {both:?}"),
-    };
-    user_data(topology, &role, &spec.host)
-}
-
 /// Like `kh local` does it.
 async fn replaced(cluster: &LocalCluster, name: &str) {
-    let topology = Docker.topology(cluster.name()).await.unwrap();
     command(cluster, replace::KIND, name, async |begun| {
-        let user_data = |spec: &NodeSpec| Ok(first_boot(&topology, spec));
         let setup = Setup { user_data: &user_data, settings: settings() };
         Ok(replace::plan(begun, RemovalPolicy::default(), &setup).await?.plan)
     })
@@ -297,9 +289,7 @@ async fn replaced(cluster: &LocalCluster, name: &str) {
 }
 
 async fn added(cluster: &LocalCluster, roles: NewRoles) {
-    let topology = Docker.topology(cluster.name()).await.unwrap();
     command(cluster, scale::ADD, &roles.subject(), async |begun| {
-        let user_data = |spec: &NodeSpec| Ok(first_boot(&topology, spec));
         let setup = Setup { user_data: &user_data, settings: settings() };
         scale::add(&begun.cx, &begun.topology, &begun.operation, &roles, &setup).await
     })
@@ -314,12 +304,12 @@ async fn after_an_upgrade_a_new_node_runs_what_its_peers_run() {
     let (old, new) = ("26.3.84.3", "26.8.74.6");
     let cluster = LocalCluster::new("upgraded").unwrap().with_prefix("kh-test-ops-").unwrap();
     cluster.down().await.unwrap();
-    let up = cluster.up(SHAPE, old).await.unwrap();
+    let topology = cluster.up(SHAPE, old).await.unwrap();
     // A task of its own, so that the cluster goes also when it fails.
     let work = {
         let cluster = cluster.clone();
         async move {
-            let before = find(&up.topology, "s1r1");
+            let before = find(&topology, "s1r1");
             let table = format!(
                 "CREATE TABLE t ON CLUSTER {CLICKHOUSE_CLUSTER} (id UInt64)
                  ENGINE = ReplicatedMergeTree('/t/{{shard}}', '{{replica}}') ORDER BY id"
