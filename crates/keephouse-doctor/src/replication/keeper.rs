@@ -473,10 +473,8 @@ pub(super) async fn reconfiguration(look: &Look<'_>) -> Seen {
 
 /// The merged configuration that Keeper and ClickHouse write for themselves.
 ///
-/// Keeper writes it into its storage folder when it starts and at every change after that, so that one counts. At the start
-/// it also writes one next to its configuration, if it may write there. That one says where the storage is, but may be old.
-/// Without it, only the main file can say so. Other files next to that one may name another folder, so the one that the
-/// package uses, /var/lib/clickhouse/coordination, is tried as well.
+/// The one in Keeper's storage folder is kept up to date. The one next to its configuration says where that folder is,
+/// but may be old or missing; then the main file says it, or it is the folder of the package.
 ///
 /// The files hold passwords, so only the parts with member names leave the node. Comments go first, because the
 /// packaged files have examples in them.

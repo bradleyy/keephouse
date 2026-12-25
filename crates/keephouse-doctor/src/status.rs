@@ -1,11 +1,10 @@
 //! What `kh status` shows: every node, shard and Keeper member as it is now.
 //!
-//! ClickHouse has several signs that look like health and are not. A node with an empty data directory
-//! and a node cut off from Keeper both answer `/ping`, and report no queue and no delay. The delay counts
-//! only inserted rows, so a replica that lacks a column or a replaced partition reports none either. So a
-//! replica counts as in sync only when it answers, may write, runs under a name of its own, was seen to
-//! hold every table its peers hold under the same Keeper path, has read the whole replication log, and
-//! can say how old its waiting work is.
+//! Several signs look like health and are not. A node with an empty data directory and one cut off from Keeper
+//! both answer `/ping`, with no queue and no delay, and the delay counts only inserted rows. So a replica counts
+//! as in sync only when it answers, may write, runs under a name of its own, was seen to hold every table its
+//! peers hold under the same Keeper path, has read the whole replication log, and can say how old its waiting
+//! work is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

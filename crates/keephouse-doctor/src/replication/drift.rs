@@ -1,8 +1,7 @@
 //! Definitions compared between nodes: tables, views, functions, and who may do what.
 //!
-//! Changed passwords stay unseen: ClickHouse does not show them, and asking for them would leave them in
-//! the logs of whatever carries the commands. Every user has one, so the check of users says so in its
-//! description. Of tables only a few do, and those are named.
+//! Changed passwords stay unseen: ClickHouse does not show them, and asking would leave them in the logs of whatever
+//! carries the commands. The check of users says so, and tables with one are named.
 
 use std::collections::{BTreeMap, BTreeSet};
 

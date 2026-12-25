@@ -14,11 +14,10 @@
 //!   check found on other nodes.
 //! - A check that looks twice, or otherwise takes long, calls [`Gaps::so_far`] in between. What it handed
 //!   over there is in the report even when its time runs out.
-//! - The report already limits every call. A node that keeps us waiting is asked once, not once per check,
-//!   and every check that turned to a node without an answer counts as incomplete even when it hides the
-//!   error. A check that takes the answer from another check must report the error itself: only the check
-//!   that asked is known to the report. Near the end of a check's time its calls fail at once, so that it
-//!   can still return what it has.
+//! - The report limits every call, and asks a node that keeps us waiting once, not once per check. A check that
+//!   turned to a node without an answer counts as incomplete even when it hides the error. One that takes the
+//!   answer from another check must report the error itself. Near the end of a check's time its calls fail at
+//!   once, so that it can still return what it has.
 //! - A row policy hides rows of a system table without an error. A check that asks `shows_all_tables` or `At::tables`
 //!   first is safe for the tables that every server has. Any other names the ones it reads to `shows_all_rows`.
 //! - An error is a gap, unless its code proves what the check looks for. `if let Ok(..)`, `.ok()` and `unwrap_or` on an
