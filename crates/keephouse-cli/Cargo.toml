@@ -1,0 +1,51 @@
+[package]
+name = "keephouse-cli"
+description = "kh: run ClickHouse clusters on EC2 and migrate their schemas."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "keephouse_cli"
+
+[[bin]]
+name = "kh"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+comfy-table.workspace = true
+console.workspace = true
+jiff.workspace = true
+keephouse-aws.workspace = true
+keephouse-bootstrap.workspace = true
+keephouse-core.workspace = true
+keephouse-docker.workspace = true
+keephouse-doctor.workspace = true
+keephouse-keeper.workspace = true
+keephouse-migrate.workspace = true
+keephouse-ops.workspace = true
+keephouse-server.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+insta.workspace = true
+keephouse-testkit.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

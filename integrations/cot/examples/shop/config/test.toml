@@ -1,0 +1,5 @@
+[database]
+url = "sqlite::memory:"
+
+[clickhouse]
+urls = ["http://localhost:8123"]

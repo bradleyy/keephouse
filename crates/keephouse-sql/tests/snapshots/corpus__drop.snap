@@ -1,0 +1,141 @@
+---
+source: crates/keephouse-sql/tests/corpus.rs
+expression: "report(&common::script(name))"
+---
+1:1 DROP TABLE t
+  Drop(Table) [t]
+  DROP TABLE t<< ON CLUSTER 'new'>>
+
+2:1 DROP TABLE IF EXISTS shop.t ON CLUSTER c SYNC
+  Drop(Table) [shop].[t] if_exists cluster=c
+  BLE IF EXISTS shop.t<< ON CLUSTER 'new'>> SYNC
+
+3:1 DROP TABLE a, shop.b, `c d` NO DELAY
+  Drop(Table) [a] [shop].[b] [c d]
+  BLE a, shop.b, `c d`<< ON CLUSTER 'new'>> NO DELAY
+
+4:1 DROP TABLE IF EMPTY t
+  Drop(Table) [t]
+  ROP TABLE IF EMPTY t<< ON CLUSTER 'new'>>
+
+5:1 DROP TEMPORARY TABLE t
+  Drop(Table) [t] temporary
+  cannot add ON CLUSTER: temporary tables and views exist in one session only
+
+6:1 DROP TABLE on
+  Drop(Table) [on]
+  DROP TABLE on<< ON CLUSTER 'new'>>
+
+7:1 DROP TABLE cluster
+  Drop(Table) [cluster]
+  DROP TABLE cluster<< ON CLUSTER 'new'>>
+
+8:1 DROP VIEW IF EXISTS v
+  Drop(View) [v] if_exists
+  ROP VIEW IF EXISTS v<< ON CLUSTER 'new'>>
+
+9:1 DROP DICTIONARY d
+  Drop(Dictionary) [d]
+  DROP DICTIONARY d<< ON CLUSTER 'new'>>
+
+10:1 DROP DATABASE IF EXISTS shop ON CLUSTER 'c' SYNC
+  Drop(Database) [shop] if_exists cluster=c
+  ABASE IF EXISTS shop<< ON CLUSTER 'new'>> SYNC
+
+11:1 DROP FUNCTION IF EXISTS f
+  Drop(Function) [f] if_exists
+  FUNCTION IF EXISTS f<< ON CLUSTER 'new'>>
+
+12:1 DROP NAMED COLLECTION n
+  Drop(NamedCollection) [n]
+  P NAMED COLLECTION n<< ON CLUSTER 'new'>>
+
+13:1 DROP INDEX IF EXISTS i ON shop.t
+  Alter(Table) [shop].[t]
+    DropIndex [i] if_exists
+  F EXISTS i ON shop.t<< ON CLUSTER 'new'>>
+
+14:1 DROP INDEX i ON t ON CLUSTER c
+  Alter(Table) [t] cluster=c
+    DropIndex [i]
+  DROP INDEX i ON t<< ON CLUSTER 'new'>>
+
+15:1 DETACH TABLE shop.t PERMANENTLY SYNC
+  Detach(Table) [shop].[t]
+  DETACH TABLE shop.t<< ON CLUSTER 'new'>> PERMANENTLY SYNC
+
+16:1 DETACH DATABASE shop
+  Detach(Database) [shop]
+  DETACH DATABASE shop<< ON CLUSTER 'new'>>
+
+17:1 DETACH VIEW v
+  Detach(View) [v]
+  DETACH VIEW v<< ON CLUSTER 'new'>>
+
+18:1 TRUNCATE TABLE IF EXISTS t ON CLUSTER c SYNC
+  Truncate(Table) [t] if_exists cluster=c
+  TE TABLE IF EXISTS t<< ON CLUSTER 'new'>> SYNC
+
+19:1 TRUNCATE shop.t
+  Truncate(Table) [shop].[t]
+  TRUNCATE shop.t<< ON CLUSTER 'new'>>
+
+20:1 TRUNCATE DATABASE shop
+  Truncate(Database) [shop]
+  UNCATE DATABASE shop<< ON CLUSTER 'new'>>
+
+21:1 TRUNCATE ALL TABLES FROM IF EXISTS shop
+  Truncate(Database) [shop] if_exists
+   FROM IF EXISTS shop<< ON CLUSTER 'new'>>
+
+22:1 UNDROP TABLE shop.t UUID '00000000-0000-0000-0000-000000000001'
+  Undrop [shop].[t]
+  0-0000-000000000001'<< ON CLUSTER 'new'>>
+
+23:1 RENAME TABLE a TO shop.b, shop.c TO d
+  Rename(Table) [a] [shop].[c] -> [shop].[b] [d]
+   shop.b, shop.c TO d<< ON CLUSTER 'new'>>
+
+24:1 RENAME TABLE IF EXISTS a TO b ON CLUSTER c
+  Rename(Table) [a] -> [b] if_exists cluster=c
+  BLE IF EXISTS a TO b<< ON CLUSTER 'new'>>
+
+25:1 RENAME a TO b
+  Rename(Table) [a] -> [b]
+  RENAME a TO b<< ON CLUSTER 'new'>>
+
+26:1 RENAME DATABASE a TO b
+  Rename(Database) [a] -> [b]
+  NAME DATABASE a TO b<< ON CLUSTER 'new'>>
+
+27:1 RENAME DICTIONARY a TO b
+  Rename(Dictionary) [a] -> [b]
+  ME DICTIONARY a TO b<< ON CLUSTER 'new'>>
+
+28:1 EXCHANGE TABLES a AND shop.b ON CLUSTER c
+  Exchange(Table) [a] -> [shop].[b] cluster=c
+   TABLES a AND shop.b<< ON CLUSTER 'new'>>
+
+29:1 EXCHANGE DICTIONARIES a AND b
+  Exchange(Dictionary) [a] -> [b]
+  DICTIONARIES a AND b<< ON CLUSTER 'new'>>
+
+30:1 TRUNCATE ALL TABLES FROM shop LIKE 'x;%'
+  Truncate(Database) [shop]
+  FROM shop LIKE 'x;%'<< ON CLUSTER 'new'>>
+
+31:1 DROP WORKLOAD w
+  Drop(Workload) [w]
+  DROP WORKLOAD w<< ON CLUSTER 'new'>>
+
+32:1 DROP RESOURCE IF EXISTS r
+  Drop(Resource) [r] if_exists
+  RESOURCE IF EXISTS r<< ON CLUSTER 'new'>>
+
+33:1 RENAME TABLE IF EXISTS a TO b, c TO d
+  Rename(Table) [a] [c] -> [b] [d]
+  XISTS a TO b, c TO d<< ON CLUSTER 'new'>>
+
+34:1 RENAME TABLE a TO b, IF EXISTS c TO d
+  Rename(Table) [a] [c] -> [b] [d]
+   b, IF EXISTS c TO d<< ON CLUSTER 'new'>>

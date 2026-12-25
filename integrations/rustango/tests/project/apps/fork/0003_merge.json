@@ -1,0 +1,30 @@
+{
+  "engine": 2,
+  "format": 1,
+  "app": "fork",
+  "id": "0003_merge",
+  "target": "tenant",
+  "parents": [
+    "0002_left",
+    "0002_right"
+  ],
+  "operations": [
+    {
+      "op": "create_table",
+      "v": 1,
+      "table": {
+        "name": "fork_d",
+        "scope": "tenant",
+        "fields": [
+          {
+            "column": "id",
+            "ty": "i64",
+            "nullable": false,
+            "primary_key": true,
+            "auto": true
+          }
+        ]
+      }
+    }
+  ]
+}

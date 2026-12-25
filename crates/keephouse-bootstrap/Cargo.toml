@@ -1,0 +1,22 @@
+[package]
+name = "keephouse-bootstrap"
+description = "The files a new ClickHouse node needs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+jiff.workspace = true
+keephouse-core.workspace = true
+secrecy.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true

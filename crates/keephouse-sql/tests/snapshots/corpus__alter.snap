@@ -1,0 +1,216 @@
+---
+source: crates/keephouse-sql/tests/corpus.rs
+expression: "report(&common::script(name))"
+---
+1:1 ALTER TABLE t ADD COLUMN a Int8
+  Alter(Table) [t]
+    AddColumn [a]
+  ALTER TABLE t<< ON CLUSTER 'new'>> ADD COLUMN a Int8
+
+2:1 ALTER TABLE shop.t ON CLUSTER c\n    ADD COLUMN IF NOT EXISTS z String DEFAULT 'a, DROP COLUMN b' AF
+  Alter(Table) [shop].[t] cluster=c
+    AddColumn [z] if_not_exists
+    ModifyColumn [b] if_exists
+    AddColumn [n.k]
+    ModifyColumn [b]
+    RenameColumn [old name] -> [n.new] if_exists
+    CommentColumn [b]
+    ClearColumn [b]
+    MaterializeColumn [b]
+    DropColumn [c] if_exists
+  ALTER TABLE shop.t<< ON CLUSTER 'new'>>\n    ADD COLUMN IF N
+
+12:1 ALTER TABLE t MODIFY COLUMN b REMOVE DEFAULT, MODIFY COLUMN b MODIFY SETTING max_compress_block_size
+  Alter(Table) [t]
+    ModifyColumn [b]
+    ModifyColumn [b]
+  ALTER TABLE t<< ON CLUSTER 'new'>> MODIFY COLUMN b REM
+
+13:1 ALTER TABLE t MODIFY COLUMN b String SETTINGS (max_compress_block_size = 1), DROP COLUMN c
+  Alter(Table) [t]
+    ModifyColumn [b]
+    DropColumn [c]
+  ALTER TABLE t<< ON CLUSTER 'new'>> MODIFY COLUMN b Str
+
+14:1 ALTER TABLE t ADD INDEX i lower(s) TYPE bloom_filter GRANULARITY 1 FIRST, DROP INDEX IF EXISTS j, CL
+  Alter(Table) [t]
+    AddIndex [i]
+    DropIndex [j] if_exists
+    ClearIndex [i]
+    MaterializeIndex [i]
+  ALTER TABLE t<< ON CLUSTER 'new'>> ADD INDEX i lower(s
+
+15:1 ALTER TABLE t ADD PROJECTION IF NOT EXISTS p (SELECT a, b ORDER BY b), CLEAR PROJECTION p, DROP PROJ
+  Alter(Table) [t]
+    AddProjection [p] if_not_exists
+    ClearProjection [p]
+    DropProjection [p]
+  ALTER TABLE t<< ON CLUSTER 'new'>> ADD PROJECTION IF N
+
+16:1 ALTER TABLE t MATERIALIZE PROJECTION p IN PARTITION 202401
+  Alter(Table) [t]
+    MaterializeProjection [p]
+  ALTER TABLE t<< ON CLUSTER 'new'>> MATERIALIZE PROJECT
+
+17:1 ALTER TABLE t ADD CONSTRAINT c CHECK a > 0, DROP CONSTRAINT c
+  Alter(Table) [t]
+    AddConstraint [c]
+    DropConstraint [c]
+  ALTER TABLE t<< ON CLUSTER 'new'>> ADD CONSTRAINT c CH
+
+18:1 ALTER TABLE t ADD STATISTICS a, b TYPE tdigest, uniq
+  Alter(Table) [t]
+    AddStatistics
+  ALTER TABLE t<< ON CLUSTER 'new'>> ADD STATISTICS a, b
+
+19:1 ALTER TABLE t MATERIALIZE STATISTICS a, b
+  Alter(Table) [t]
+    MaterializeStatistics
+  ALTER TABLE t<< ON CLUSTER 'new'>> MATERIALIZE STATIST
+
+20:1 ALTER TABLE t MODIFY ORDER BY (a, b), MODIFY SAMPLE BY a, REMOVE SAMPLE BY, REMOVE TTL, MATERIALIZE 
+  Alter(Table) [t]
+    ModifyOrderBy
+    ModifySampleBy
+    RemoveSampleBy
+    RemoveTtl
+    MaterializeTtl
+  ALTER TABLE t<< ON CLUSTER 'new'>> MODIFY ORDER BY (a,
+
+21:1 ALTER TABLE t DROP INDEX i, MODIFY TTL d + INTERVAL 1 DAY, d + INTERVAL 1 MONTH TO DISK 'x'
+  Alter(Table) [t]
+    DropIndex [i]
+    ModifyTtl
+  ALTER TABLE t<< ON CLUSTER 'new'>> DROP INDEX i, MODIF
+
+22:1 ALTER TABLE t MODIFY SETTING index_granularity = 1, merge_max_block_size = 2
+  Alter(Table) [t]
+    ModifySetting
+  ALTER TABLE t<< ON CLUSTER 'new'>> MODIFY SETTING inde
+
+23:1 ALTER TABLE t RESET SETTING index_granularity, merge_max_block_size
+  Alter(Table) [t]
+    ResetSetting
+  ALTER TABLE t<< ON CLUSTER 'new'>> RESET SETTING index
+
+24:1 ALTER TABLE t (MODIFY SETTING index_granularity = 1, merge_max_block_size = 2), (MODIFY TTL d + INTE
+  Alter(Table) [t]
+    ModifySetting
+    ModifyTtl
+    DropColumn [a]
+  ALTER TABLE t<< ON CLUSTER 'new'>> (MODIFY SETTING ind
+
+25:1 ALTER TABLE t MODIFY COMMENT 'x;'
+  Alter(Table) [t]
+    ModifyComment
+  ALTER TABLE t<< ON CLUSTER 'new'>> MODIFY COMMENT 'x;'
+
+26:1 ALTER TABLE v MODIFY QUERY SELECT a, ';' AS b FROM t
+  Alter(Table) [v]
+    ModifyQuery
+    reads [t]
+  ALTER TABLE v<< ON CLUSTER 'new'>> MODIFY QUERY SELECT
+
+27:1 ALTER TABLE v MODIFY REFRESH EVERY 1 DAY
+  Alter(Table) [v]
+    ModifyRefresh
+  ALTER TABLE v<< ON CLUSTER 'new'>> MODIFY REFRESH EVER
+
+28:1 ALTER TABLE v MODIFY SQL SECURITY INVOKER
+  Alter(Table) [v]
+    ModifySqlSecurity
+  ALTER TABLE v<< ON CLUSTER 'new'>> MODIFY SQL SECURITY
+
+29:1 ALTER TABLE t UPDATE a = 1, b = ';' WHERE c = 2, DELETE WHERE a = 1 SETTINGS mutations_sync = 2
+  Alter(Table) [t]
+    Update
+    Delete
+  ALTER TABLE t<< ON CLUSTER 'new'>> UPDATE a = 1, b = '
+
+30:1 ALTER TABLE t UPDATE a = 1, format = 2 IN PARTITION 1 WHERE format AND 1, DROP COLUMN c
+  Alter(Table) [t]
+    Update
+    DropColumn [c]
+  ALTER TABLE t<< ON CLUSTER 'new'>> UPDATE a = 1, forma
+
+31:1 ALTER TABLE t DELETE IN PARTITION 1 WHERE 1 SETTINGS mutations_sync = 1, alter_sync = 2
+  Alter(Table) [t]
+    Delete
+  ALTER TABLE t<< ON CLUSTER 'new'>> DELETE IN PARTITION
+
+32:1 ALTER TABLE t DROP PARTITION 202401, DROP PART 'all_1_1_0', DROP DETACHED PARTITION ALL, DETACH PART
+  Alter(Table) [t]
+    DropPartition
+    DropPartition
+    DropDetachedPartition
+    DetachPartition
+    ForgetPartition
+  ALTER TABLE t<< ON CLUSTER 'new'>> DROP PARTITION 2024
+
+33:1 ALTER TABLE t ATTACH PARTITION ID '202401' FROM u, REPLACE PARTITION 1 FROM shop.u, MOVE PARTITION 1
+  Alter(Table) [t]
+    AttachPartitionFrom
+    ReplacePartition
+    MovePartition
+    MovePartition
+    reads [u] [shop].[u]
+  ALTER TABLE t<< ON CLUSTER 'new'>> ATTACH PARTITION ID
+
+34:1 ALTER TABLE t ATTACH PARTITION 1
+  Alter(Table) [t]
+    AttachPartition
+  cannot add ON CLUSTER: attaching on more than one replica can duplicate rows; run it on one replica of each shard
+
+35:1 ALTER TABLE t FETCH PARTITION tuple() FROM '/p;q'
+  Alter(Table) [t]
+    FetchPartition
+  cannot add ON CLUSTER: FETCH only downloads the parts to the node it runs on; run it on the one replica that will attach them
+
+36:1 ALTER TABLE t FREEZE WITH NAME 'x', UNFREEZE PARTITION 1 WITH NAME 'x'
+  Alter(Table) [t]
+    Freeze
+    Unfreeze
+  ALTER TABLE t<< ON CLUSTER 'new'>> FREEZE WITH NAME 'x
+
+37:1 ALTER TABLE t APPLY DELETED MASK IN PARTITION 1
+  Alter(Table) [t]
+    ApplyDeletedMask
+  ALTER TABLE t<< ON CLUSTER 'new'>> APPLY DELETED MASK 
+
+39:1 ALTER TABLE {db:Identifier}.t DROP COLUMN {c:Identifier}
+  Alter(Table) [{db}].[t]
+    DropColumn [{c}]
+  parameter db: Identifier
+  parameter c: Identifier
+  LE {db:Identifier}.t<< ON CLUSTER 'new'>> DROP COLUMN {c:Iden
+
+41:1 ALTER TABLE t UPDATE update = 1, delete = 2 WHERE 1
+  Alter(Table) [t]
+    Update
+  ALTER TABLE t<< ON CLUSTER 'new'>> UPDATE update = 1, 
+
+42:1 ALTER TEMPORARY TABLE t ADD COLUMN a Int8
+  Alter(Table) [t] temporary
+    AddColumn [a]
+  cannot add ON CLUSTER: temporary tables and views exist in one session only
+
+43:1 ALTER DATABASE shop MODIFY SETTING max_broken_tables_ratio = 1
+  Alter(Database) [shop]
+    ModifySetting
+  ALTER DATABASE shop<< ON CLUSTER 'new'>> MODIFY SETTING max_
+
+44:1 ALTER DATABASE shop ON CLUSTER c MODIFY COMMENT 'x'
+  Alter(Database) [shop] cluster=c
+    ModifyComment
+  ALTER DATABASE shop<< ON CLUSTER 'new'>> MODIFY COMMENT 'x'
+
+46:1 ALTER TABLE t MODIFY PROJECTION p (SELECT a ORDER BY a), MODIFY CONSTRAINT c CHECK a > 1
+  Alter(Table) [t]
+    ModifyProjection [p]
+    ModifyConstraint [c]
+  ALTER TABLE t<< ON CLUSTER 'new'>> MODIFY PROJECTION p
+
+47:1 ALTER TABLE t REWRITE PARTS IN PARTITION 1
+  Alter(Table) [t]
+    RewriteParts
+  ALTER TABLE t<< ON CLUSTER 'new'>> REWRITE PARTS IN PA

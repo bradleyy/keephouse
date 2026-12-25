@@ -1,0 +1,28 @@
+[package]
+name = "keephouse-testkit"
+description = "In-memory cluster, fakes and contract tests for keephouse crates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+hex.workspace = true
+jiff.workspace = true
+keephouse-core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# test-util is what `#[tokio::test(start_paused = true)]` needs, so every crate that uses the testkit has it.
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+keephouse-server.workspace = true

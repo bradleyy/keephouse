@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# Finds, checks and mounts the disk that holds ClickHouse's data. systemd runs this at every boot,
+# and ClickHouse starts only when it succeeds.
+#
+# A disk is formatted only when all of this is true:
+#   - this machine has never had a data disk;
+#   - kh named this disk, by serial number, for this machine, or it is a local disk that came with
+#     the machine;
+#   - nothing is on it: no partition, no signature, and only zeros in every place we read. Or that was
+#     so when this machine began to format it, and the format was cut off.
+# Everything else is refused and left as it is.
+#
+#   10 disk not there              14 mkfs, fsck, mdadm or mount failed
+#   11 cannot tell which disk      15 the content is not this node's data
+#   12 not blank, or too small      16 files are in the way under the mount point
+#   13 blank, but not a new disk   17 the data belongs to another user id
+set -Eeuo pipefail
+shopt -s inherit_errexit
+# shellcheck source=/dev/null
+. /etc/keephouse/node.env
+
+MOUNT=/var/lib/clickhouse
+KNOWN=/var/lib/keephouse/data-volume.known # the disk this machine used last, kept on the root disk
+PERMIT=/var/lib/keephouse/format-permit    # written by kh after it launched the machine
+BEGUN=/var/lib/keephouse/format-begun      # the disk this machine is formatting, until it is mounted
+MACHINE=/var/lib/keephouse/bootstrapped    # the machine this root disk was set up for
+REPORT=/run/keephouse/data-volume          # what came of it at this boot, for people and for kh
+MARKER=$MOUNT/.keephouse-volume
+IDENTITY="cluster=$KEEPHOUSE_CLUSTER
+shard=$KEEPHOUSE_SHARD
+replica=$KEEPHOUSE_REPLICA"
+DEVICE='' SERIALS='' NEW=no SEEN='' WHY='' MISSING=''
+
+report() {
+  printf 'data-volume: %s\n' "$*" >&2
+  printf '%s\n' "$*" >"$REPORT"
+}
+refuse() { # code reason
+  report "refused ($1): $2"
+  exit "$1"
+}
+trap 'report "failed on line $LINENO"' ERR
+
+machine_id() {
+  local id=''
+  # EC2 shows the instance id here on every machine type that has NVMe disks.
+  if [[ -r /sys/devices/virtual/dmi/id/board_asset_tag ]]; then id=$(</sys/devices/virtual/dmi/id/board_asset_tag); fi
+  if [[ $id != i-* && -r /var/lib/cloud/data/instance-id ]]; then id=$(</var/lib/cloud/data/instance-id); fi
+  if [[ $id == i-* ]]; then printf '%s' "$id"; fi
+}
+
+# The disk named in a record, if the record is for this machine. An image made from a node carries
+# that node's records, and they must count for nothing on the next machine.
+recorded_disk() { # file
+  local key value machine='' disk=''
+  if [[ -r $1 ]]; then
+    while IFS='=' read -r key value; do
+      case $key in machine) machine=$value ;; disk) disk=$value ;; esac
+    done <"$1"
+  fi
+  if [[ -n $machine && $machine == "$(machine_id)" ]]; then printf '%s' "$disk"; fi
+}
+# A crash leaves the old file or the new one, never an empty one.
+save() { # file text
+  rm -f "$1.new" # it could be a link that somebody left on the disk
+  printf '%s\n' "$2" >"$1.new"
+  sync "$1.new"
+  mv "$1.new" "$1"
+  sync "${1%/*}"
+}
+record_disk() { save "$1" "$(printf 'machine=%s\ndisk=%s' "$(machine_id)" "$SERIALS")"; } # file
+
+about() { # column device: one value from lsblk, without the padding
+  lsblk -dnb -o "$1" "$2" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# "serial path" for each whole disk of one model that nothing has mounted. Disks are told apart by
+# what they say about themselves, because names like /dev/nvme1n1 change between boots.
+free_disks() { # model
+  local path type model
+  lsblk -dnr -o PATH,TYPE | while read -r path type; do
+    [[ $type == disk ]] || continue
+    model=$(about MODEL "$path")
+    if [[ $model == "$1"* && -z $(lsblk -nr -o MOUNTPOINT "$path" | tr -d '[:space:]') ]]; then
+      printf '%s %s\n' "$(about SERIAL "$path")" "$path"
+    fi
+  done | sort
+}
+
+# Sets DEVICE, SERIALS and NEW, or says in MISSING what is not there yet.
+find_disk() {
+  local found count known permit=''
+  known=$(recorded_disk "$KNOWN")
+  if [[ $KEEPHOUSE_DISK == local ]]; then
+    found=$(free_disks 'Amazon EC2 NVMe Instance Storage')
+    count=$(grep -c . <<<"$found" || true)
+    MISSING="expected $KEEPHOUSE_LOCAL_DISKS free local disks, found $count"
+    [[ $count == "$KEEPHOUSE_LOCAL_DISKS" ]] || return 0
+    SERIALS=$(cut -d' ' -f1 <<<"$found" | paste -sd, -)
+    if [[ -z $(machine_id) ]]; then refuse 11 'cannot tell which machine this is'; fi
+    if [[ -z $known ]]; then NEW=yes; fi
+    DEVICE=$(cut -d' ' -f2 <<<"$found")
+    if ((count > 1)); then join_disks; fi
+  else
+    if [[ $KEEPHOUSE_DISK == new ]]; then permit=$(recorded_disk "$PERMIT"); fi
+    SERIALS=${known:-${permit:-$KEEPHOUSE_DISK_ID}}
+    MISSING="kh has not said yet which disk is this node's (no $PERMIT)"
+    [[ -n $SERIALS ]] || return 0
+    MISSING="disk $SERIALS is not attached, or something else is using it"
+    # With an empty disk ClickHouse would start as the same replica without its data, and answer /ping.
+    if [[ -n $known && -n $permit && $permit != "$known" ]]; then MISSING+=". The permit for $permit does not count, because this node had data on $known. Attach that disk, or replace the node"; fi
+    DEVICE=$(free_disks 'Amazon Elastic Block Store' | sed -n "s/^${SERIALS//[^A-Za-z0-9]/} //p")
+    [[ -n $DEVICE ]] || return 0
+    if [[ $DEVICE == *$'\n'* ]]; then refuse 11 "several disks say they are $SERIALS: ${DEVICE//$'\n'/ }"; fi
+    if [[ -z $known && -n $permit ]]; then NEW=yes; fi
+  fi
+  MISSING=''
+}
+
+# Whether this machine found the disk blank and began to format it, but did not finish.
+half_formatted() { [[ $NEW == yes && $(recorded_disk "$BEGUN") == "$SERIALS" ]]; }
+
+# Several local disks become one RAID 0. DEVICE holds their paths and then the array's. They must be
+# either all blank or all of one complete array.
+join_disks() {
+  local disk md members=''
+  local -a disks
+  mapfile -t disks <<<"$DEVICE"
+  md=$(lsblk -nr -o TYPE,PATH "${disks[@]}" | sed -n 's/^raid[0-9]* //p' | sort -u)
+  if [[ -n $md ]]; then # udev has put it together already
+    DEVICE=$md
+    if [[ $md == *$'\n'* ]]; then refuse 11 "the local disks belong to several arrays: ${md//$'\n'/ }"; fi
+    return 0
+  fi
+  command -v mdadm >/dev/null || refuse 14 'mdadm is not installed'
+  # One line for each member: how many disks its array has, and the array's id.
+  for disk in "${disks[@]}"; do
+    members+=$({ mdadm --examine --export "$disk" 2>/dev/null || true; } | sed -n 's/^MD_DEVICES=\(.*\)/\1 /p; s/^MD_UUID=/id /p' | tr -d '\n')$'\n'
+  done
+  members=$(sort -u <<<"${members%$'\n'}")
+  DEVICE=/dev/md/keephouse
+  if [[ $members == "${#disks[@]} id "* && $members != *$'\n'* ]]; then
+    mdadm --assemble "$DEVICE" "${disks[@]}" >&2 || refuse 14 'mdadm could not assemble the array'
+  else
+    if ! half_formatted; then
+      if [[ -n $members ]]; then refuse 12 "${disks[*]}: they do not all belong to one complete array"; fi
+      for disk in "${disks[@]}"; do
+        inspect "$disk"
+        if [[ $SEEN != blank ]]; then refuse 12 "$disk is not blank: $WHY"; fi
+      done
+      if [[ $NEW == no ]]; then refuse 13 "$(lost)"; fi
+      record_disk "$BEGUN"
+    fi
+    mdadm --create "$DEVICE" --run --level=0 --chunk=512 --homehost=any --name=keephouse \
+      --raid-devices="${#disks[@]}" "${disks[@]}" >&2 || refuse 14 'mdadm could not create the array'
+  fi
+  udevadm settle --timeout=10 || true
+}
+
+only_zeros() { # device first-MiB count
+  cmp -s -n $(($3 * 1048576)) -i $(($2 * 1048576)):0 "$1" /dev/zero
+}
+
+# Sets SEEN to blank, ext4, xfs, data (bytes that nothing recognizes) or other, and WHY. Reading cannot
+# prove that a large disk is empty, so "blank" is needed for formatting but never enough.
+inspect() { # device
+  local out rc=0 type mib i
+  SEEN=other WHY=''
+  if [[ $(lsblk -nr -o NAME "$1" | wc -l) != 1 ]]; then WHY='it has partitions, or something is built on it'; return 0; fi
+  out=$(blkid -p -o export "$1" 2>/dev/null) || rc=$?
+  if ((rc == 0)); then
+    type=$(sed -n 's/^TYPE=//p' <<<"$out")
+    case $type in ext4 | xfs) SEEN=$type ;; *) WHY="it holds ${type:-a partition table}" ;; esac
+    return 0
+  fi
+  # 2 means "found nothing", but also "could not read the disk", so the other checks must agree.
+  if ((rc != 2)); then WHY="its signatures conflict or cannot be read (blkid says $rc)"; return 0; fi
+  out=$(wipefs --noheadings --output TYPE "$1" 2>/dev/null) || { WHY='wipefs cannot read it'; return 0; }
+  if [[ -n ${out//[[:space:]]/} ]]; then WHY="wipefs found ${out//[[:space:]]/ }"; return 0; fi
+  mib=$(($(about SIZE "$1") / 1048576))
+  SEEN=data WHY='it holds data without a known signature, or cannot be read'
+  only_zeros "$1" 0 16 || return 0
+  only_zeros "$1" $((mib - 16)) 16 || return 0
+  # Where ext4 keeps copies of its superblock, and where xfs starts its other allocation groups.
+  for i in 128 384 640 $((mib / 4)) $((mib / 2)) $((mib * 3 / 4)); do only_zeros "$1" "$i" 4 || return 0; done
+  for ((i = 1; i < 256; i++)); do only_zeros "$1" $((mib * i / 256)) 1 || return 0; done
+  SEEN=blank WHY=''
+}
+
+lost() { printf 'disk %s is blank, but this node should have data on it. Replace the node, or attach the right disk' "$SERIALS"; }
+
+mount_disk() {
+  local rc=0
+  if [[ $SEEN == blank ]]; then
+    report "formatting $DEVICE ($SERIALS)"
+    record_disk "$BEGUN"
+    # EC2 hands disks over trimmed, so discarding again only takes time.
+    mkfs.ext4 -q -m 0 -E nodiscard "$DEVICE" </dev/null >&2 || refuse 14 'mkfs.ext4 failed'
+    SEEN=ext4
+  elif [[ $SEEN == ext4 ]]; then
+    e2fsck -p "$DEVICE" >&2 || rc=$? # 1 means it repaired something
+    if ((rc & 4)); then refuse 14 "$DEVICE is damaged; repair it with e2fsck by hand"; fi
+    if ((rc > 1)); then refuse 14 "e2fsck cannot check $DEVICE (code $rc); is something else using it?"; fi
+  fi
+  mount -t "$SEEN" -o noatime "$DEVICE" "$MOUNT" || refuse 14 "cannot mount $DEVICE"
+}
+
+give_back() { # code reason
+  umount "$MOUNT" || true
+  refuse "$1" "$2"
+}
+
+# Why the marker does not say that this is the node's data, or nothing when it does.
+wrong_marker() { # where it is
+  local marker
+  marker=$(<"$MARKER")
+  if [[ -z $marker ]]; then
+    printf '%s' "the file .keephouse-volume on $1 is empty, so it does not say whose data this is. If it is this node's, delete that file and reboot"
+  elif [[ $marker != "$IDENTITY" ]]; then
+    printf '%s' "$1 holds the data of another node: ${marker//$'\n'/ }"
+  fi
+}
+
+check_content() {
+  local other uid wrong
+  # A crash can leave the marker's new file behind.
+  other=$(find "$MOUNT" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name "${MARKER##*/}.new" -printf '%f ' -quit)
+  if [[ -e $MARKER ]]; then
+    wrong=$(wrong_marker "disk $SERIALS")
+    if [[ -n $wrong ]]; then give_back 15 "$wrong"; fi
+  elif [[ $NEW == yes && -n $other ]]; then
+    give_back 15 "disk $SERIALS should be new, but it has files on it (found $other)"
+  elif [[ $NEW == no && ! -d $MOUNT/metadata ]]; then
+    give_back 15 "disk $SERIALS should hold ClickHouse data, but it has none (found ${other:-nothing})"
+  fi
+  if [[ -d $MOUNT/metadata ]]; then
+    uid=$(stat -c %u "$MOUNT/metadata")
+    if [[ $uid == "$(id -u clickhouse)" ]]; then return 0; fi
+    if [[ $KEEPHOUSE_DISK != existing ]]; then give_back 17 "the data belongs to user id $uid, but clickhouse is $(id -u clickhouse) on this machine"; fi
+    # Every package installation picks its own user id, so a disk that comes from another machine often
+    # has another one. "metadata" comes last: until then, the next run does this again.
+    printf 'data-volume: giving the files of user id %s to clickhouse\n' "$uid" >&2
+    find "$MOUNT" -xdev -uid "$uid" ! -path "$MOUNT/metadata" -exec chown -h clickhouse:clickhouse {} +
+    chown clickhouse:clickhouse "$MOUNT/metadata"
+  fi
+}
+
+main() {
+  local deadline stray gib wrong
+  mkdir -p /run/keephouse /var/lib/keephouse
+  exec 9>/run/keephouse/data-volume.lock
+  flock 9
+
+  if [[ -e $MACHINE && $(<"$MACHINE") != "$(machine_id)" ]]; then
+    refuse 11 "this image was made from the node on $(<"$MACHINE"); launch from a clean image"
+  fi
+
+  if mountpoint -q "$MOUNT"; then
+    if [[ -e $MARKER ]]; then
+      wrong=$(wrong_marker "$MOUNT")
+      if [[ -n $wrong ]]; then refuse 15 "$wrong"; fi
+      if [[ -n $(recorded_disk "$KNOWN") ]]; then
+        report "ok: $MOUNT was mounted already"
+        return 0
+      fi
+    fi
+    # A run that was killed half way, or somebody's fstab. Start over and check the disk.
+    umount "$MOUNT" || refuse 15 "something is mounted on $MOUNT that is not this node's disk, and it is in use"
+  fi
+
+  # Whatever starts ClickHouse past systemd, like "clickhouse start", cannot write here without the disk.
+  install -d -o root -g root -m 0 "$MOUNT"
+  # Before anything is formatted: a refusal must leave a new disk blank.
+  stray=$(find "$MOUNT" -mindepth 1 -maxdepth 1 -printf '%f ' -quit)
+  if [[ -n $stray ]]; then refuse 16 "$MOUNT on the root disk is not empty (found $stray); mounting would hide those files. Move them away, or launch from an image where ClickHouse never ran"; fi
+
+  deadline=$((SECONDS + ${KEEPHOUSE_DISK_WAIT:-900}))
+  find_disk
+  if [[ -n $MISSING ]]; then report "waiting: $MISSING"; fi
+  while [[ -n $MISSING ]]; do
+    if ((SECONDS >= deadline)); then refuse 10 "$MISSING"; fi
+    sleep 2
+    find_disk
+  done
+  inspect "$DEVICE"
+  # mkfs writes the signature last, so a format that was cut off leaves data that nothing recognizes.
+  if [[ $SEEN == data ]] && half_formatted; then SEEN=blank; fi
+  if [[ $SEEN != blank && -n $WHY ]]; then refuse 12 "disk $SERIALS ($DEVICE) will not be formatted: $WHY"; fi
+  if [[ $SEEN == blank && $NEW == no ]]; then refuse 13 "$(lost)"; fi
+  gib=$(($(about SIZE "$DEVICE") >> 30))
+  if [[ $SEEN == blank ]] && ((gib < 20)); then refuse 12 "disk $SERIALS ($DEVICE) has only $gib GiB. ClickHouse here refuses to write when less than 10 GiB are free, so use 20 GiB or more"; fi
+  mount_disk
+  check_content
+
+  if [[ ! -e $MARKER ]]; then save "$MARKER" "$IDENTITY"; fi
+  chown clickhouse:clickhouse "$MOUNT"
+  chmod 0700 "$MOUNT"
+  # The record is written before the others go, so losing power in between is harmless.
+  record_disk "$KNOWN"
+  rm -f "$PERMIT" "$BEGUN"
+  report "ok: mounted $DEVICE ($SERIALS)"
+}
+
+main

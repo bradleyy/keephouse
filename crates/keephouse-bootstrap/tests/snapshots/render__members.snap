@@ -1,0 +1,14 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+<clickhouse>
+    <!-- Written by kh when a member joins or leaves. The same on every member. -->
+    <keeper_server>
+        <raft_configuration replace="1">
+            <server><id>1</id><hostname>k1</hostname><port>9234</port></server>
+            <server><id>2</id><hostname>k2</hostname><port>9234</port></server>
+            <server><id>5</id><hostname>ch1</hostname><port>9234</port></server>
+        </raft_configuration>
+    </keeper_server>
+</clickhouse>

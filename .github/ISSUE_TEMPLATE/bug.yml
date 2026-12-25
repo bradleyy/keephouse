@@ -1,0 +1,50 @@
+name: Bug
+description: kh did something wrong, or said something wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you found a way for `kh` to lose data without being told to, to leak a secret, or to run SQL or shell text that came from a name or a value, do not report it here. Use **Report a vulnerability** on the Security tab.
+
+        Take out host names, account numbers, addresses and passwords before you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command and all of its output
+      description: Add --verbose if you can run it again safely. For a changing command, --plan shows the plan and changes nothing.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Output of kh --version
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: ClickHouse server version
+      placeholder: 26.8.74.6
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Where does the cluster run?
+      options: [AWS EC2, Docker, It does not matter here]
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: The shape of the cluster
+      description: Shards, replicas for each shard, and how Keeper runs. The output of kh status is best.
+      render: text

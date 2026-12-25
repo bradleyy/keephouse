@@ -1,0 +1,17 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+<clickhouse>
+    <!-- The reasons for these settings are in keephouse's repository, in crates/keephouse-bootstrap/src/config.rs. -->
+    <users>
+        <default remove="1"/>
+    </users>
+    <profiles>
+        <default>
+            <ignore_on_cluster_for_replicated_access_entities_queries>1</ignore_on_cluster_for_replicated_access_entities_queries>
+            <ignore_on_cluster_for_replicated_udf_queries>1</ignore_on_cluster_for_replicated_udf_queries>
+            <ignore_on_cluster_for_replicated_named_collections_queries>1</ignore_on_cluster_for_replicated_named_collections_queries>
+        </default>
+    </profiles>
+</clickhouse>

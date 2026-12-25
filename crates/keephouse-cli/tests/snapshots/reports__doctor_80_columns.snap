@@ -1,0 +1,47 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: ran.out
+---
+Cluster prod, 2026-12-23T20:00:00Z
+
+Critical: broken, or data is at risk now
+
+  - ch-2-1 app.t1: the table is read-only
+  - ch-2-1 app.t2: the table is read-only
+  - ch-2-1 app.t3: the table is read-only
+  - ch-2-1 app.t4: the table is read-only
+  - ch-2-1 app.t5: the table is read-only
+    Fix: Run SYSTEM RESTORE REPLICA on the table
+  - and 2 more like these. --json shows all
+    Check: replication/readonly-replica
+
+Warning: will cause trouble if left alone
+
+  - ch-1-2: the data disk is 86% full, and a merge of the largest partition
+    needs more than what is left
+    Seen: used 860 GiB of 1000 GiB
+    Seen: largest partition 190 GiB
+    Fix: Grow the disk, or drop old partitions
+    Check: node/disk-space
+
+Info: good to know
+
+  - cluster: 26.8 is no longer the newest LTS version
+    Check: node/version
+
+Could not check: these may hide problems
+
+  - keeper-3: timed out after 5s waiting for an answer to SELECT 1 through the
+    command channel
+    Also: the connection was closed
+    Checks: keeper/quorum, keeper/version
+
+Silenced in the configuration
+
+  - shard 1: ClickHouse has no record of a backup
+    Accepted: we take snapshots of the disks every night
+    Check: node/backups
+
+Note: `silence` in kh.toml accepts findings of node/version about ch-1-3, and
+      there are none; you can remove that entry
+1 critical, 1 warning, 1 info. 1 check passed, 1 could not look everywhere.

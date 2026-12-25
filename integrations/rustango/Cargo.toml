@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = ["examples/shop", "tests/project"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+rustango = { version = "0.98.0", default-features = false }
+rustango-keephouse = { path = "." }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "deny"
+unwrap_used = "warn"
+
+[package]
+name = "rustango-keephouse"
+description = "ClickHouse migrations and tables for rustango projects."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords = ["clickhouse", "migrations", "rustango"]
+categories = ["database", "web-programming"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+features = ["sqlite", "tenancy"]
+
+[features]
+# The database of the project, as rustango's own add-ons name it.
+postgres = ["rustango/postgres"]
+mysql = ["rustango/mysql"]
+sqlite = ["rustango/sqlite"]
+# For projects that call `Cli::tenancy()`.
+tenancy = ["rustango/tenancy"]
+
+[dependencies]
+inventory = "0.3.27"
+keephouse-app = { version = "0.1.0", path = "../shared" }
+keephouse-core = { version = "0.1.0", path = "../../crates/keephouse-core" }
+keephouse-migrate = { version = "0.1.0", path = "../../crates/keephouse-migrate" }
+rustango = { workspace = true, features = ["config", "manage"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json.workspace = true
+thiserror = "2.0.19"
+tokio = { workspace = true, features = ["rt"] }
+toml = { version = "1.1.3", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+rust_decimal = "1"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+uuid = "1.30.0"

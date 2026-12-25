@@ -1,0 +1,33 @@
+[package]
+name = "test-project"
+description = "A project with awkward migrations, for our own tests."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Its tests need both kinds of project: with and without tenants.
+tenancy = ["rustango/tenancy", "rustango-keephouse/tenancy"]
+# A mistake that a project can make: rustango has it, and our crate was not told.
+half-tenancy = ["rustango/tenancy"]
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+rust_decimal = "1"
+rustango = { workspace = true, features = ["config", "manage", "postgres", "sqlite"] }
+rustango-keephouse.workspace = true
+serde_json.workspace = true
+uuid = "1.30.0"
+
+[dev-dependencies]
+tempfile.workspace = true
+test-docker = { path = "../../../shared/tests/docker" }
+tokio = { workspace = true, features = ["rt"] }
+
+[[test]]
+name = "e2e"

@@ -1,0 +1,11 @@
+# cargo-about writes THIRD-PARTY-LICENSES.txt for the release archives, because `kh` links these
+# crates and their licences ask for the notice. Keep `accepted` the same as in deny.toml.
+accepted = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

@@ -1,0 +1,190 @@
+---
+source: crates/keephouse-sql/tests/corpus.rs
+expression: "report(&common::script(name))"
+---
+2:1 CREATE TABLE t (a Int8) ENGINE = Memory
+  Create(Table) [t] engine=Memory
+  CREATE TABLE t<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+
+3:1 CREATE TABLE IF NOT EXISTS shop.events ON CLUSTER '{cluster}'\n(\n    `id` UUID DEFAULT generateUUID
+  Create(Table) [shop].[events] if_not_exists engine=ReplicatedReplacingMergeTree cluster={cluster}
+  T EXISTS shop.events<< ON CLUSTER 'new'>>\n(\n    `id` UUID DEF
+
+18:1 CREATE TABLE "my db"."odd ` name" ENGINE Log AS SELECT 1 AS engine
+  Create(Table) [my db].[odd ` name] engine=Log
+  "my db"."odd ` name"<< ON CLUSTER 'new'>> ENGINE Log AS SELEC
+
+19:1 CREATE OR REPLACE TABLE t AS shop.events
+  Create(Table) [t] or_replace
+  E OR REPLACE TABLE t<< ON CLUSTER 'new'>> AS shop.events
+
+20:1 REPLACE TABLE t (a Int8) ENGINE = Memory
+  Create(Table) [t] or_replace engine=Memory
+  REPLACE TABLE t<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+
+21:1 CREATE TABLE t AS shop.events ENGINE = Distributed('{cluster}', currentDatabase(), events, cityHash6
+  Create(Table) [t] engine=Distributed
+    reads [events]
+  CREATE TABLE t<< ON CLUSTER 'new'>> AS shop.events ENGI
+
+22:1 CREATE TABLE t AS numbers(10)
+  Create(Table) [t]
+  CREATE TABLE t<< ON CLUSTER 'new'>> AS numbers(10)
+
+23:1 CREATE TABLE t (a Int8, PRIMARY KEY a)
+  Create(Table) [t]
+  CREATE TABLE t<< ON CLUSTER 'new'>> (a Int8, PRIMARY KE
+
+24:1 CREATE TABLE t (a Int8) ORDER BY a SETTINGS index_granularity = 1 AS SELECT 1 AS a
+  Create(Table) [t]
+  CREATE TABLE t<< ON CLUSTER 'new'>> (a Int8) ORDER BY a
+
+25:1 CREATE TABLE t EMPTY AS SELECT 1 AS engine
+  Create(Table) [t]
+  CREATE TABLE t<< ON CLUSTER 'new'>> EMPTY AS SELECT 1 A
+
+26:1 CREATE TABLE t CLONE AS shop.events
+  Create(Table) [t]
+    reads [shop].[events]
+  cannot add ON CLUSTER: ClickHouse does not take it with CLONE AS, which could duplicate rows; create an empty table ON CLUSTER, then copy the rows on one replica of each shard
+
+27:1 CREATE TABLE t (a Int8) ENGINE = MergeTree ORDER BY a AS SELECT clone AS a FROM (SELECT 1 AS clone)
+  Create(Table) [t] engine=MergeTree
+  CREATE TABLE t<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+
+28:1 CREATE TABLE {table:Identifier} (a Int8) ENGINE = Memory
+  Create(Table) [{table}] engine=Memory
+  parameter table: Identifier
+  E {table:Identifier}<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+
+29:1 CREATE TABLE {db:Identifier}.{table:Identifier} (a Int8) ENGINE = Memory
+  Create(Table) [{db}].[{table}] engine=Memory
+  parameter db: Identifier
+  parameter table: Identifier
+  }.{table:Identifier}<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+
+30:1 CREATE TEMPORARY TABLE t (a Int8) ENGINE = Memory
+  Create(Table) [t] temporary engine=Memory
+  cannot add ON CLUSTER: temporary tables and views exist in one session only
+
+31:1 ATTACH TABLE t
+  Attach(Table) [t]
+  ATTACH TABLE t<< ON CLUSTER 'new'>>
+
+32:1 ATTACH TABLE shop.t UUID '00000000-0000-0000-0000-000000000001' (a Int8) ENGINE = Memory
+  Attach(Table) [shop].[t] engine=Memory
+  0-0000-000000000001'<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+
+33:1 ATTACH TABLE t FROM '/data/t' (a Int8) ENGINE = File(CSV)
+  Attach(Table) [t] engine=File
+  BLE t FROM '/data/t'<< ON CLUSTER 'new'>> (a Int8) ENGINE = F
+
+34:1 ATTACH TABLE t AS NOT REPLICATED
+  Attach(Table) [t]
+   t AS NOT REPLICATED<< ON CLUSTER 'new'>>
+
+35:1 create table T/**/on/**/cluster/**/C/**/(a Int8)engine=Memory
+  Create(Table) [T] engine=Memory cluster=C
+  **/on/**/cluster/**/<<'new'>>/**/(a Int8)engine=M
+
+38:1 CREATE VIEW v AS SELECT 1
+  Create(View) [v]
+  CREATE VIEW v<< ON CLUSTER 'new'>> AS SELECT 1
+
+39:1 CREATE OR REPLACE VIEW shop.v ON CLUSTER c AS SELECT * FROM t WHERE a = {a:Int8}
+  Create(View) [shop].[v] or_replace cluster=c
+    reads [t]
+  parameter a: Int8
+   REPLACE VIEW shop.v<< ON CLUSTER 'new'>> AS SELECT * FROM t 
+
+40:1 CREATE VIEW v DEFINER = 'ann@%' SQL SECURITY DEFINER AS SELECT 1
+  Create(View) [v]
+  CREATE VIEW v<< ON CLUSTER 'new'>> DEFINER = 'ann@%' S
+
+41:1 CREATE MATERIALIZED VIEW v TO shop.t (a UInt64) AS SELECT sumState(x) AS a FROM src GROUP BY y
+  Create(MaterializedView) [v]
+    reads [src]
+   MATERIALIZED VIEW v<< ON CLUSTER 'new'>> TO shop.t (a UInt64
+
+42:1 CREATE MATERIALIZED VIEW IF NOT EXISTS v ENGINE = AggregatingMergeTree ORDER BY a POPULATE AS SELECT
+  Create(MaterializedView) [v] if_not_exists engine=AggregatingMergeTree
+  VIEW IF NOT EXISTS v<< ON CLUSTER 'new'>> ENGINE = Aggregatin
+
+43:1 CREATE MATERIALIZED VIEW v TO engine AS SELECT 1 AS a
+  Create(MaterializedView) [v]
+   MATERIALIZED VIEW v<< ON CLUSTER 'new'>> TO engine AS SELECT
+
+44:1 CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR OFFSET 5 MINUTE RANDOMIZE FOR 10 MINUTE DEPENDS ON s
+  Create(MaterializedView) [v]
+   MATERIALIZED VIEW v<< ON CLUSTER 'new'>> REFRESH EVERY 1 HOU
+
+45:1 CREATE MATERIALIZED VIEW v REFRESH AFTER 1 DAY ENGINE = Memory AS SELECT 1 AS a
+  Create(MaterializedView) [v] engine=Memory
+   MATERIALIZED VIEW v<< ON CLUSTER 'new'>> REFRESH AFTER 1 DAY
+
+46:1 ATTACH MATERIALIZED VIEW v UUID '00000000-0000-0000-0000-000000000001' TO INNER UUID '00000000-0000-
+  Attach(MaterializedView) [v] engine=Memory
+  0-0000-000000000001'<< ON CLUSTER 'new'>> TO INNER UUID '0000
+
+47:1 CREATE TEMPORARY VIEW v AS SELECT 1
+  Create(View) [v] temporary
+  cannot add ON CLUSTER: temporary tables and views exist in one session only
+
+50:1 CREATE DATABASE shop
+  Create(Database) [shop]
+  CREATE DATABASE shop<< ON CLUSTER 'new'>>
+
+51:1 CREATE DATABASE IF NOT EXISTS shop ON CLUSTER c ENGINE = Replicated('/clickhouse/databases/{uuid}', 
+  Create(Database) [shop] if_not_exists engine=Replicated cluster=c
+  E IF NOT EXISTS shop<< ON CLUSTER 'new'>> ENGINE = Replicated
+
+52:1 ATTACH DATABASE shop ENGINE = Atomic
+  Attach(Database) [shop] engine=Atomic
+  ATTACH DATABASE shop<< ON CLUSTER 'new'>> ENGINE = Atomic
+
+53:1 CREATE DICTIONARY d (id UInt64, name String DEFAULT '?;' EXPRESSION upper(name) HIERARCHICAL)\nPRIMA
+  Create(Dictionary) [d]
+    reads and what is unclear
+  CREATE DICTIONARY d<< ON CLUSTER 'new'>> (id UInt64, name St
+
+55:1 CREATE OR REPLACE DICTIONARY shop.d ON CLUSTER c (id UInt64) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FL
+  Create(Dictionary) [shop].[d] or_replace cluster=c
+  CE DICTIONARY shop.d<< ON CLUSTER 'new'>> (id UInt64) PRIMARY
+
+56:1 CREATE FUNCTION f AS (x, y) -> x || ';' || y
+  Create(Function) [f]
+  CREATE FUNCTION f<< ON CLUSTER 'new'>> AS (x, y) -> x || '
+
+57:1 CREATE OR REPLACE FUNCTION f ON CLUSTER c AS x -> x + 1
+  Create(Function) [f] or_replace cluster=c
+  R REPLACE FUNCTION f<< ON CLUSTER 'new'>> AS x -> x + 1
+
+58:1 CREATE NAMED COLLECTION n AS url = 'https://x/;', secret = 'a;b' NOT OVERRIDABLE
+  Create(NamedCollection) [n]
+  E NAMED COLLECTION n<< ON CLUSTER 'new'>> AS url = 'https://x
+
+59:1 CREATE NAMED COLLECTION IF NOT EXISTS n ON CLUSTER c AS a = 1
+  Create(NamedCollection) [n] if_not_exists cluster=c
+  TION IF NOT EXISTS n<< ON CLUSTER 'new'>> AS a = 1
+
+62:1 CREATE INDEX i ON shop.t (a) TYPE minmax GRANULARITY 1
+  Alter(Table) [shop].[t]
+    AddIndex [i]
+  TE INDEX i ON shop.t<< ON CLUSTER 'new'>> (a) TYPE minmax GRA
+
+63:1 CREATE INDEX IF NOT EXISTS i ON t ON CLUSTER c (a) TYPE minmax
+  Alter(Table) [t] cluster=c
+    AddIndex [i] if_not_exists
+  IF NOT EXISTS i ON t<< ON CLUSTER 'new'>> (a) TYPE minmax
+
+65:1 CREATE WORKLOAD w IN parent SETTINGS max_requests = 100
+  Create(Workload) [w]
+  CREATE WORKLOAD w<< ON CLUSTER 'new'>> IN parent SETTINGS 
+
+66:1 CREATE RESOURCE r (READ DISK s3, WRITE DISK s3)
+  Create(Resource) [r]
+  CREATE RESOURCE r<< ON CLUSTER 'new'>> (READ DISK s3, WRIT
+
+67:1 CREATE TABLE a AS from.t ENGINE = Memory
+  Create(Table) [a] engine=Memory
+  CREATE TABLE a<< ON CLUSTER 'new'>> AS from.t ENGINE =

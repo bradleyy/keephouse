@@ -1,0 +1,29 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+<clickhouse>
+    <!-- The reasons for these settings are in keephouse's repository, in crates/keephouse-bootstrap/src/config.rs. -->
+    <listen_host>0.0.0.0</listen_host>
+    <logger>
+        <level>information</level>
+        <size>100M</size>
+        <count>5</count>
+    </logger>
+    <keeper_server>
+        <tcp_port>9181</tcp_port>
+        <server_id>5</server_id>
+        <log_storage_path>/var/lib/clickhouse-keeper/logs</log_storage_path>
+        <snapshot_storage_path>/var/lib/clickhouse-keeper/snapshots</snapshot_storage_path>
+        <data_storage_path>/var/lib/clickhouse-keeper/data</data_storage_path>
+        <enable_reconfiguration>true</enable_reconfiguration>
+        <four_letter_word_white_list>conf,cons,crst,envi,ruok,srst,srvr,stat,wchs,dirs,mntr,isro,apiv,csnp,lgif,rqld,rclc,ydld</four_letter_word_white_list>
+    </keeper_server>
+    <prometheus>
+        <endpoint>/metrics</endpoint>
+        <port>9364</port>
+        <metrics>true</metrics>
+        <events>true</events>
+        <asynchronous_metrics>true</asynchronous_metrics>
+    </prometheus>
+</clickhouse>

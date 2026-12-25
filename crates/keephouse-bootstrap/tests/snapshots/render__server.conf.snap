@@ -1,0 +1,14 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+[Unit]
+Requires=keephouse-data-volume.service
+After=keephouse-data-volume.service
+AssertPathIsMountPoint=/var/lib/clickhouse
+After=var-lib-clickhouse.mount clickhouse-keeper.service
+
+[Service]
+ExecStartPre=/usr/bin/mountpoint -q /var/lib/clickhouse
+ExecStartPre=/usr/bin/test -s /etc/clickhouse-server/config.d/zz-keephouse-secrets.xml
+LimitCORE=0

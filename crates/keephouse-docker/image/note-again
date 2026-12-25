@@ -1,0 +1,12 @@
+#!/bin/bash
+# `kh` believes the note about the disk only when it is later than the start of this machine, because an older one may
+# be from before the last stop. Kiri writes the time of the start down a little after the first program began, so the
+# first note can be too early. This writes the same note again for two minutes, with the time of now.
+set -u
+
+seen=/var/lib/kh-local/seen
+read -r _ disk <"$seen/mounted" || exit 1
+for pause in 0.2 0.3 0.5 1 1 2 2 3 5 5 10 10 20 30 30; do
+  sleep "$pause"
+  echo "$(date -u +%FT%T.%NZ) $disk" >"$seen/../again.tmp" && mv "$seen/../again.tmp" "$seen/mounted"
+done

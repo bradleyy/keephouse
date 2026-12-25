@@ -1,0 +1,61 @@
+#!/bin/bash
+# Runs at every boot. It says which disk is mounted, and that the machine takes commands. At the first
+# boot it also runs the user data, as cloud-init does, and says how that went: to `cloud-init status`,
+# and in the files that keephouse-bootstrap uses on EC2.
+set -u
+
+state=/var/lib/kh-local
+log=/var/log/cloud-init-output.log
+own_id=/var/lib/cloud/data/instance-id
+progress=/run/keephouse/bootstrap
+mkdir -p /run/keephouse /run/kh-local
+
+# Docker mounts files from a folder that has the container's id for its name. Kiri has the container's own files in
+# such a folder, and names it twice in one line.
+grep -oE '/containers/[0-9a-f]{64}/' /proc/self/mountinfo | head -n 1 | cut -d/ -f3 >"$own_id"
+
+# The folder that was mounted, which is not always the one that a mount at this moment would find.
+# The time tells this boot's line from an older one.
+folder=$(findmnt -no FSROOT /var/lib/clickhouse | tail -n 1)
+disk=none
+case $folder in */_data/disks/*) disk=${folder##*/} ;; esac
+echo "$(date -u +%FT%T.%NZ) $disk" >"$state/mounted.tmp" && mv "$state/mounted.tmp" "$state/seen/mounted"
+systemctl start --no-block note-again
+touch /run/kh-local/up
+
+finish() {
+  if [ "$1" = "done" ]; then
+    cp "$own_id" /var/lib/keephouse/bootstrapped
+    rm -f "$progress"
+  else
+    echo "failed: the user data did not run to its end: $(tail -n 1 "$log")" >"$progress"
+  fi
+  echo "$1" >"$state/result.tmp" && mv "$state/result.tmp" "$state/result"
+  exit 0
+}
+
+if [ -e "$state/result" ]; then finish "$(cat "$state/result")"; fi
+echo running >"$progress"
+# It came on a volume, because Docker shows labels and variables to everybody. No copy stays there.
+if [ ! -e "$state/user-data" ]; then
+  install -m 0700 "$state/boot/user-data" "$state/user-data.tmp" 2>>"$log" || finish error
+  mv "$state/user-data.tmp" "$state/user-data"
+fi
+rm -f "$state/boot/user-data"
+# The disk comes with a later boot, and the user data starts services that need it.
+if ! has-disk; then
+  echo 'waiting for the disk' >"$progress"
+  exec sleep infinity
+fi
+
+if [ -e "$state/started" ]; then
+  echo "the node went down while the user data ran, and it is not run a second time" >>"$log"
+  finish error
+elif [ ! -s "$state/user-data" ]; then
+  finish "done"
+elif [ "$(head -c 2 "$state/user-data")" != "#!" ]; then
+  echo "user data does not start with #!, so it was not run" >>"$log"
+  finish error
+fi
+touch "$state/started"
+if "$state/user-data" </dev/null >>"$log" 2>&1; then finish "done"; else finish error; fi

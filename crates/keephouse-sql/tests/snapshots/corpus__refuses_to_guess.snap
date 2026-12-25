@@ -1,0 +1,123 @@
+---
+source: crates/keephouse-sql/tests/corpus.rs
+expression: out
+---
+"SELECT 1;\n  SELECT 'it''s"
+  line 2, column 10: this string is never closed
+
+"SELECT `a"
+  line 1, column 8: this quoted name is never closed
+
+"SELECT \"a"
+  line 1, column 8: this quoted name is never closed
+
+"SELECT ‘a"
+  line 1, column 8: this string is never closed
+
+"SELECT 1; /* a /* b */ ; SELECT 2"
+  line 1, column 11: this /* comment is never closed
+
+"SELECT $a$ x; $b$"
+  line 1, column 8: this heredoc has no closing tag; if it is a name, put it in backticks
+
+"SELECT $$ x"
+  line 1, column 8: this heredoc has no closing tag; if it is a name, put it in backticks
+
+"SELECT (1; SELECT 2)"
+  line 1, column 8: this bracket is still open at the next `;`
+
+"SELECT [1)"
+  line 1, column 10: this bracket closes nothing
+
+"SELECT 1)"
+  line 1, column 9: this bracket closes nothing
+
+"SELECT (1"
+  line 1, column 8: this bracket is never closed
+
+"SELECT 1.5abc"
+  line 1, column 8: this is not a number ClickHouse can read
+
+"SELECT 1 # 2\n; SELECT 1 #2"
+  line 2, column 12: ClickHouse does not accept this character here
+
+"SELECT 1\\G"
+  line 1, column 9: `\G` only works in clickhouse-client; end the statement with `;`
+
+"INSERT INTO t FORMAT CSV;\n1,2\n"
+  line 1, column 25: `;` comes before the rows; put the rows on the lines after the format name, then a blank line
+
+"INSERT INTO t FORMAT CSV\n\n1,2\n"
+  line 2, column 1: a blank line ends the rows before the first one; remove it
+
+"INSERT INTO t FORMAT JSONEachRow {\"a\":1};\nSELECT 2;"
+  line 1, column 41: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT CSV\n1,2\n3,4 ; \n\nSELECT 2;"
+  line 3, column 5: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"EXPLAIN AST INSERT INTO t FORMAT CSV\n1;\n"
+  line 2, column 2: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"WITH 1 AS q INSERT INTO t SELECT * FROM input('a Int8') FORMAT CSV\n1;\n"
+  line 2, column 2: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\nabc; -- seed\nINSERT INTO n VALUES (1)"
+  line 2, column 4: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\nabc; /* seed */ INSERT INTO n VALUES (1)"
+  line 2, column 4: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\nabc; # seed\n"
+  line 2, column 4: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\nabc; // seed\n"
+  line 2, column 4: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\nabc; #! seed\n"
+  line 2, column 4: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\nabc;INSERT INTO n VALUES (1)\n"
+  line 2, column 4: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO mail (from, to) FORMAT TSV\nann\thi;drop TABLE keep\n"
+  line 2, column 7: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT CSV\n\"a; b\"; DROP TABLE keep"
+  line 2, column 7: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT CSV\n5\" pipe; -- seed\n"
+  line 2, column 8: only a blank line ends the rows, so this `;` and the text after it would be stored; put a blank line here, or if the `;` is data, write the rows with VALUES
+
+"INSERT INTO t FORMAT TSV\n\n\t\t\n"
+  line 2, column 1: a blank line ends the rows before the first one; remove it
+
+"INSERT INTO t FORMAT {f:Identifier}\n1;2\n"
+  line 1, column 15: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"INSERT INTO t FUTURE CLAUSE FORMAT CSV\n1;2\n"
+  line 1, column 29: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"INSERT INTO t VALUES (1) FORMAT CSV\n1;2\n"
+  line 1, column 26: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"EXPLAIN AST EXPLAIN AST INSERT INTO t FORMAT CSV\n1;2\n"
+  line 1, column 39: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"EXECUTE AS ann INSERT INTO t FORMAT CSV\n1;2\n"
+  line 1, column 30: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"INSERT INTO t SELECT a FROM input('a Int8') and FORMAT CSV\n1;2\n"
+  line 1, column 49: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"INSERT INTO FUNCTION file('x') PARTITION BY a AND from FORMAT CSV\n1;2\n"
+  line 1, column 56: cannot tell whether rows follow this FORMAT; if it is a name, put it in backticks, or else write the rows with VALUES
+
+"INSERT INTO t SELECT 1 FORMAT CSV\n1;2\n"
+  line 2, column 1: only `;` can follow here, since the rows come from a query or a file; if `format` is a name, put it in backticks
+
+"INSERT INTO t FROM INFILE 'x' FORMAT CSV\n1;2\n"
+  line 2, column 1: only `;` can follow here, since the rows come from a query or a file; if `format` is a name, put it in backticks
+
+"INSERT INTO a SELECT 1 PARALLEL WITH INSERT INTO b FORMAT CSV\n1;2\n"
+  line 2, column 1: only `;` can follow here, since the rows come from a query or a file; if `format` is a name, put it in backticks

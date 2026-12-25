@@ -1,0 +1,11 @@
+---
+source: crates/keephouse-cli/tests/commands.rs
+expression: ran.out
+---
+  - Give events the column code
+    Old rows get an empty text.
+  - Sort events by code
+    This copies the whole table.
+    This deletes data for good.
+Note: The setting index_granularity is not compared.
+Wrote migrations/0003_x.sql, with 2 steps. Read it before you apply it.

@@ -1,0 +1,50 @@
+---
+source: crates/keephouse-cli/tests/commands.rs
+expression: "backend.asked.lock().unwrap().join(\"\\n\")"
+---
+prod: ReplaceNode { node: "a", policy: RemovalPolicy { min_healthy_peers: 1, max_peer_delay_secs: 60, accept_unknown_parts: true, accept_lost_parts: 0, accept_unreplicated_loss: false } }
+prod: RemoveNode { node: "a", policy: RemovalPolicy { min_healthy_peers: 1, max_peer_delay_secs: 60, accept_unknown_parts: false, accept_lost_parts: 0, accept_unreplicated_loss: true } }
+prod: AddNode(Server { shard: "2" })
+prod: AddNode(Keeper)
+prod: AddNode(Both { shard: "2" })
+prod: Restart(Restart { service: Server, node: None, accept_outage: false })
+prod: Restart(Restart { service: Server, node: Some("a"), accept_outage: true })
+prod: Restart(Restart { service: Keeper, node: None, accept_outage: false })
+prod: Upgrade { service: Server, version: "26.8.74.6", downgrade: false, accept_outage: false }
+prod: Upgrade { service: Server, version: "26.3", downgrade: true, accept_outage: true }
+prod: Upgrade { service: Keeper, version: "26.8", downgrade: false, accept_outage: false }
+prod: FinishUpgrade { accept_outage: false }
+prod: Abandon
+prod: CreateBackup { place: BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, kind: Full }
+prod: CreateBackup { place: BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, kind: Incremental }
+prod: RestoreBackup { place: BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, backup: "old", wanted: Wanted { tables: [], into_tables_with_rows: false } }
+prod: RestoreBackup { place: BackupPlace { location: "s3://b/x", cluster: ClusterName("old") }, backup: "old", wanted: Wanted { tables: [("a", "b"), ("c", "d.e")], into_tables_with_rows: true } }
+prod: PruneBackups { place: BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, keep: 3 }
+prod: Migrate { files: Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, goal: Latest }
+prod: Migrate { files: Migrations { dir: "ch", database: Some("shop"), wait: Some(5s), leave_behind: ["a:9000", "b:9000"] }, goal: Through("0002_x") }
+prod: Migrate { files: Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, goal: Revert("0002_x") }
+prod: RepairHosts(Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
+prod: ("compare", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
+prod: ("compare", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
+local: LocalUp(Wanted { keepers: None, shards: None, replicas: None, version: None })
+local: LocalUp(Wanted { keepers: Some(3), shards: Some(2), replicas: Some(3), version: Some("26.3") })
+prod: LocalDown
+prod: ("settle", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Verdict { migration: "0002_x", step: Some(3), ruling: Done })
+prod: ("settle", Migrations { dir: "migrations", database: Some("shop"), wait: None, leave_behind: [] }, Verdict { migration: "0002_x", step: None, ruling: NotRun })
+prod: "status"
+prod: ("doctor", [])
+prod: ("doctor", ["node", "replication/lag"])
+prod: ("backups", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") })
+prod: ("backups", BackupPlace { location: "s3://b/x", cluster: ClusterName("old") })
+prod: ("verify", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, "old", Objects)
+prod: ("verify", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, "old", Contents)
+no cluster: ("new", "ch", "x")
+prod: ("make", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Wish { answers: Answers { renamed: {}, dropped: {} }, name: None, check: false, .. })
+prod: ("make", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Wish { answers: Answers { renamed: {"a": "b", "c.d": "e"}, dropped: {"f"} }, name: Some("x"), check: true, .. })
+prod: ("plan", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Latest)
+prod: ("plan", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Through("0002_x"))
+prod: ("plan", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Through("0002_x"))
+prod: ("plan", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Revert("0002_x"))
+prod: ("migrations", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
+prod: ("check", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
+local: "local status"

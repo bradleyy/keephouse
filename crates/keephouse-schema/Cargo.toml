@@ -1,0 +1,27 @@
+[package]
+name = "keephouse-schema"
+description = "Compare and copy ClickHouse schemas between nodes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+keephouse-core.workspace = true
+keephouse-server.workspace = true
+keephouse-sql.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+uuid.workspace = true

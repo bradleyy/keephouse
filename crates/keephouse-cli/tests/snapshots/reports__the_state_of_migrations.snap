@@ -1,0 +1,18 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+assertion_line: 803
+expression: ran.out
+---
+MIGRATION     STATE           APPLIED AT            DETAIL
+0001_init     applied         2026-12-23T02:00:00Z  -
+0002_add_sku  applied         2026-12-23T02:00:00Z  somebody said so; its
+                                                    statements did not run
+0003_retype   partly applied  -                     stopped at step 2: cannot
+                                                    parse 'x' as a number;
+                                                    nobody knows yet whether
+                                                    that step ran
+0004_drop     pending         -                     -
+0005_gone     applied, file   -                     -
+              missing
+
+At work: process 7 on ops-1, which applies migrations

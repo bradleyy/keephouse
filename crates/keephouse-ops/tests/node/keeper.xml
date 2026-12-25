@@ -1,0 +1,20 @@
+<clickhouse>
+    <listen_host>0.0.0.0</listen_host>
+    <logger><level>information</level><size>50M</size><count>1</count></logger>
+    <max_connections>512</max_connections>
+    <keeper_server>
+        <!-- Not on the data disk, as keephouse-bootstrap has it. -->
+        <log_storage_path>/var/lib/clickhouse-keeper/logs</log_storage_path>
+        <snapshot_storage_path>/var/lib/clickhouse-keeper/snapshots</snapshot_storage_path>
+        <data_storage_path>/var/lib/clickhouse-keeper/data</data_storage_path>
+        <enable_reconfiguration>true</enable_reconfiguration>
+        <four_letter_word_white_list>*</four_letter_word_white_list>
+        <coordination_settings>
+            <!-- Sessions of dead nodes must expire quickly in tests. -->
+            <min_session_timeout_ms>1000</min_session_timeout_ms>
+            <session_timeout_ms>30000</session_timeout_ms>
+            <operation_timeout_ms>5000</operation_timeout_ms>
+            <raft_logs_level>information</raft_logs_level>
+        </coordination_settings>
+    </keeper_server>
+</clickhouse>

@@ -1,0 +1,37 @@
+---
+source: crates/keephouse-cli/tests/commands.rs
+expression: ran.out
+---
+Plan for cluster prod: replace node ch-1-2
+Node: ch-1-2 (i-0ch-1-2), shard 1, eu-west-1a
+Config: /work/kh.toml
+
+  1. Check that shard 1 keeps a healthy replica (changes nothing)
+  2. Launch a machine like ch-1-2 (can be undone)
+  3. Copy the schema and wait for all data parts (can be undone)
+  4. Stop sending clients to ch-1-2 (takes a node out of service for a while)
+  5. Destroy the old machine i-0ch-1-2 and its disks (CANNOT BE UNDONE)
+
+It will not:
+  - Destroy ch-1-2 unless another replica of its shard is healthy and has all of
+    its data
+  - Take a second node out of service
+
+A step cannot be undone. To go ahead, type ch-1-2: 
+Running 5 steps.
+[1/5] Check that shard 1 keeps a healthy replica
+      working on it
+      Done.
+[2/5] Launch a machine like ch-1-2
+      working on it
+      Done.
+[3/5] Copy the schema and wait for all data parts
+      working on it
+      Done.
+[4/5] Stop sending clients to ch-1-2
+      working on it
+      Done.
+[5/5] Destroy the old machine i-0ch-1-2 and its disks
+      working on it
+      Done.
+All steps are done.

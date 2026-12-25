@@ -1,0 +1,54 @@
+-- Runs from top to bottom on a real cluster, each statement with the clause added.
+
+CREATE DATABASE shop;
+CREATE TABLE shop.t (p Int8, v UInt32) ENGINE = ReplicatedMergeTree('/t/{uuid}', '{replica}') PARTITION BY p ORDER BY v;
+CREATE TABLE shop.u AS shop.t ENGINE = MergeTree ORDER BY v;
+CREATE VIEW shop.v AS SELECT * FROM shop.t;
+CREATE OR REPLACE VIEW shop.v AS SELECT v FROM shop.t;
+CREATE MATERIALIZED VIEW shop.stored ENGINE = MergeTree ORDER BY v AS SELECT v FROM shop.t;
+CREATE MATERIALIZED VIEW shop.copied TO shop.u AS SELECT v FROM shop.t;
+CREATE DICTIONARY shop.d (v UInt64, p Int8) PRIMARY KEY v
+    SOURCE(CLICKHOUSE(TABLE 't' DB 'shop')) LIFETIME(0) LAYOUT(FLAT());
+CREATE FUNCTION f AS x -> x + 1;
+CREATE NAMED COLLECTION n AS a = 1;
+CREATE USER ann IDENTIFIED WITH no_password;
+CREATE ROLE r;
+CREATE ROW POLICY p ON shop.t USING v > 0 TO ann;
+CREATE QUOTA q FOR INTERVAL 1 HOUR MAX QUERIES 10 TO ann;
+CREATE SETTINGS PROFILE s SETTINGS max_threads = 1;
+GRANT SELECT ON shop.t TO ann;
+GRANT r TO ann;
+REVOKE SELECT ON shop.t FROM ann;
+ALTER USER ann SETTINGS max_threads = 2;
+ALTER TABLE shop.t ADD COLUMN a String DEFAULT 'x;y' AFTER v, ADD INDEX i p TYPE minmax;
+ALTER TABLE shop.t MODIFY COLUMN a LowCardinality(String), COMMENT COLUMN a 'c';
+CREATE INDEX j ON shop.t (v) TYPE minmax;
+DROP INDEX j ON shop.t;
+ALTER DATABASE shop MODIFY COMMENT 'x';
+-- since 26.12
+SET DEFAULT ROLE r TO ann;
+ALTER TABLE shop.t UPDATE a = 'z' WHERE v = 1;
+DELETE FROM shop.t WHERE v = 2;
+OPTIMIZE TABLE shop.t FINAL;
+SYSTEM STOP MERGES shop.t;
+SYSTEM START MERGES shop.t;
+SYSTEM SYNC REPLICA shop.t;
+SYSTEM RELOAD DICTIONARY shop.d;
+SYSTEM DROP MARK CACHE;
+SYSTEM DROP REPLICA 'gone' FROM TABLE shop.t;
+RENAME TABLE shop.u TO shop.w;
+EXCHANGE TABLES shop.w AND shop.t;
+DETACH TABLE shop.t;
+ATTACH TABLE shop.t;
+TRUNCATE TABLE shop.t;
+DROP DICTIONARY shop.d;
+DROP TABLE shop.t SYNC;
+DROP VIEW shop.v;
+DROP FUNCTION f;
+DROP NAMED COLLECTION n;
+DROP ROW POLICY p ON shop.t;
+DROP USER ann;
+DROP ROLE r;
+DROP QUOTA q;
+DROP SETTINGS PROFILE s;
+DROP DATABASE shop SYNC;

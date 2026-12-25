@@ -1,0 +1,4 @@
+[Service]
+ExecStart=/usr/bin/python3 /test/mock_aws.py
+[Install]
+WantedBy=multi-user.target

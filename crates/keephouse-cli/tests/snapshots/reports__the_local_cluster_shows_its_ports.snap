@@ -1,0 +1,13 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: ran.out
+---
+NODE      SHARD  RUNS        STATE            HTTP             NATIVE
+ch-1-1    1      ClickHouse  well             127.0.0.1:55012  127.0.0.1:55013
+ch-1-2    1      ClickHouse  not well         127.0.0.1:55014  127.0.0.1:55015
+keeper-1  -      Keeper      could not check  -                -
+
+Not known to be well:
+  - ch-1-2: its tables are read-only
+  - keeper-1: timed out after 5s waiting for an answer to SELECT 1 through the
+    command channel

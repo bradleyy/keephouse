@@ -1,0 +1,17 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+[Unit]
+Description=Find, check and mount the disk with ClickHouse's data
+After=local-fs.target systemd-udevd.service
+Before=clickhouse-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/keephouse/data-volume
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

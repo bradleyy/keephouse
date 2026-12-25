@@ -1,0 +1,12 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: keeper_compatibility_pin().contents
+---
+<clickhouse>
+    <!-- Written by kh upgrade. It goes away when every member runs the new version. -->
+    <keeper_server>
+        <coordination_settings>
+            <write_snapshot_version>6</write_snapshot_version>
+        </coordination_settings>
+    </keeper_server>
+</clickhouse>

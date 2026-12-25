@@ -1,0 +1,24 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: ran.out
+---
+Plan for cluster prod: bring hosts up to date with the migrations in migrations
+Database: shop, on ch-1-1:9000, ch-1-2:9000
+
+ch-1-2:9000
+  - The host joined after the migrations had run and has no table events
+    Runs: CREATE TABLE shop.events
+      (
+          `id` UInt64
+      )
+      ENGINE = MergeTree
+      ORDER BY id
+  - The table old is left over
+    Runs: DROP TABLE shop.old
+    This deletes data for good.
+ch-2-1:9000
+  - The table facts lacks rows
+    Left to you: Copy the rows from ch-1-1:9000
+
+Not known to be up to date:
+  - ch-2-2:9000: connection refused

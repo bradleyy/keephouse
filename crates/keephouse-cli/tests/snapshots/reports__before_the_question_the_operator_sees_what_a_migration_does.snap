@@ -1,0 +1,45 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: ran.out
+---
+Plan for cluster prod: run the pending migrations in migrations
+Database: shop
+Config: /work/kh.toml
+An earlier run of this did not finish. This one goes on from there.
+
+  1. 0002_add_sku (can be undone)
+     - line 3: ALTER TABLE events ADD COLUMN sku String
+     Undo: kh migrate down 0002_add_sku
+  2. 0003_retype (can be undone)
+     - line 3: ALTER TABLE events MODIFY COLUMN sku LowCardinality(String)
+       Writes columns again: 2000000 rows, 1.5 GiB, about 90 s, needs 1.5 GiB
+       free and has 1.0 TiB.
+       Queries go on meanwhile.
+     Undo: only by hand, because the file has no `-- down` part
+  3. 0004_drop, from where it stopped (CANNOT BE UNDONE)
+     - line 3: ALTER TABLE events DROP COLUMN old
+       This deletes data for good.
+       An earlier run did not see how this ended, so that is looked up first.
+     Undo: not possible for everything it does
+
+Warning: ch-1-2:9000 answers slowly
+
+It will not:
+  - Take a backup first
+
+You accept:
+  - ch-1-3:9000 misses this. `kh migrate repair` brings it up to date when it is
+    back.
+
+A step cannot be undone. To go ahead, type shop: 
+Running 3 steps.
+[1/3] apply 0002_add_sku
+      working on it
+      Done.
+[2/3] apply 0003_retype
+      working on it
+      Done.
+[3/3] apply 0004_drop
+      working on it
+      Done.
+All steps are done.

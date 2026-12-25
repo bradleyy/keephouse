@@ -1,0 +1,134 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: status
+---
+{
+  "checked_at": "2026-12-23T20:00:00Z",
+  "cluster": "prod",
+  "keeper": {
+    "health": "degraded",
+    "line": "leader ch-1-1, 2 of 3 members answer"
+  },
+  "nodes": [
+    {
+      "differences": {
+        "seen": []
+      },
+      "keeper": {
+        "seen": {
+          "role": "leader",
+          "version": "26.8.74.6",
+          "votes": {
+            "seen": true
+          }
+        }
+      },
+      "node": {
+        "address": null,
+        "cluster": "prod",
+        "data_disks": null,
+        "host": "ch-1-1.internal",
+        "id": "i-0ch-1-1",
+        "image": null,
+        "keeper_id": null,
+        "launched_at": null,
+        "machine_type": null,
+        "name": "ch-1-1",
+        "operation": null,
+        "phase": "active",
+        "replica": "ch-1-1",
+        "roles": [
+          "server"
+        ],
+        "shard": "1",
+        "state": "running",
+        "tags": {},
+        "zone": "eu-west-1a"
+      },
+      "server": {
+        "seen": {
+          "disks": {
+            "seen": []
+          },
+          "tables": {
+            "seen": {
+              "apart": {
+                "seen": 0
+              },
+              "lag_secs": {
+                "seen": 0
+              },
+              "log_unread": {
+                "seen": 0
+              },
+              "missing": {
+                "seen": 0
+              },
+              "queue_size": 0,
+              "readonly": 0,
+              "replicated": 12,
+              "same_replica_as": [],
+              "waiting_secs": {
+                "seen": 0
+              }
+            }
+          },
+          "uptime_secs": 86400,
+          "version": "26.8.74.6"
+        }
+      },
+      "traffic": {
+        "seen": {
+          "state": "serving"
+        }
+      }
+    },
+    {
+      "differences": {
+        "seen": []
+      },
+      "keeper": {
+        "unknown": "timed out after 5s waiting for an answer to SELECT 1 through the command channel"
+      },
+      "node": {
+        "address": null,
+        "cluster": "prod",
+        "data_disks": null,
+        "host": "keeper-3.internal",
+        "id": "i-0keeper-3",
+        "image": null,
+        "keeper_id": null,
+        "launched_at": null,
+        "machine_type": null,
+        "name": "keeper-3",
+        "operation": null,
+        "phase": "active",
+        "replica": null,
+        "roles": [
+          "keeper"
+        ],
+        "shard": null,
+        "state": "running",
+        "tags": {},
+        "zone": "eu-west-1a"
+      },
+      "server": null,
+      "traffic": null
+    }
+  ],
+  "notes": [
+    "The clock of this computer is 40 s ahead of the nodes."
+  ],
+  "shards": [
+    {
+      "health": "degraded",
+      "line": "2 replicas, 1 of them behind",
+      "shard": "1"
+    },
+    {
+      "health": "failing",
+      "line": "no replica takes writes",
+      "shard": "2"
+    }
+  ]
+}

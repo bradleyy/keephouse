@@ -1,0 +1,3 @@
+# CLICKHOUSE_URL and CLICKHOUSE_PASSWORD come from the environment.
+user = "shop"
+database = "shop"

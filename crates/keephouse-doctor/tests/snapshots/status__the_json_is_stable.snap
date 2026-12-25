@@ -1,0 +1,111 @@
+---
+source: crates/keephouse-doctor/tests/status.rs
+assertion_line: 109
+expression: json
+---
+{
+  "checked_at": null,
+  "cluster": "sim",
+  "keeper": {
+    "health": "degraded",
+    "line": "2 of 3 members answer, s1r1 leads; s1r2 does not answer; Keeper stops if one more fails"
+  },
+  "nodes": [
+    {
+      "differences": {
+        "seen": []
+      },
+      "keeper": {
+        "seen": {
+          "role": "leader",
+          "version": "26.8.74.6",
+          "votes": {
+            "seen": true
+          }
+        }
+      },
+      "node": {
+        "name": "s1r1"
+      },
+      "server": {
+        "seen": {
+          "disks": {
+            "seen": [
+              {
+                "free_bytes": 400000,
+                "is_broken": false,
+                "is_read_only": false,
+                "name": "default",
+                "path": "/var/lib/clickhouse/",
+                "total_bytes": 1000000
+              }
+            ]
+          },
+          "tables": {
+            "seen": {
+              "apart": {
+                "unknown": "s1r2 does not say which Keeper paths it uses"
+              },
+              "lag_secs": {
+                "seen": 0
+              },
+              "log_unread": {
+                "seen": 0
+              },
+              "missing": {
+                "unknown": "it may lack tables that only s1r2 has"
+              },
+              "queue_size": 0,
+              "readonly": 0,
+              "replicated": 1,
+              "same_replica_as": [],
+              "waiting_secs": {
+                "seen": 0
+              }
+            }
+          },
+          "uptime_secs": 0,
+          "version": "26.8.74.6"
+        }
+      },
+      "traffic": {
+        "seen": {
+          "state": "serving"
+        }
+      }
+    },
+    {
+      "differences": {
+        "unknown": "the machine s1r2 is stopped"
+      },
+      "keeper": {
+        "unknown": "the machine s1r2 is stopped"
+      },
+      "node": {
+        "name": "s1r2"
+      },
+      "server": {
+        "unknown": "the machine s1r2 is stopped"
+      },
+      "traffic": {
+        "seen": {
+          "reason": "unhealthy: the health check fails",
+          "state": "registered"
+        }
+      }
+    }
+  ],
+  "notes": [],
+  "shards": [
+    {
+      "health": "degraded",
+      "line": "0 of 2 replicas in sync; s1r1 keeps up, but it may lack tables that only s1r2 has; s1r2 is stopped",
+      "shard": "1"
+    },
+    {
+      "health": "healthy",
+      "line": "2 of 2 replicas in sync",
+      "shard": "2"
+    }
+  ]
+}

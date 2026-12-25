@@ -1,0 +1,19 @@
+name: Idea
+description: Something kh should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do, and what is in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like kh to do?
+      description: If it could lose data or take a node down, say when kh should refuse.

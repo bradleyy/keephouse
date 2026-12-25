@@ -1,0 +1,13 @@
+#!/bin/bash
+# `cloud-init status [--wait]`: has the user data run, and did it work? Same words and exit status as
+# on an EC2 machine.
+set -u
+
+[ "${1:-}" = status ] || { echo "cloud-init on a local node knows only: status [--wait]" >&2; exit 1; }
+result=/var/lib/kh-local/result
+if [ "${2:-}" = --wait ]; then
+  until [ -e "$result" ]; do sleep 0.2; done
+fi
+result=$(cat "$result" 2>/dev/null || echo running)
+echo "status: $result"
+[ "$result" != error ]

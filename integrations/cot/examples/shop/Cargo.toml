@@ -1,0 +1,24 @@
+[package]
+name = "shop"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+clickhouse = { workspace = true, features = ["chrono", "uuid"] }
+cot = { workspace = true, features = ["postgres", "sqlite"] }
+cot-keephouse.workspace = true
+serde.workspace = true
+uuid = { workspace = true, features = ["v7"] }
+
+[dev-dependencies]
+cot = { workspace = true, features = ["test"] }
+cot-keephouse = { workspace = true, features = ["test"] }
+test-docker = { path = "../../../shared/tests/docker" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

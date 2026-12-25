@@ -1,0 +1,11 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: ran.out
+---
+BACKUP                        SIZE     NEEDS                  CLICKHOUSE
+20261223T020000Z-full         1.5 GiB  -                      26.8.74.6
+20261224T020000Z-incremental  1.5 GiB  20261223T020000Z-full  26.8.74.6
+
+What is not in them:
+  - 20261223T020000Z-full: The table app.log has no backup, because it is in
+    memory

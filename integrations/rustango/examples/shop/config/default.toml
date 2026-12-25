@@ -1,0 +1,2 @@
+[database]
+url = "sqlite://shop.sqlite3?mode=rwc"

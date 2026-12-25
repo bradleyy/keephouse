@@ -1,0 +1,180 @@
+---
+source: crates/keephouse-sql/tests/corpus.rs
+expression: "report(&common::script(name))"
+---
+1:1 CREATE USER ann
+  Create(User) [ann]
+  CREATE USER ann<< ON CLUSTER 'new'>>
+
+2:1 CREATE USER IF NOT EXISTS ann@localhost, `bob's`@'%', 'carl' IDENTIFIED WITH sha256_password BY 'p;'
+  Create(User) [ann@localhost] [bob's] [carl] if_not_exists
+   `bob's`@'%', 'carl'<< ON CLUSTER 'new'>> IDENTIFIED WITH sha
+
+3:1 CREATE USER OR REPLACE ann ON CLUSTER c HOST IP '::1'
+  Create(User) [ann] or_replace cluster=c
+   USER OR REPLACE ann<< ON CLUSTER 'new'>> HOST IP '::1'
+
+4:1 CREATE USER ann HOST ANY ON CLUSTER c
+  Create(User) [ann] cluster=c
+  TE USER ann HOST ANY<< ON CLUSTER 'new'>>
+
+5:1 CREATE USER {name:Identifier}
+  Create(User) [{name}]
+  parameter name: Identifier
+  ER {name:Identifier}<< ON CLUSTER 'new'>>
+
+6:1 ALTER USER IF EXISTS ann RENAME TO bob
+  Alter(User) [ann] if_exists
+  R USER IF EXISTS ann<< ON CLUSTER 'new'>> RENAME TO bob
+
+7:1 DROP USER IF EXISTS ann, bob ON CLUSTER c
+  Drop(User) [ann] [bob] if_exists cluster=c
+  R IF EXISTS ann, bob<< ON CLUSTER 'new'>>
+
+8:1 DROP USER ann FROM local_directory
+  Drop(User) [ann]
+  FROM local_directory<< ON CLUSTER 'new'>>
+
+9:1 CREATE ROLE r
+  Create(Role) [r]
+  CREATE ROLE r<< ON CLUSTER 'new'>>
+
+10:1 ALTER ROLE r SETTINGS max_threads = 1
+  Alter(Role) [r]
+  ALTER ROLE r<< ON CLUSTER 'new'>> SETTINGS max_thread
+
+11:1 DROP ROLE r
+  Drop(Role) [r]
+  DROP ROLE r<< ON CLUSTER 'new'>>
+
+12:1 GRANT SELECT(a, b), INSERT ON shop.t TO r WITH GRANT OPTION
+  Grant
+  GRANT<< ON CLUSTER 'new'>> SELECT(a, b), INSER
+
+13:1 GRANT ON CLUSTER c SELECT ON *.* TO ann
+  Grant cluster=c
+  GRANT<< ON CLUSTER 'new'>> SELECT ON *.* TO an
+
+14:1 GRANT r TO ann ON CLUSTER c
+  Grant cluster=c
+  GRANT r TO ann<< ON CLUSTER 'new'>>
+
+15:1 GRANT SELECT ON cluster TO ann
+  Grant
+  GRANT<< ON CLUSTER 'new'>> SELECT ON cluster T
+
+16:1 GRANT SELECT ON cluster.* TO ann
+  Grant
+  GRANT<< ON CLUSTER 'new'>> SELECT ON cluster.*
+
+17:1 REVOKE SELECT ON shop.t FROM ann
+  Revoke
+  REVOKE<< ON CLUSTER 'new'>> SELECT ON shop.t FR
+
+18:1 REVOKE ON CLUSTER c r FROM ann
+  Revoke cluster=c
+  REVOKE<< ON CLUSTER 'new'>> r FROM ann
+
+19:1 CREATE ROW POLICY p ON t USING a = 1 TO r
+  Create(RowPolicy) [p]
+  TE ROW POLICY p ON t<< ON CLUSTER 'new'>> USING a = 1 TO r
+
+20:1 CREATE ROW POLICY IF NOT EXISTS p ON a, shop.b, shop.* USING 1 AS RESTRICTIVE TO ALL
+  Create(RowPolicy) [p] if_not_exists
+  ON a, shop.b, shop.*<< ON CLUSTER 'new'>> USING 1 AS RESTRICT
+
+21:1 CREATE POLICY p, q ON CLUSTER c ON t USING 1
+  Create(RowPolicy) [p] [q] cluster=c
+  CREATE POLICY p, q<< ON CLUSTER 'new'>> ON t USING 1
+
+22:1 CREATE ROW POLICY p ON t, q ON u USING 1
+  Create(RowPolicy) [p] [q]
+  OLICY p ON t, q ON u<< ON CLUSTER 'new'>> USING 1
+
+23:1 ALTER ROW POLICY p ON t USING 2
+  Alter(RowPolicy) [p]
+  ER ROW POLICY p ON t<< ON CLUSTER 'new'>> USING 2
+
+24:1 DROP ROW POLICY IF EXISTS p ON t
+  Drop(RowPolicy) [p] if_exists
+  ICY IF EXISTS p ON t<< ON CLUSTER 'new'>>
+
+25:1 DROP POLICY p ON t ON CLUSTER c
+  Drop(RowPolicy) [p] cluster=c
+  DROP POLICY p ON t<< ON CLUSTER 'new'>>
+
+26:1 CREATE QUOTA q FOR INTERVAL 1 hour MAX queries = 10 TO r
+  Create(Quota) [q]
+  CREATE QUOTA q<< ON CLUSTER 'new'>> FOR INTERVAL 1 hour
+
+27:1 ALTER QUOTA IF EXISTS q RENAME TO p
+  Alter(Quota) [q] if_exists
+  ER QUOTA IF EXISTS q<< ON CLUSTER 'new'>> RENAME TO p
+
+28:1 DROP QUOTA q
+  Drop(Quota) [q]
+  DROP QUOTA q<< ON CLUSTER 'new'>>
+
+29:1 CREATE SETTINGS PROFILE s SETTINGS max_threads = 1 TO r
+  Create(SettingsProfile) [s]
+  E SETTINGS PROFILE s<< ON CLUSTER 'new'>> SETTINGS max_thread
+
+30:1 CREATE PROFILE s
+  Create(SettingsProfile) [s]
+  CREATE PROFILE s<< ON CLUSTER 'new'>>
+
+31:1 ALTER PROFILE s SETTINGS max_threads = 1
+  Alter(SettingsProfile) [s]
+  ALTER PROFILE s<< ON CLUSTER 'new'>> SETTINGS max_thread
+
+32:1 DROP SETTINGS PROFILE s
+  Drop(SettingsProfile) [s]
+  P SETTINGS PROFILE s<< ON CLUSTER 'new'>>
+
+33:1 MOVE USER ann TO memory
+  Move(User) [ann]
+  E USER ann TO memory<< ON CLUSTER 'new'>>
+
+34:1 MOVE ROLE a, b TO memory ON CLUSTER c
+  Move(Role) [a] [b] cluster=c
+   ROLE a, b TO memory<< ON CLUSTER 'new'>>
+
+35:1 SET ROLE r
+  Set
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+36:1 SET ROLE DEFAULT
+  Set
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+38:1 SET DEFAULT ROLE r TO ann
+  SetDefaultRole
+  SET DEFAULT ROLE<< ON CLUSTER 'new'>> r TO ann
+
+39:1 CREATE MASKING POLICY m ON shop.t UPDATE a = 1 TO r
+  Create(MaskingPolicy) [m]
+  G POLICY m ON shop.t<< ON CLUSTER 'new'>> UPDATE a = 1 TO r
+
+40:1 DROP MASKING POLICY m ON shop.t
+  Drop(MaskingPolicy) [m]
+  G POLICY m ON shop.t<< ON CLUSTER 'new'>>
+
+41:1 GRANT SELECT ON cluster ON CLUSTER c TO u
+  Grant cluster=c
+  NT SELECT ON cluster<< ON CLUSTER 'new'>> TO u
+
+42:1 GRANT SELECT ON t ON CLUSTER on TO u
+  Grant cluster=on
+  GRANT SELECT ON t<< ON CLUSTER 'new'>> TO u
+
+43:1 GRANT SELECT ON t ON CLUSTER to TO u
+  Grant cluster=to
+  GRANT SELECT ON t<< ON CLUSTER 'new'>> TO u
+
+44:1 REVOKE SELECT ON cluster FROM u
+  Revoke
+  REVOKE<< ON CLUSTER 'new'>> SELECT ON cluster F
+
+45:1 REVOKE SELECT ON t ON CLUSTER from FROM u
+  Revoke cluster=from
+  REVOKE SELECT ON t<< ON CLUSTER 'new'>> FROM u

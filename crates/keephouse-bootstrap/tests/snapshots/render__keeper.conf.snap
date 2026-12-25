@@ -1,0 +1,10 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+[Service]
+ExecStartPre=/usr/bin/bash -c '[[ ! -e /var/lib/keephouse/bootstrapped ]] || cmp /var/lib/keephouse/bootstrapped /var/lib/cloud/data/instance-id'
+LimitCORE=0
+CPUWeight=1000
+IOWeight=1000
+OOMScoreAdjust=-900

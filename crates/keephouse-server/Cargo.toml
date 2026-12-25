@@ -1,0 +1,33 @@
+[package]
+name = "keephouse-server"
+description = "ClickHouse access for keephouse: HTTP, through a node, and typed system tables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+backon.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+keephouse-core.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+keephouse-testkit.workspace = true
+wiremock.workspace = true

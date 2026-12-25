@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Turns a new Ubuntu 24.04 or Amazon Linux 2023 machine into a ClickHouse node. Every step looks
+# first, so running it again continues where it stopped. keephouse-node-install.service runs it, also
+# after a reboot, until it has finished once. When the image brings another version of ClickHouse, that is
+# changed before ClickHouse has any data here. Later it is an upgrade, and kh does those one node at a time.
+set -Eeuo pipefail
+shopt -s inherit_errexit
+# shellcheck source=/dev/null
+. /etc/keephouse/node.env
+
+STATE=/var/lib/keephouse
+STATUS=/run/keephouse/bootstrap
+KEY_FILE=/etc/keephouse/clickhouse-repo.asc
+KEY=3A9EA1193A97B548BE1457D48919F6BD2B48D754
+REPO=https://packages.clickhouse.com
+ADMIN=/etc/clickhouse-server/users.d/20-keephouse-admin.xml
+CLIENT=/etc/keephouse/client.xml
+OUTPUT=/run/keephouse/packages.log
+
+log() { printf 'node-install: %s\n' "$*" >&2; }
+die() {
+  why=$*
+  log "$why"
+  exit 1
+}
+why='stopped'
+mkdir -p "$STATE" /run/keephouse
+# Held as long as this runs. progress_script looks at it, because a killed script cannot say that it is gone.
+exec 8>/run/keephouse/node-install.lock
+flock -w 5 8 || { log 'already running'; exit 1; }
+echo running >"$STATUS"
+trap 'why="line $LINENO failed: $BASH_COMMAND"' ERR
+trap 'if (($? != 0)); then printf "failed: %s\n" "$why" >"$STATUS"; fi' EXIT
+
+# shellcheck source=/dev/null
+. /etc/os-release
+case "$ID:$VERSION_ID" in ubuntu:24.04 | amzn:2023) ;; *) die "this is $ID $VERSION_ID; only Ubuntu 24.04 and Amazon Linux 2023 are supported" ;; esac
+# Wait for other package work, and keep configuration files that were changed on purpose.
+apt_options=(-o DPkg::Lock::Timeout=600 -o Acquire::Retries=5 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+dnf_options=()
+if [[ $KEEPHOUSE_ROLES == keeper ]]; then packages=(clickhouse-keeper); else packages=(clickhouse-common-static clickhouse-server clickhouse-client); fi
+
+# ClickHouse for x86 is built for AVX2 since 26.6, and dies at its start without it.
+check_cpu() { # machine, file that lists the processor's features
+  local major minor
+  IFS=. read -r major minor _ <<<"$KEEPHOUSE_VERSION"
+  if [[ $1 == x86_64 ]] && ((major * 100 + minor >= 2606)) && ! grep -qw avx2 "$2"; then
+    die "ClickHouse $KEEPHOUSE_VERSION needs a processor with AVX2, and this machine has none; use a newer machine type"
+  fi
+}
+
+# The same id on every node, so that a disk can move without a new owner for every file.
+make_user() {
+  getent group clickhouse >/dev/null || groupadd --gid 9000 clickhouse
+  getent passwd clickhouse >/dev/null || useradd --uid 9000 --gid clickhouse --no-create-home --home-dir /nonexistent --shell /bin/false clickhouse
+  if [[ $(id -u clickhouse) != 9000 ]]; then log "clickhouse keeps the id $(id -u clickhouse) of the image"; fi
+}
+
+last_output() { tail -n 5 "$OUTPUT" | tail -c 600; }
+
+# apt waits for one of its locks only, and dpkg for none. On a new machine unattended-upgrades often has them.
+when_free() { # command
+  local try
+  for try in {1..60}; do
+    if "$@" </dev/null |& tee "$OUTPUT" >&2; then return 0; fi
+    if ! grep -qE 'get lock|Unable to lock|locked by another' "$OUTPUT"; then return 1; fi
+    log "another package manager is busy, try $try of 60"
+    sleep 10
+  done
+  return 1
+}
+
+add_packages() {
+  if [[ $ID == ubuntu ]]; then
+    # First finish what dpkg was doing when the machine or this script died. Until then apt refuses to work.
+    when_free dpkg --configure -a --force-confdef --force-confold || die "dpkg --configure -a failed: $(last_output)"
+    when_free apt-get "${apt_options[@]}" install -yq --no-install-recommends "$@"
+  else
+    when_free dnf -y "${dnf_options[@]}" install "$@"
+  fi || die "cannot install $*: $(last_output)"
+}
+
+# openssl is for kh: it seals answers that hold a secret on the node.
+install_tools() {
+  local tool ubuntu amazon missing=()
+  while read -r tool ubuntu amazon; do
+    if [[ $tool == mdadm && $KEEPHOUSE_LOCAL_DISKS -lt 2 ]] || command -v "$tool" >/dev/null; then continue; fi
+    if [[ $ID == ubuntu ]]; then missing+=("$ubuntu"); else missing+=("$amazon"); fi
+  done <<'TOOLS'
+curl ca-certificates,curl curl-minimal
+jq jq jq
+gpg gpg gnupg2-minimal
+openssl openssl openssl
+cmp diffutils diffutils
+find findutils findutils
+mkfs.ext4 e2fsprogs e2fsprogs
+mdadm mdadm mdadm
+TOOLS
+  if ((${#missing[@]} == 0)); then return 0; fi
+  log "installing ${missing[*]}"
+  if [[ $ID == ubuntu ]]; then update_index; fi
+  # shellcheck disable=SC2046,SC2048,SC2086
+  add_packages ${missing[*]//,/ }
+}
+
+# "update" does not wait for another one, which a new Ubuntu machine often runs, and by default it calls
+# an index that it could not download a success.
+update_index() {
+  local try
+  for try in {1..30}; do
+    if apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update -q |& tee "$OUTPUT" >&2; then return 0; fi
+    log "apt-get update failed, try $try of 30"
+    sleep 10
+  done
+  die "apt-get update keeps failing: $(last_output)"
+}
+
+installed_version() { # package; prints nothing when it is not installed
+  if [[ $ID == ubuntu ]]; then
+    # A removed package can still be listed, as "config-files".
+    { dpkg-query -W -f '${db:Status-Status} ${Version}\n' "$1" 2>/dev/null || true; } | sed -n 's/^installed //p'
+  elif rpm -q "$1" >/dev/null; then
+    rpm -q --qf '%{VERSION}' "$1"
+  fi
+}
+
+# The key is trusted because its fingerprint is written here, not because of where it came from.
+add_repository() {
+  local tmp seen
+  tmp=$(mktemp -d)
+  curl -fsSL --retry 5 --max-time 60 -o "$tmp/key" "$REPO/rpm/stable/repodata/repomd.xml.key" || die "cannot download the signing key from $REPO"
+  seen=$({ gpg --homedir "$tmp" --show-keys --with-colons "$tmp/key" 2>/dev/null || true; } | awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')
+  if [[ $seen != "$KEY" ]]; then die "the signing key of $REPO is '$seen', not $KEY"; fi
+  install -m 0644 "$tmp/key" "$KEY_FILE"
+  rm -rf "$tmp"
+  if [[ $ID == ubuntu ]]; then
+    printf 'Types: deb\nURIs: %s/deb\nSuites: stable\nComponents: main\nArchitectures: %s\nSigned-By: %s\n' \
+      "$REPO" "$(dpkg --print-architecture)" "$KEY_FILE" >/etc/apt/sources.list.d/clickhouse.sources
+    update_index
+  else
+    # Off, so that "dnf upgrade" leaves ClickHouse alone. The packages carry no signature of their
+    # own: checking the signed index is what protects them.
+    printf '[clickhouse]\nname=ClickHouse\nbaseurl=%s/rpm/stable/\nenabled=0\ngpgcheck=0\nrepo_gpgcheck=1\ngpgkey=file://%s\n' \
+      "$REPO" "$KEY_FILE" >/etc/yum.repos.d/clickhouse.repo
+    dnf_options=(--repo=clickhouse)
+  fi
+}
+
+install_clickhouse() {
+  local package have other='' missing=()
+  for package in "${packages[@]}"; do
+    have=$(installed_version "$package")
+    if [[ $have != "$KEEPHOUSE_VERSION" ]]; then missing+=("$package") other+=$have; fi
+  done
+  # The cluster may have been upgraded since the image was made. An older ClickHouse must not open what a
+  # newer one has written, so the version is changed only while there is no data.
+  if [[ -n $other && -n $(find /var/lib/clickhouse* -type f) ]]; then
+    die "this image has data of another version than $KEEPHOUSE_VERSION"
+  fi
+  # An image that has the packages often has their repository too, and enabled. This file replaces it.
+  if [[ $ID == amzn ]] || ((${#missing[@]} > 0)); then add_repository; fi
+  if ((${#missing[@]} == 0)); then return 0; fi
+  log "installing ${missing[*]} $KEEPHOUSE_VERSION"
+  # The packages enable the services but do not start them. What the image has can be newer, and held. dnf
+  # goes both ways by itself.
+  if [[ $ID == ubuntu ]]; then
+    when_free apt-mark unhold "${packages[@]}"
+    add_packages --allow-downgrades "${missing[@]/%/=$KEEPHOUSE_VERSION}"
+  else
+    add_packages "${missing[@]/%/-$KEEPHOUSE_VERSION}"
+  fi
+}
+
+# A routine "apt upgrade" or "dnf upgrade" must not change the version. This is not a part of the
+# installation, because the packages can come with the image.
+keep_version() {
+  local offers
+  if [[ $ID == ubuntu ]]; then
+    when_free apt-mark hold "${packages[@]}" || die "cannot hold ${packages[*]} at this version: $(last_output)"
+    return 0
+  fi
+  offers=$(dnf -q repoquery --qf '%{repoid}' "${packages[@]}" | sort -u) || die 'cannot ask dnf which repositories offer ClickHouse'
+  if [[ -n $offers ]]; then die "'dnf upgrade' would change the version of ClickHouse, because it is in the enabled repository ${offers//$'\n'/ }; set enabled=0 there"; fi
+}
+
+# After it updates a library, needrestart restarts every service that uses it, on all nodes in the
+# same night. kh restarts nodes one at a time.
+stop_needrestart() {
+  if [[ $ID != ubuntu ]]; then return 0; fi
+  mkdir -p /etc/needrestart/conf.d
+  # shellcheck disable=SC2016
+  echo '$nrconf{override_rc}{qr(^clickhouse-(server|keeper)\.service$)} = 0;' >/etc/needrestart/conf.d/keephouse.conf
+}
+
+# kh uses this account on the node itself. Its password is made here and never leaves the machine.
+make_admin() {
+  local password
+  if [[ -s $CLIENT && -s $ADMIN ]]; then return 0; fi
+  password=$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)
+  printf '<clickhouse><users><keephouse_admin>\n  <password_sha256_hex>%s</password_sha256_hex>\n  <networks><ip>127.0.0.1</ip></networks>\n  <profile>default</profile><quota>default</quota>\n  <grants><query>GRANT ALL ON *.* WITH GRANT OPTION</query></grants>\n</keephouse_admin></users></clickhouse>\n' \
+    "$(printf '%s' "$password" | sha256sum | cut -c1-64)" >"$ADMIN"
+  (umask 077 && printf '<config><host>127.0.0.1</host><port>9001</port><user>keephouse_admin</user><password>%s</password></config>\n' "$password" >"$CLIENT")
+}
+
+own_config() {
+  local dir
+  for dir in /etc/clickhouse-server /etc/clickhouse-keeper; do
+    if [[ ! -d $dir ]]; then continue; fi
+    chown -R clickhouse:clickhouse "$dir"
+    find "$dir" -type f -exec chmod 0400 {} +
+    find "$dir" -type d -exec chmod 0700 {} +
+  done
+}
+
+# Leaves a unit alone that runs or is starting. "restart" would cut off a disk check or a format.
+start() { # unit
+  systemctl enable --quiet "$1"
+  systemctl start "$1" || die "$1 did not start: $(cat /run/keephouse/data-volume 2>/dev/null; journalctl -u "$1" -n 5 --no-pager -o cat 2>/dev/null | tail -c 1000)"
+}
+
+# systemd calls Keeper started before it has read its configuration. A member that has not joined yet
+# serves no clients, but its port for the other members is open.
+keeper_runs() {
+  local try good=0
+  for try in {1..120}; do
+    if systemctl is-active --quiet clickhouse-keeper && (exec 3<>"/dev/tcp/127.0.0.1/$KEEPHOUSE_RAFT_PORT") 2>/dev/null; then
+      good=$((good + 1))
+      if ((good == 3)); then return 0; fi
+    else
+      good=0
+    fi
+    sleep 1
+  done
+  die "clickhouse-keeper does not stay up: $(tail -n 3 /var/log/clickhouse-keeper/clickhouse-keeper.err.log | tail -c 1000)"
+}
+
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+check_cpu "$(uname -m)" /proc/cpuinfo
+make_user
+install_tools
+stop_needrestart
+install_clickhouse
+keep_version
+systemd-tmpfiles --create /etc/tmpfiles.d/keephouse.conf || log 'some kernel settings could not be written'
+sysctl -q -p /etc/sysctl.d/60-keephouse.conf || log 'some kernel settings could not be written'
+systemctl daemon-reload
+systemctl try-restart systemd-journald || true
+if [[ $KEEPHOUSE_ROLES == *keeper ]]; then
+  own_config
+  start clickhouse-keeper
+  keeper_runs
+fi
+if [[ $KEEPHOUSE_ROLES == server* ]]; then
+  make_admin
+  /usr/local/lib/keephouse/secrets || die 'the cluster secrets could not be read; see journalctl -u keephouse-node-install'
+  own_config
+  # Everything but the disk is ready, and it may not be here yet.
+  echo 'waiting for the disk' >"$STATUS"
+  start keephouse-data-volume
+  echo running >"$STATUS"
+  start clickhouse-server
+fi
+# This file names the machine, so an image made from this one is noticed. A power cut must not leave it
+# empty, or without the files that it vouches for.
+cat /var/lib/cloud/data/instance-id >"$STATE/bootstrapped.new"
+sync
+mv "$STATE/bootstrapped.new" "$STATE/bootstrapped"
+sync "$STATE"
+rm "$STATUS"
+log "done: $KEEPHOUSE_ROLES $KEEPHOUSE_VERSION"

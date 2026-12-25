@@ -1,0 +1,26 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: around
+---
+#!/bin/bash
+# keephouse: makes this machine a node of a ClickHouse cluster. It holds no secrets.
+set -euo pipefail
+done=/var/lib/keephouse/bootstrapped
+id=$(cat /var/lib/cloud/data/instance-id)
+if [[ -e $done ]]; then
+  if [[ $(<"$done") == "$id" ]]; then exit 0; fi
+  echo 'keephouse: this image was made from a running node. Use a clean Ubuntu or Amazon Linux image.' >&2
+  exit 1
+fi
+# An image can have them already. They would run now with the settings of the package.
+for unit in clickhouse-server clickhouse-keeper; do systemctl disable --now "$unit" 2>/dev/null || true; done
+files=$(mktemp)
+python3 -c 'import base64, gzip, sys; sys.stdout.buffer.write(gzip.decompress(base64.b85decode(sys.stdin.read().replace("\n", ""))))' <<'KEEPHOUSE.END' >"$files"
+[packed files]
+KEEPHOUSE.END
+bash "$files"
+rm "$files"
+# From here a power cut does no harm: the service goes on at the next start.
+sync
+systemctl daemon-reload
+systemctl enable --now keephouse-node-install

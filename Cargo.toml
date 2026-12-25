@@ -1,0 +1,100 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["integrations"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+keywords = ["clickhouse", "aws", "ec2", "operations", "migrations"]
+categories = ["command-line-utilities", "database"]
+
+[workspace.dependencies]
+keephouse-aws = { version = "0.1.0", path = "crates/keephouse-aws" }
+keephouse-bootstrap = { version = "0.1.0", path = "crates/keephouse-bootstrap" }
+keephouse-schema = { version = "0.1.0", path = "crates/keephouse-schema" }
+keephouse-server = { version = "0.1.0", path = "crates/keephouse-server" }
+keephouse-core = { version = "0.1.0", path = "crates/keephouse-core" }
+keephouse-docker = { version = "0.1.0", path = "crates/keephouse-docker" }
+keephouse-doctor = { version = "0.1.0", path = "crates/keephouse-doctor" }
+keephouse-keeper = { version = "0.1.0", path = "crates/keephouse-keeper" }
+keephouse-migrate = { version = "0.1.0", path = "crates/keephouse-migrate" }
+keephouse-ops = { version = "0.1.0", path = "crates/keephouse-ops" }
+keephouse-sql = { version = "0.1.0", path = "crates/keephouse-sql" }
+keephouse-testkit = { path = "crates/keephouse-testkit" }
+
+# Async
+async-trait = "0.1.92"
+backon = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+# HTTP and TLS. One crypto provider (ring) everywhere, so nothing needs cmake or a C toolchain for aws-lc.
+reqwest = { version = "0.13.5", default-features = false, features = ["query", "rustls-no-provider", "stream"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2.5.9"
+
+# Data
+base64 = "0.23.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4.3"
+jiff = { version = "1.1.1", features = ["serde"] }
+secrecy = "0.10.3"
+semver = "1.0.28"
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = "3.1.0"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+toml = "1.2.3"
+uuid = { version = "1.30.0", features = ["serde", "v4", "v7"] }
+
+# Errors and logs
+thiserror = "2.0.24"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+
+# Terminal
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.6.12"
+comfy-table = "8.0.1"
+console = "0.16.8"
+
+# AWS. Only keephouse-aws may use these: aws-sdk-ec2 is by far the slowest crate to compile.
+aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
+aws-sdk-ec2 = { version = "1.293.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-elasticloadbalancingv2 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-route53 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-ssm = { version = "1.144.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
+aws-smithy-mocks = "0.3.0"
+
+# Tests
+assert_cmd = "2.2.2"
+insta = { version = "1.49.0", features = ["filters", "json"] }
+predicates = "3.1.4"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+wiremock = "0.6.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "deny"
+unwrap_used = "warn"
+
+# The simulator tests of keephouse-ops take many times as long without it.
+[profile.test]
+opt-level = 1
+
+[profile.release]
+strip = "symbols"

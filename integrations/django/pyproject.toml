@@ -1,0 +1,71 @@
+[build-system]
+requires = ["maturin>=1.17,<2"]
+build-backend = "maturin"
+
+[project]
+name = "django-keephouse"
+dynamic = ["version"]
+description = "ClickHouse tables and migrations for Django: makemigrations and migrate, for ClickHouse too."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+keywords = ["django", "clickhouse", "migrations"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
+    "Framework :: Pytest",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dependencies = ["Django>=5.2", "clickhouse-connect>=1.0"]
+
+[project.optional-dependencies]
+async = ["clickhouse-connect[async]>=1.0"]
+
+[project.entry-points.pytest11]
+django_keephouse = "django_keephouse.pytest_plugin"
+
+[tool.maturin]
+bindings = "bin"
+python-source = "python"
+module-name = "django_keephouse"
+strip = true
+exclude = ["**/__pycache__/**", "tests/**"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["python"]
+
+[tool.ruff.lint]
+select = ["A", "ANN", "ARG", "B", "BLE", "C4", "E", "F", "I", "N", "PIE", "PT", "RET", "RUF", "S", "SIM", "T20", "UP", "W"]
+# Django's own signatures use Any and unused arguments.
+ignore = ["ANN401", "ARG001", "ARG002", "ARG004", "N802", "RUF012", "S101", "S608", "SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN", "S", "T20", "BLE", "N", "RUF"]
+"**/migrations/*.py" = ["ANN", "N", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["python/django_keephouse"]
+plugins = []
+
+[[tool.mypy.overrides]]
+module = ["pytest_django.*", "aiohttp.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

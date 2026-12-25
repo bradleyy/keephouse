@@ -1,0 +1,30 @@
+[package]
+name = "keephouse-ops"
+description = "Replace, add, remove, restart, upgrade and back up ClickHouse nodes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+keephouse-bootstrap.workspace = true
+keephouse-core.workspace = true
+keephouse-keeper.workspace = true
+keephouse-schema.workspace = true
+keephouse-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+keephouse-testkit.workspace = true

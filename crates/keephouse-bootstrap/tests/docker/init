@@ -1,0 +1,23 @@
+#!/bin/bash
+# Process 1 of a machine in a container: attach its disks as loop devices, give the metadata service
+# its address, then become systemd.
+# Without `bind` this would change the cgroups of the whole engine, and then no container could start there.
+mount -o remount,bind,rw /sys/fs/cgroup
+# As on a real machine. Otherwise a disk stays in use by every service that has its own view of the
+# mounts, and cannot be checked and mounted again.
+mount --make-rshared /
+ip address add 169.254.169.254/32 dev lo
+[[ -e /dev/loop-control ]] || mknod /dev/loop-control c 10 237
+if [[ -z $(ls /images) ]]; then truncate -s 20G /images/nvme1n1; fi
+for image in /images/*; do
+  loop=$(losetup --noheadings --output NAME --associated "$image" | head -1)
+  for _ in 1 2 3 4 5; do
+    [[ -z $loop ]] || break
+    loop=$(losetup --find)
+    [[ -e $loop ]] || mknod "$loop" b 7 "${loop#/dev/loop}"
+    losetup "$loop" "$image" || loop=''
+  done
+  [[ -e $loop ]] || mknod "$loop" b 7 "${loop#/dev/loop}"
+  ln -sfn "$loop" "/dev/${image##*/}"
+done
+exec /sbin/init

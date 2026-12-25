@@ -1,0 +1,122 @@
+---
+source: crates/keephouse-doctor/tests/report.rs
+assertion_line: 686
+expression: report
+---
+{
+  "cluster": "sim",
+  "checked_at": "2026-12-23T20:00:00Z",
+  "counts": {
+    "critical": 1,
+    "warning": 1,
+    "info": 1,
+    "passed": 1,
+    "unchecked": 1
+  },
+  "problems": [
+    {
+      "check": "replication/readonly",
+      "severity": "critical",
+      "findings": [
+        {
+          "check": "replication/readonly",
+          "severity": "critical",
+          "subject": "app.events on s1r1",
+          "message": "the table is read-only",
+          "evidence": [
+            "for 75 s"
+          ],
+          "fix": "Look at Keeper first"
+        },
+        {
+          "check": "replication/readonly",
+          "severity": "critical",
+          "subject": "app.events on s1r2",
+          "message": "the table is read-only",
+          "evidence": [
+            "for 75 s"
+          ],
+          "fix": "Look at Keeper first"
+        },
+        {
+          "check": "replication/readonly",
+          "severity": "critical",
+          "subject": "app.users on s1r1",
+          "message": "the table is read-only",
+          "evidence": [
+            "for 75 s"
+          ],
+          "fix": "Look at Keeper first"
+        }
+      ]
+    },
+    {
+      "check": "replication/lag",
+      "severity": "warning",
+      "findings": [
+        {
+          "check": "replication/lag",
+          "severity": "warning",
+          "subject": "app.events on s1r1",
+          "message": "the replica is 9 s behind",
+          "evidence": [],
+          "fix": null
+        },
+        {
+          "check": "replication/lag",
+          "severity": "warning",
+          "subject": "app.users on s1r2",
+          "message": "the replica is 75 s behind",
+          "evidence": [],
+          "fix": null
+        }
+      ]
+    },
+    {
+      "check": "replication/lag",
+      "severity": "info",
+      "findings": [
+        {
+          "check": "replication/lag",
+          "severity": "info",
+          "subject": "app.events on s1r1",
+          "message": "the log is long",
+          "evidence": [],
+          "fix": null
+        }
+      ]
+    }
+  ],
+  "silenced": [],
+  "unchecked": [
+    {
+      "places": [
+        "s2r2"
+      ],
+      "reason": "the machine s2r2 is stopped",
+      "more_reasons": [],
+      "checks": [
+        "schema/drift"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "id": "node/swap",
+      "outcome": "passed"
+    },
+    {
+      "id": "replication/lag",
+      "outcome": "found"
+    },
+    {
+      "id": "replication/readonly",
+      "outcome": "found"
+    },
+    {
+      "id": "schema/drift",
+      "outcome": "unknown"
+    }
+  ],
+  "notes": []
+}

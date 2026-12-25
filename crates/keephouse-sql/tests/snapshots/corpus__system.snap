@@ -1,0 +1,629 @@
+---
+source: crates/keephouse-sql/tests/corpus.rs
+expression: "report(&common::script(name))"
+---
+1:1 SYSTEM FLUSH LOGS
+  System
+  SYSTEM FLUSH LOGS<< ON CLUSTER 'new'>>
+
+2:1 SYSTEM FLUSH LOGS ON CLUSTER c
+  System cluster=c
+  SYSTEM FLUSH LOGS<< ON CLUSTER 'new'>>
+
+3:1 SYSTEM RELOAD DICTIONARY shop.d
+  System [shop].[d]
+  EM RELOAD DICTIONARY<< ON CLUSTER 'new'>> shop.d
+
+4:1 SYSTEM RELOAD DICTIONARY 'shop.d'
+  System [shop].[d]
+  EM RELOAD DICTIONARY<< ON CLUSTER 'new'>> 'shop.d'
+
+5:1 SYSTEM RELOAD DICTIONARY d ON CLUSTER c
+  System [d] cluster=c
+   RELOAD DICTIONARY d<< ON CLUSTER 'new'>>
+
+6:1 SYSTEM RELOAD CONFIG
+  System
+  SYSTEM RELOAD CONFIG<< ON CLUSTER 'new'>>
+
+7:1 SYSTEM SYNC REPLICA shop.t LIGHTWEIGHT
+  System [shop].[t]
+  SYSTEM SYNC REPLICA<< ON CLUSTER 'new'>> shop.t LIGHTWEIGHT
+
+8:1 SYSTEM SYNC REPLICA t LIGHTWEIGHT FROM 'r1', 'r2'
+  System [t]
+  SYSTEM SYNC REPLICA<< ON CLUSTER 'new'>> t LIGHTWEIGHT FROM 
+
+9:1 SYSTEM RESTART REPLICA t
+  System [t]
+  STEM RESTART REPLICA<< ON CLUSTER 'new'>> t
+
+10:1 SYSTEM RESTART REPLICAS
+  System
+  TEM RESTART REPLICAS<< ON CLUSTER 'new'>>
+
+11:1 SYSTEM RESTORE REPLICA t
+  System [t]
+  STEM RESTORE REPLICA<< ON CLUSTER 'new'>> t
+
+12:1 SYSTEM DROP REPLICA 'r;1' FROM ZKPATH '/a/b'
+  System
+  SYSTEM DROP REPLICA<< ON CLUSTER 'new'>> 'r;1' FROM ZKPATH '
+
+13:1 SYSTEM DROP REPLICA 'r1' FROM TABLE t
+  System [t]
+  SYSTEM DROP REPLICA<< ON CLUSTER 'new'>> 'r1' FROM TABLE t
+
+14:1 SYSTEM SYNC DATABASE REPLICA shop
+  System [shop]
+  YNC DATABASE REPLICA<< ON CLUSTER 'new'>> shop
+
+15:1 SYSTEM STOP MERGES
+  System
+  SYSTEM STOP MERGES<< ON CLUSTER 'new'>>
+
+16:1 SYSTEM START MERGES ON CLUSTER c shop.t
+  System [shop].[t] cluster=c
+  SYSTEM START MERGES<< ON CLUSTER 'new'>> shop.t
+
+17:1 SYSTEM STOP MERGES ON VOLUME policy.volume
+  System
+  SYSTEM STOP MERGES<< ON CLUSTER 'new'>> ON VOLUME policy.vo
+
+18:1 SYSTEM STOP DISTRIBUTED SENDS t
+  System [t]
+  OP DISTRIBUTED SENDS<< ON CLUSTER 'new'>> t
+
+19:1 SYSTEM FLUSH DISTRIBUTED t
+  System [t]
+  EM FLUSH DISTRIBUTED<< ON CLUSTER 'new'>> t
+
+20:1 SYSTEM LOAD PRIMARY KEY
+  System
+  TEM LOAD PRIMARY KEY<< ON CLUSTER 'new'>>
+
+21:1 SYSTEM WAIT LOADING PARTS t
+  System [t]
+  M WAIT LOADING PARTS<< ON CLUSTER 'new'>> t
+
+22:1 SYSTEM DROP DNS CACHE
+  System
+  YSTEM DROP DNS CACHE<< ON CLUSTER 'new'>>
+
+23:1 SYSTEM DROP MARK CACHE ON CLUSTER c
+  System cluster=c
+  STEM DROP MARK CACHE<< ON CLUSTER 'new'>>
+
+24:1 SYSTEM DROP QUERY CACHE TAG 'x'
+  System
+   QUERY CACHE TAG 'x'<< ON CLUSTER 'new'>>
+
+25:1 SYSTEM DROP FILESYSTEM CACHE 'x'
+  System
+  FILESYSTEM CACHE 'x'<< ON CLUSTER 'new'>>
+
+26:1 SYSTEM DROP SCHEMA CACHE FOR S3
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+27:1 SYSTEM STOP LISTEN HTTP
+  System
+  SYSTEM STOP LISTEN<< ON CLUSTER 'new'>> HTTP
+
+28:1 SYSTEM REFRESH VIEW v
+  System [v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+29:1 SYSTEM UNFREEZE WITH NAME 'x'
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+30:1 SYSTEM SHUTDOWN
+  System
+  SYSTEM SHUTDOWN<< ON CLUSTER 'new'>>
+
+31:1 KILL QUERY WHERE user = 'a;b' SYNC
+  Kill
+  KILL QUERY<< ON CLUSTER 'new'>> WHERE user = 'a;b' 
+
+32:1 KILL MUTATION ON CLUSTER c WHERE database = 'd;' AND table = 't'
+  Kill cluster=c
+  KILL MUTATION<< ON CLUSTER 'new'>> WHERE database = 'd
+
+33:1 OPTIMIZE TABLE shop.t PARTITION 1 FINAL DEDUPLICATE BY a, b
+  Optimize [shop].[t]
+  PTIMIZE TABLE shop.t<< ON CLUSTER 'new'>> PARTITION 1 FINAL D
+
+34:1 OPTIMIZE TABLE t ON CLUSTER c FINAL
+  Optimize [t] cluster=c
+  OPTIMIZE TABLE t<< ON CLUSTER 'new'>> FINAL
+
+35:1 BACKUP TABLE t, DATABASE d ON CLUSTER c TO S3('https://b/;x', 'k', 's') SETTINGS base_backup = Disk(
+  Backup cluster=c
+    reads and what is unclear
+   TABLE t, DATABASE d<< ON CLUSTER 'new'>> TO S3('https://b/;x
+
+36:1 BACKUP TABLE t AS u TO Disk('b', 'x') ASYNC
+  Backup
+    reads and what is unclear
+  BACKUP TABLE t AS u<< ON CLUSTER 'new'>> TO Disk('b', 'x') A
+
+37:1 RESTORE ALL FROM Disk('b', 'x')
+  Restore
+  RESTORE ALL<< ON CLUSTER 'new'>> FROM Disk('b', 'x')
+
+38:1 SYSTEM FLUSH LOGS query_log, system.part_log
+  System [query_log] [system].[part_log]
+  SYSTEM FLUSH LOGS<< ON CLUSTER 'new'>> query_log, system.p
+
+39:1 SYSTEM CLEAR MARK CACHE
+  System
+  TEM CLEAR MARK CACHE<< ON CLUSTER 'new'>>
+
+40:1 SYSTEM KILL
+  System
+  SYSTEM KILL<< ON CLUSTER 'new'>>
+
+41:1 SYSTEM SUSPEND FOR 1 SECOND
+  System
+  SYSTEM SUSPEND<< ON CLUSTER 'new'>> FOR 1 SECOND
+
+42:1 SYSTEM RELOAD DICTIONARIES
+  System
+   RELOAD DICTIONARIES<< ON CLUSTER 'new'>>
+
+43:1 SYSTEM RELOAD EMBEDDED DICTIONARIES
+  System
+  MBEDDED DICTIONARIES<< ON CLUSTER 'new'>>
+
+44:1 SYSTEM RELOAD FUNCTION f
+  System [f]
+  STEM RELOAD FUNCTION<< ON CLUSTER 'new'>> f
+
+45:1 SYSTEM RELOAD FUNCTIONS
+  System
+  TEM RELOAD FUNCTIONS<< ON CLUSTER 'new'>>
+
+47:1 SYSTEM RELOAD MODEL '/m'
+  System
+  SYSTEM RELOAD MODEL<< ON CLUSTER 'new'>> '/m'
+
+49:1 SYSTEM RELOAD MODELS
+  System
+  SYSTEM RELOAD MODELS<< ON CLUSTER 'new'>>
+
+50:1 SYSTEM RELOAD USERS
+  System
+  SYSTEM RELOAD USERS<< ON CLUSTER 'new'>>
+
+51:1 SYSTEM RELOAD ASYNCHRONOUS METRICS
+  System
+  ASYNCHRONOUS METRICS<< ON CLUSTER 'new'>>
+
+52:1 SYSTEM RESTART DISK d
+  System
+  SYSTEM RESTART DISK<< ON CLUSTER 'new'>> d
+
+53:1 SYSTEM SYNC TRANSACTION LOG
+  System
+  SYNC TRANSACTION LOG<< ON CLUSTER 'new'>>
+
+54:1 SYSTEM SYNC FILE CACHE
+  System
+  STEM SYNC FILE CACHE<< ON CLUSTER 'new'>>
+
+55:1 SYSTEM SYNC FILESYSTEM CACHE 'c'
+  System
+  FILESYSTEM CACHE 'c'<< ON CLUSTER 'new'>>
+
+56:1 SYSTEM REPLICA READY
+  System
+  SYSTEM REPLICA READY<< ON CLUSTER 'new'>>
+
+57:1 SYSTEM REPLICA UNREADY
+  System
+  STEM REPLICA UNREADY<< ON CLUSTER 'new'>>
+
+58:1 SYSTEM DROP DATABASE REPLICA 'r1' FROM DATABASE shop
+  System [shop]
+  ROP DATABASE REPLICA<< ON CLUSTER 'new'>> 'r1' FROM DATABASE 
+
+59:1 SYSTEM RESET COVERAGE
+  System
+  YSTEM RESET COVERAGE<< ON CLUSTER 'new'>>
+
+60:1 SYSTEM STOP TTL MERGES shop.t
+  System [shop].[t]
+  STEM STOP TTL MERGES<< ON CLUSTER 'new'>> shop.t
+
+61:1 SYSTEM START TTL MERGES shop.t
+  System [shop].[t]
+  TEM START TTL MERGES<< ON CLUSTER 'new'>> shop.t
+
+62:1 SYSTEM STOP MOVES shop.t
+  System [shop].[t]
+  SYSTEM STOP MOVES<< ON CLUSTER 'new'>> shop.t
+
+63:1 SYSTEM START MOVES shop.t
+  System [shop].[t]
+  SYSTEM START MOVES<< ON CLUSTER 'new'>> shop.t
+
+64:1 SYSTEM STOP FETCHES shop.t
+  System [shop].[t]
+  SYSTEM STOP FETCHES<< ON CLUSTER 'new'>> shop.t
+
+65:1 SYSTEM START FETCHES shop.t
+  System [shop].[t]
+  SYSTEM START FETCHES<< ON CLUSTER 'new'>> shop.t
+
+66:1 SYSTEM STOP REPLICATED SENDS shop.t
+  System [shop].[t]
+  TOP REPLICATED SENDS<< ON CLUSTER 'new'>> shop.t
+
+67:1 SYSTEM START REPLICATED SENDS shop.t
+  System [shop].[t]
+  ART REPLICATED SENDS<< ON CLUSTER 'new'>> shop.t
+
+68:1 SYSTEM STOP REPLICATION QUEUES shop.t
+  System [shop].[t]
+  P REPLICATION QUEUES<< ON CLUSTER 'new'>> shop.t
+
+69:1 SYSTEM START REPLICATION QUEUES shop.t
+  System [shop].[t]
+  T REPLICATION QUEUES<< ON CLUSTER 'new'>> shop.t
+
+70:1 SYSTEM STOP PULLING REPLICATION LOG shop.t
+  System [shop].[t]
+  LING REPLICATION LOG<< ON CLUSTER 'new'>> shop.t
+
+71:1 SYSTEM START PULLING REPLICATION LOG shop.t
+  System [shop].[t]
+  LING REPLICATION LOG<< ON CLUSTER 'new'>> shop.t
+
+72:1 SYSTEM STOP CLEANUP shop.t
+  System [shop].[t]
+  SYSTEM STOP CLEANUP<< ON CLUSTER 'new'>> shop.t
+
+73:1 SYSTEM START CLEANUP shop.t
+  System [shop].[t]
+  SYSTEM START CLEANUP<< ON CLUSTER 'new'>> shop.t
+
+74:1 SYSTEM START DISTRIBUTED SENDS shop.t
+  System [shop].[t]
+  RT DISTRIBUTED SENDS<< ON CLUSTER 'new'>> shop.t
+
+75:1 SYSTEM STOP THREAD FUZZER
+  System
+  M STOP THREAD FUZZER<< ON CLUSTER 'new'>>
+
+76:1 SYSTEM START THREAD FUZZER
+  System
+   START THREAD FUZZER<< ON CLUSTER 'new'>>
+
+77:1 SYSTEM START LISTEN HTTP
+  System
+  SYSTEM START LISTEN<< ON CLUSTER 'new'>> HTTP
+
+78:1 SYSTEM UNLOAD PRIMARY KEY shop.t
+  System [shop].[t]
+  M UNLOAD PRIMARY KEY<< ON CLUSTER 'new'>> shop.t
+
+79:1 SYSTEM JEMALLOC PURGE
+  System
+  YSTEM JEMALLOC PURGE<< ON CLUSTER 'new'>>
+
+80:1 SYSTEM JEMALLOC ENABLE PROFILE
+  System
+  ALLOC ENABLE PROFILE<< ON CLUSTER 'new'>>
+
+81:1 SYSTEM JEMALLOC DISABLE PROFILE
+  System
+  LLOC DISABLE PROFILE<< ON CLUSTER 'new'>>
+
+82:1 SYSTEM JEMALLOC FLUSH PROFILE
+  System
+  MALLOC FLUSH PROFILE<< ON CLUSTER 'new'>>
+
+83:1 SYSTEM STOP VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+84:1 SYSTEM START VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+85:1 SYSTEM CANCEL VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+86:1 SYSTEM TEST VIEW shop.v UNSET FAKE TIME
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+87:1 SYSTEM STOP VIEWS
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+88:1 SYSTEM START VIEWS
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+89:1 SYSTEM ENABLE FAILPOINT f
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+90:1 SYSTEM DISABLE FAILPOINT f
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+91:1 SYSTEM DROP CONNECTIONS CACHE
+  System
+  OP CONNECTIONS CACHE<< ON CLUSTER 'new'>>
+
+92:1 SYSTEM DROP UNCOMPRESSED CACHE
+  System
+  P UNCOMPRESSED CACHE<< ON CLUSTER 'new'>>
+
+93:1 SYSTEM DROP INDEX MARK CACHE
+  System
+  ROP INDEX MARK CACHE<< ON CLUSTER 'new'>>
+
+94:1 SYSTEM DROP INDEX UNCOMPRESSED CACHE
+  System
+  X UNCOMPRESSED CACHE<< ON CLUSTER 'new'>>
+
+95:1 SYSTEM DROP MMAP CACHE
+  System
+  STEM DROP MMAP CACHE<< ON CLUSTER 'new'>>
+
+96:1 SYSTEM DROP COMPILED EXPRESSION CACHE
+  System
+  LED EXPRESSION CACHE<< ON CLUSTER 'new'>>
+
+97:1 SYSTEM DROP PAGE CACHE
+  System
+  STEM DROP PAGE CACHE<< ON CLUSTER 'new'>>
+
+98:1 SYSTEM DROP FORMAT SCHEMA CACHE FOR Protobuf
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+99:1 SYSTEM DROP S3 CLIENT CACHE
+  System
+  DROP S3 CLIENT CACHE<< ON CLUSTER 'new'>>
+
+100:1 SYSTEM SYNC REPLICA shop.t IF EXISTS STRICT
+  System [shop].[t] if_exists
+  SYSTEM SYNC REPLICA<< ON CLUSTER 'new'>> shop.t IF EXISTS ST
+
+101:1 SYSTEM RELOAD DICTIONARY 'a.b.c'
+  System [a.b.c]
+  EM RELOAD DICTIONARY<< ON CLUSTER 'new'>> 'a.b.c'
+
+102:1 SYSTEM DROP REPLICA 'r1' FROM DATABASE shop
+  System [shop]
+  SYSTEM DROP REPLICA<< ON CLUSTER 'new'>> 'r1' FROM DATABASE 
+
+103:1 SYSTEM RESTORE DATABASE REPLICA shop
+  System [shop]
+  ORE DATABASE REPLICA<< ON CLUSTER 'new'>> shop
+
+104:1 SYSTEM DROP CATALOG REPLICA 'r1'
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+105:1 SYSTEM STOP VIRTUAL PARTS UPDATE shop.t
+  System [shop].[t]
+  VIRTUAL PARTS UPDATE<< ON CLUSTER 'new'>> shop.t
+
+106:1 SYSTEM START VIRTUAL PARTS UPDATE shop.t
+  System [shop].[t]
+  VIRTUAL PARTS UPDATE<< ON CLUSTER 'new'>> shop.t
+
+107:1 SYSTEM STOP REDUCE BLOCKING PARTS shop.t
+  System [shop].[t]
+  EDUCE BLOCKING PARTS<< ON CLUSTER 'new'>> shop.t
+
+108:1 SYSTEM START REDUCE BLOCKING PARTS shop.t
+  System [shop].[t]
+  EDUCE BLOCKING PARTS<< ON CLUSTER 'new'>> shop.t
+
+109:1 SYSTEM STOP REPLICATED DDL QUERIES
+  System
+  PLICATED DDL QUERIES<< ON CLUSTER 'new'>>
+
+110:1 SYSTEM START REPLICATED DDL QUERIES
+  System
+  PLICATED DDL QUERIES<< ON CLUSTER 'new'>>
+
+111:1 SYSTEM PREWARM MARK CACHE shop.t
+  System [shop].[t]
+  M PREWARM MARK CACHE<< ON CLUSTER 'new'>> shop.t
+
+112:1 SYSTEM PREWARM PRIMARY INDEX CACHE shop.t
+  System [shop].[t]
+   PRIMARY INDEX CACHE<< ON CLUSTER 'new'>> shop.t
+
+113:1 SYSTEM WAIT VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+114:1 SYSTEM STOP REPLICATED VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+115:1 SYSTEM START REPLICATED VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+116:1 SYSTEM UNLOCK SNAPSHOT 'x' FROM Disk('b', 'x')
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+117:1 SYSTEM DROP PRIMARY INDEX CACHE
+  System
+   PRIMARY INDEX CACHE<< ON CLUSTER 'new'>>
+
+118:1 SYSTEM DROP QUERY CONDITION CACHE
+  System
+  UERY CONDITION CACHE<< ON CLUSTER 'new'>>
+
+119:1 SYSTEM DROP ICEBERG METADATA CACHE
+  System
+  EBERG METADATA CACHE<< ON CLUSTER 'new'>>
+
+120:1 SYSTEM DROP DISK METADATA CACHE d
+  System
+   DISK METADATA CACHE<< ON CLUSTER 'new'>> d
+
+121:1 SYSTEM WAIT BLOBS CLEANUP d
+  System
+  M WAIT BLOBS CLEANUP<< ON CLUSTER 'new'>> d
+
+122:1 SYSTEM RECONNECT ZOOKEEPER
+  System
+   RECONNECT ZOOKEEPER<< ON CLUSTER 'new'>>
+
+123:1 SYSTEM RESET DDL WORKER
+  System
+  TEM RESET DDL WORKER<< ON CLUSTER 'new'>>
+
+124:1 SYSTEM FLUSH ASYNC INSERT QUEUE shop.t
+  System [shop].[t]
+  H ASYNC INSERT QUEUE<< ON CLUSTER 'new'>> shop.t
+
+125:1 SYSTEM PAUSE VIEW shop.v
+  System [shop].[v]
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+126:1 SYSTEM PAUSE VIEWS
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+127:1 SYSTEM WAIT FAILPOINT f PAUSE
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+128:1 SYSTEM NOTIFY FAILPOINT f
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+129:1 SYSTEM ALLOCATE MEMORY 1
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+130:1 SYSTEM FREE MEMORY
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+131:1 SYSTEM INSTRUMENT ADD 'f' LOG ENTRY 'x'
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+132:1 SYSTEM INSTRUMENT REMOVE ALL
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+133:1 SYSTEM DROP TEXT INDEX TOKENS CACHE
+  System
+  T INDEX TOKENS CACHE<< ON CLUSTER 'new'>>
+
+134:1 SYSTEM DROP TEXT INDEX HEADER CACHE
+  System
+  T INDEX HEADER CACHE<< ON CLUSTER 'new'>>
+
+135:1 SYSTEM DROP TEXT INDEX POSTINGS CACHE
+  System
+  INDEX POSTINGS CACHE<< ON CLUSTER 'new'>>
+
+136:1 SYSTEM DROP TEXT INDEX CACHES
+  System
+  OP TEXT INDEX CACHES<< ON CLUSTER 'new'>>
+
+137:1 SYSTEM DROP PARQUET METADATA CACHE
+  System
+  RQUET METADATA CACHE<< ON CLUSTER 'new'>>
+
+139:1 SYSTEM UNLOAD DICTIONARY shop.d
+  System [shop].[d]
+  EM UNLOAD DICTIONARY<< ON CLUSTER 'new'>> shop.d
+
+141:1 SYSTEM UNLOAD DICTIONARIES
+  System
+   UNLOAD DICTIONARIES<< ON CLUSTER 'new'>>
+
+143:1 SYSTEM SYNC MERGES shop.t
+  System [shop].[t]
+  SYSTEM SYNC MERGES<< ON CLUSTER 'new'>> shop.t
+
+145:1 SYSTEM SET COVERAGE TEST 'x'
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+147:1 SYSTEM SCHEDULE MERGE shop.t PARTS 'a', 'b'
+  System [shop].[t]
+  YSTEM SCHEDULE MERGE<< ON CLUSTER 'new'>> shop.t PARTS 'a', '
+
+149:1 SYSTEM FLUSH OBJECT STORAGE QUEUE shop.t PATH 'x'
+  System [shop].[t]
+  OBJECT STORAGE QUEUE<< ON CLUSTER 'new'>> shop.t PATH 'x'
+
+151:1 SYSTEM DROP ENCRYPTION HEADERS CACHE
+  System
+  YPTION HEADERS CACHE<< ON CLUSTER 'new'>>
+
+153:1 SYSTEM DROP PAIMON METADATA CACHE
+  System
+  AIMON METADATA CACHE<< ON CLUSTER 'new'>>
+
+155:1 SYSTEM DROP POINT IN POLYGON CACHE
+  System
+  INT IN POLYGON CACHE<< ON CLUSTER 'new'>>
+
+157:1 SYSTEM DROP DISTRIBUTED CACHE
+  System
+  OP DISTRIBUTED CACHE<< ON CLUSTER 'new'>>
+
+159:1 SYSTEM DROP AVRO SCHEMA CACHE
+  System
+  OP AVRO SCHEMA CACHE<< ON CLUSTER 'new'>>
+
+161:1 SYSTEM DISABLE ALL FAILPOINTS
+  System
+  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+
+163:1 SYSTEM DROP STATISTICS CACHE
+  System
+  ROP STATISTICS CACHE<< ON CLUSTER 'new'>>
+
+165:1 SYSTEM DROP VECTOR SIMILARITY INDEX CACHE FOR TABLE shop.t
+  System [shop].[t]
+  MILARITY INDEX CACHE<< ON CLUSTER 'new'>> FOR TABLE shop.t
+
+167:1 SYSTEM DROP COLUMNS CACHE
+  System
+  M DROP COLUMNS CACHE<< ON CLUSTER 'new'>>
+
+169:1 SYSTEM DROP AI CALL RESULT CACHE
+  System
+  AI CALL RESULT CACHE<< ON CLUSTER 'new'>>
+
+171:1 SYSTEM DROP TIME SERIES CACHES shop.t
+  System [shop].[t]
+  P TIME SERIES CACHES<< ON CLUSTER 'new'>> shop.t
+
+172:1 SYSTEM STOP MERGES shop.t
+  System [shop].[t]
+  SYSTEM STOP MERGES<< ON CLUSTER 'new'>> shop.t
+
+173:1 SYSTEM LOAD PRIMARY KEY shop.t
+  System [shop].[t]
+  TEM LOAD PRIMARY KEY<< ON CLUSTER 'new'>> shop.t
+
+175:1 SYSTEM DROP DISTRIBUTED CACHE 'x'
+  System
+  ISTRIBUTED CACHE 'x'<< ON CLUSTER 'new'>>
+
+177:1 SYSTEM DROP DISTRIBUTED CACHE CONNECTIONS
+  System
+  ED CACHE CONNECTIONS<< ON CLUSTER 'new'>>

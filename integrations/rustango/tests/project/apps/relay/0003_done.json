@@ -1,0 +1,42 @@
+{
+  "engine": 2,
+  "format": 1,
+  "app": "relay",
+  "id": "0003_done",
+  "target": "tenant",
+  "parents": [
+    "0002_moved"
+  ],
+  "operations": [
+    {
+      "op": "data_rust",
+      "v": 1,
+      "id": "0003_done",
+      "tables": {
+        "read": [],
+        "write": []
+      },
+      "down": {
+        "noop": "it only reads"
+      },
+      "on_fresh": "skip"
+    },
+    {
+      "op": "create_table",
+      "v": 1,
+      "table": {
+        "name": "relay_c",
+        "scope": "tenant",
+        "fields": [
+          {
+            "column": "id",
+            "ty": "i64",
+            "nullable": false,
+            "primary_key": true,
+            "auto": true
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+<clickhouse>
+    <!-- The reasons for these settings are in keephouse's repository, in crates/keephouse-bootstrap/src/config.rs. -->
+    <query_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </query_log>
+    <query_views_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </query_views_log>
+    <part_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </part_log>
+    <error_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </error_log>
+    <s3queue_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </s3queue_log>
+    <blob_storage_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </blob_storage_log>
+    <backup_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 90 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </backup_log>
+    <query_thread_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </query_thread_log>
+    <query_metric_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </query_metric_log>
+    <trace_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </trace_log>
+    <text_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+        <level>warning</level>
+    </text_log>
+    <metric_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </metric_log>
+    <asynchronous_metric_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </asynchronous_metric_log>
+    <asynchronous_insert_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </asynchronous_insert_log>
+    <processors_profile_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </processors_profile_log>
+    <background_schedule_pool_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </background_schedule_pool_log>
+    <instrumentation_trace_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </instrumentation_trace_log>
+    <iceberg_metadata_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </iceberg_metadata_log>
+    <delta_lake_metadata_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </delta_lake_metadata_log>
+    <aggregated_zookeeper_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </aggregated_zookeeper_log>
+    <zookeeper_connection_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </zookeeper_connection_log>
+    <opentelemetry_span_log>
+        <engine remove="1"/>
+        <partition_by>finish_date</partition_by>
+        <order_by>finish_date, finish_time_us</order_by>
+        <ttl>finish_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </opentelemetry_span_log>
+</clickhouse>

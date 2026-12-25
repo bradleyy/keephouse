@@ -1,0 +1,12 @@
+<clickhouse>
+    <profiles>
+        <default><max_threads>2</max_threads></default>
+    </profiles>
+    <users>
+        <!-- No password: a local cluster is published on this computer's loopback address only. -->
+        <default>
+            <networks replace="1"><ip>::/0</ip></networks>
+            <access_management>1</access_management>
+        </default>
+    </users>
+</clickhouse>

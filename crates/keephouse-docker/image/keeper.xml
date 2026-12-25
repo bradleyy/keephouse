@@ -1,0 +1,15 @@
+<clickhouse>
+    <listen_host>0.0.0.0</listen_host>
+    <logger><level>information</level><size>50M</size><count>1</count></logger>
+    <max_connections>512</max_connections>
+    <keeper_server>
+        <enable_reconfiguration>true</enable_reconfiguration>
+        <four_letter_word_white_list>*</four_letter_word_white_list>
+        <coordination_settings>
+            <!-- The most that a server gets, whatever it asks for. A dead one's session must end in seconds,
+                 or trying out a failure takes minutes. -->
+            <session_timeout_ms>6000</session_timeout_ms>
+            <operation_timeout_ms>5000</operation_timeout_ms>
+        </coordination_settings>
+    </keeper_server>
+</clickhouse>

@@ -1,0 +1,25 @@
+[package]
+name = "test-project"
+description = "A project with awkward migrations, for our own tests."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cot = { workspace = true, features = ["postgres", "sqlite"] }
+cot-keephouse.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[[test]]
+name = "e2e"
+
+[dev-dependencies]
+cot-keephouse = { workspace = true, features = ["test"] }
+serde_json.workspace = true
+tempfile = "3.27.0"
+test-docker = { path = "../../../shared/tests/docker" }

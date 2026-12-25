@@ -1,0 +1,20 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "pin(\"tables\", true)"
+---
+<clickhouse>
+    <!-- Written by kh upgrade. It goes away when every server runs the new version. -->
+    <profiles>
+        <tables>
+            <compatibility>26.8</compatibility>
+            <!-- Limits on requests, also from people who have not logged in. The line above would lift
+                 them, although the old version had them too. -->
+            <http_max_fields>1000</http_max_fields>
+            <http_max_field_name_size>4096</http_max_field_name_size>
+            <http_max_request_header_size>10485760</http_max_request_header_size>
+            <http_headers_read_timeout>30</http_headers_read_timeout>
+            <!-- 26.12 has another name for `ie_join`, which older servers do not know. -->
+            <join_algorithm>direct,parallel_hash,hash</join_algorithm>
+        </tables>
+    </profiles>
+</clickhouse>

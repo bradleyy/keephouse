@@ -1,0 +1,14 @@
+[Unit]
+Description=Find, check and mount the disk with ClickHouse's data
+After=local-fs.target systemd-udevd.service
+Before=clickhouse-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/keephouse/data-volume
+# Waiting for the disk, then fsck on a large one.
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

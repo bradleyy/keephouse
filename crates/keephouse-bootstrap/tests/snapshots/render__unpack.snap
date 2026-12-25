@@ -1,0 +1,6 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: script
+---
+set -e
+put() { mkdir -p "${1%/*}"; cat >"$1"; chmod "$2" "$1"; }

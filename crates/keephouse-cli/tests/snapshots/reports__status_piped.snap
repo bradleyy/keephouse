@@ -1,0 +1,24 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: "Kh::new(&backend).run(\"status\").await.out"
+---
+Cluster prod, 2026-12-23T20:00:00Z
+
+SHARD  NODE      MACHINE  VERSION    REPLICA                    CLIENTS  KEEPER
+1      ch-1-1    running  26.8.74.6  in sync                    yes      leader
+1      ch-1-2    running  26.8.74.6  75 s behind, 1204 queued   yes      follower
+2      ch-2-1    running  26.8.74.6  read-only: 3 of 12 tables  yes      -
+2      ch-2-2    stopped  unknown    could not check            not all  -
+-      keeper-3  running  -          -                          -        could not check
+
+Shard 1: 2 replicas, 1 of them behind
+Shard 2: no replica takes writes
+Keeper: leader ch-1-1, 2 of 3 members answer
+Note: The clock of this computer is 40 s ahead of the nodes.
+
+Look at these:
+  - ch-2-2: clients do not reach it through every load balancer: health checks have failed
+
+Could not check:
+  - ch-2-2, ClickHouse: the machine is stopped
+  - keeper-3, Keeper: timed out after 5s waiting for an answer to SELECT 1 through the command channel

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Stands in for lsblk, because a file or a loop device has neither a model nor a serial number.
+# /test/disks has one line for each block device: path|type|parent|model|serial|bytes|mount point
+# Prints like util-linux does, and knows only the calls that data-volume makes.
+set -euo pipefail
+options='' columns='' devices=()
+while (($#)); do
+  case $1 in
+    -o) columns=$2; shift 2 ;;
+    -*) options+=${1#-}; shift ;;
+    *) devices+=("$(readlink -f "$1")"); shift ;;
+  esac
+done
+found=0
+while IFS='|' read -r path type parent model serial bytes mounted; do
+  [[ -n $path ]] || continue
+  wanted=no
+  for device in "${devices[@]}"; do
+    if [[ $(readlink -f "$path") == "$device" ]]; then wanted=yes; fi
+    if [[ $options != *d* && -n $parent && $(readlink -f "$parent") == "$device" ]]; then wanted=yes; fi
+  done
+  if ((${#devices[@]} == 0)) && [[ $options != *d* || -z $parent ]]; then wanted=yes; fi
+  if [[ $wanted == no ]]; then continue; fi
+  found=1
+  case $columns in
+    PATH,TYPE) echo "$path $type" ;;
+    TYPE,PATH) echo "$type $path" ;;
+    NAME) echo "${path##*/}" ;;
+    MODEL) echo "$model   " ;;
+    SERIAL) echo "$serial   " ;;
+    SIZE) echo " $bytes" ;;
+    MOUNTPOINT) echo "$mounted" ;;
+    *) echo "the fake lsblk does not know -o $columns" >&2; exit 99 ;;
+  esac
+done </test/disks
+if ((found == 0)); then echo "lsblk: ${devices[*]}: not a block device" >&2; exit 32; fi

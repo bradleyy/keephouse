@@ -1,0 +1,5 @@
+<clickhouse>
+    <!-- A loopback-only HTTP port that stays open when the node is drained with
+         SYSTEM STOP LISTEN QUERIES DEFAULT, so the tool is not locked out. -->
+    <protocols><admin><type>http</type><host>127.0.0.1</host><port>8124</port><description>local admin</description></admin></protocols>
+</clickhouse>

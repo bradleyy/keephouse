@@ -1,0 +1,13 @@
+---
+source: crates/keephouse-cli/tests/commands.rs
+expression: after_the_plan
+---
+{"event":"plan-started","operation":"fake","steps":5}
+{"event":"step-skipped","step":"check","title":"Check that shard 1 keeps a healthy replica"}
+{"event":"step-started","step":"launch","title":"Launch a machine like ch-1-2"}
+{"event":"step-progress","step":"launch","message":"working on it"}
+{"event":"step-finished","step":"launch"}
+{"event":"step-started","step":"copy","title":"Copy the schema and wait for all data parts"}
+{"event":"step-progress","step":"copy","message":"working on it"}
+{"event":"step-failed","step":"copy","error":"command on ch-1-2 failed (exit 1): disk is full"}
+{"event":"error","kind":"exec","message":"command on ch-1-2 failed (exit 1): disk is full","refusals":[],"next":"Fix the cause, then run the same command again: finished steps are skipped.","exit_code":1}

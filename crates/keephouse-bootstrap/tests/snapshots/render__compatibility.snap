@@ -1,0 +1,18 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "compatibility_pin(\"26.8.74.6\".parse().unwrap()).contents"
+---
+<clickhouse>
+    <!-- Written by kh upgrade. It goes away when every server runs the new version. -->
+    <profiles>
+        <default>
+            <compatibility>26.8</compatibility>
+            <!-- Limits on requests, also from people who have not logged in. The line above would lift
+                 them, although the old version had them too. -->
+            <http_max_fields>1000</http_max_fields>
+            <http_max_field_name_size>4096</http_max_field_name_size>
+            <http_max_request_header_size>10485760</http_max_request_header_size>
+            <http_headers_read_timeout>30</http_headers_read_timeout>
+        </default>
+    </profiles>
+</clickhouse>

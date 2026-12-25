@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: [/, /integrations/cot, /integrations/django, /integrations/rustango, /integrations/shared]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      aws:
+        patterns: ["aws-*"]
+      minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: pip
+    directory: /integrations/django
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

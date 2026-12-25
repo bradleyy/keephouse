@@ -1,0 +1,93 @@
+# An example of kh.toml with every setting.
+#
+# The file says how to find and reach clusters. What a cluster looks like is never in here: kh asks the cluster itself.
+# kh takes the file from --config, or KH_CONFIG, or the nearest kh.toml in this folder or one above it, or
+# ~/.config/keephouse/kh.toml.
+#
+# With one cluster in the file no command needs --cluster. This is enough for a start:
+#
+#   [clusters.prod]
+#   provider = "aws"
+#   clickhouse_cluster = "main"
+
+[clusters.prod]
+
+# "aws", or "docker" for a cluster that `kh local up` made.
+provider = "aws"
+
+# Region of the machines and of the bucket with the backups. Without it kh looks where the AWS tools look: AWS_REGION,
+# then the profile.
+region = "eu-west-1"
+
+# Name of the cluster in `remote_servers`, which ON CLUSTER uses. It is often another one than the name of this section.
+clickhouse_cluster = "main"
+
+# How SQL reaches a node. "exec" runs clickhouse-client on the node through AWS Systems Manager and needs no open port.
+# To connect from here instead, for example:
+#
+#   access = { direct = { port = 8443, tls = true, ca_file = "/etc/ssl/clickhouse-ca.pem" } }
+access = "exec"
+
+# The ClickHouse user, "default" unless you say so.
+user = "admin"
+
+# Where to read the password. A password itself is refused here. One of:
+#
+#   { env = "CLICKHOUSE_PASSWORD" }                    an environment variable
+#   { ssm-parameter = "/clickhouse/prod/admin" }       a SecureString in the SSM parameter store
+#   { secrets-manager = "clickhouse/prod/admin" }      the name or ARN of a secret
+#
+# Without it, "exec" uses what the client configuration on the node holds.
+password = { ssm-parameter = "/clickhouse/prod/admin" }
+
+# The database that `kh migrate` works on. --database on the command line wins. Without it: the default database of the
+# user above.
+database = "shop"
+
+# Where backups go. --location on the command line wins.
+backups = "s3://my-bucket/clickhouse"
+
+# `kh doctor` warns when the newest backup is older than this. Without it, it goes by how often
+# backups came so far.
+max_backup_age_hours = 26
+
+# Route 53 zone with the names of the nodes, by name or id. With it, a new node takes over the name of the one that it
+# replaces.
+dns_zone = "clickhouse.internal"
+
+# What a new machine needs to know. `kh node add` and `kh node replace` ask for it. The first two are names of SSM
+# parameters, which hold what the other nodes use. A machine reads them with its own role, so kh never sees the values.
+[clusters.prod.new_nodes]
+
+# Password of the user `interserver`, with which replicas fetch data from each other.
+interserver_password = "/clickhouse/prod/interserver-password"
+
+# The `<secret>` of the cluster, with which servers sign distributed queries.
+cluster_secret = "/clickhouse/prod/cluster-secret"
+
+# Where the servers keep users, roles, grants, SQL functions and named collections.
+#
+# "in-keeper": every node has them, also one that was just replaced. The price is that a server does not start while
+# Keeper cannot be reached, and that whoever can write to Keeper can make themselves an administrator.
+#
+# "on-each-node": a server starts without Keeper. What was not made ON CLUSTER is missing on the other nodes.
+sql_objects = "in-keeper"
+
+# Serve metrics for Prometheus on ports 9363 and 9364. They have no password.
+metrics = false
+
+# Findings of `kh doctor` that somebody has looked at and accepts. The report still lists them, with the reason.
+# `kh doctor --list` has the ids. Without a subject it is about every node and table. Repeat the section for more.
+#
+# `severity` is the worst that the entry accepts, "warning" unless you say so. A critical finding of the same check about
+# the same node still counts, unless the entry says "critical".
+[[clusters.prod.silence]]
+check = "node/version"
+subject = "ch-1-2"
+severity = "warning"
+reason = "The upgrade is planned for January"
+
+# A second cluster. Now commands need --cluster prod or --cluster try.
+[clusters.try]
+provider = "docker"
+clickhouse_cluster = "main"

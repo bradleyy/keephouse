@@ -1,0 +1,1115 @@
+---
+source: crates/keephouse-sql/tests/reads.rs
+expression: out
+---
+SELECT case FROM t
+    t
+SELECT case, 1 FROM t
+    t
+SELECT case + 1 FROM t
+    t
+SELECT case from WHEN 1 THEN 2 END FROM t
+    t
+SELECT not FROM t
+    
+SELECT not from FROM t
+    t
+SELECT interval FROM t
+    t
+SELECT interval, 1 FROM t
+    t
+SELECT interval + 1 FROM t
+    t
+SELECT interval from DAY FROM t
+    t
+SELECT DISTINCT from FROM t
+    t
+SELECT all a FROM t
+    t
+SELECT top 5 a FROM t
+    t
+SELECT top 5 WITH TIES a FROM t ORDER BY a
+    t
+SELECT DISTINCT top 5 a FROM t
+    t
+SELECT DISTINCT ON (a) b FROM t
+    t
+SELECT a when FROM t
+    t
+SELECT a and FROM t
+    
+SELECT a in FROM t
+    FROM?
+SELECT a is FROM t
+    t
+SELECT a like FROM t
+    
+SELECT a div FROM t
+    
+SELECT a mod FROM t
+    
+SELECT a end FROM t
+    t
+SELECT a regexp FROM t
+    
+SELECT a similar FROM t
+    t
+SELECT a at FROM t
+    t
+SELECT a then FROM t
+    t
+SELECT a by FROM t
+    t
+SELECT a when, b FROM t
+    t
+SELECT 1 FROM t when, u
+    t, u
+SELECT 1 FROM t final, u
+    t, u
+SELECT 1 FROM t natural, u
+    t, u
+SELECT 1 FROM t values, u
+    t, u
+SELECT 1 FROM t in, u
+    t, u
+SELECT 1 FROM t and, u
+    t, u
+SELECT 1 FROM t AS x (a, b), u
+    t, u
+SELECT 1 FROM t x (a, b), u
+    t, u
+SELECT * EXCEPT (a) FROM t
+    t
+SELECT * EXCEPT a FROM t
+    t
+SELECT * EXCEPT a, b FROM t
+    t
+SELECT * REPLACE (a+1 AS a) FROM t
+    t
+SELECT * REPLACE a+1 AS a FROM t
+    t
+SELECT * APPLY sum FROM t
+    t
+SELECT * APPLY(sum) APPLY(x -> x IN u) FROM t
+    u?, t
+SELECT t.* FROM t
+    t
+SELECT COLUMNS('a') FROM t
+    t
+SELECT a IN (u) FROM t
+    u?, t
+SELECT a IN (u, w) FROM t
+    t
+SELECT a IN u + 1 FROM t
+    t
+SELECT a IN u = 1 FROM t
+    u?, t
+SELECT a IN u.x[1] FROM t
+    t
+SELECT a IN 'x' FROM t
+    t
+SELECT a IN [1] FROM t
+    t
+SELECT a IN {p:Identifier} FROM t
+    {p}?, t
+SELECT a IN shop.t.x FROM t
+    shop.`t.x`?, t
+SELECT IN(a, u) FROM t
+    u?, t
+SELECT a.b.c, a.1.2 FROM t
+    t
+SELECT a::Array(Int8), 1 FROM t
+    t
+SELECT a::Array(Int8) x FROM t
+    t
+SELECT x.^a, x.a.:Int64, x.a[] FROM t
+    t
+SELECT 1 FROM t LIMIT 1 BY a, b
+    t
+SELECT a FROM t ORDER BY a WITH FILL FROM 1 TO 10 STEP 2, b WITH FILL FROM b TO 3 INTERPOLATE (c AS c + 1)
+    t
+SELECT a FROM t ORDER BY a WITH FILL FROM toDate('2020-01-01') TO x
+    t
+SELECT extract(day FROM d), trim(BOTH ' ' FROM s), substring(s FROM 2 FOR 3), trim(s), a IS DISTINCT FROM b, a IS NOT DISTINCT FROM b FROM t
+    t
+SELECT a ? b : c FROM t
+    t
+SELECT sum(a) OVER (PARTITION BY b ORDER BY c ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t
+    t
+SELECT sum(a) OVER w FROM t WINDOW w AS (PARTITION BY b), z AS (ORDER BY c)
+    t
+SELECT count(DISTINCT a IN u) FROM t
+    u?, t
+SELECT sum(a) FILTER (WHERE a IN u) FROM t
+    u?, t
+SELECT sum(a) IGNORE NULLS FROM t
+    t
+SELECT quantile(0.5)(a) FROM t
+    t
+SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01 00:00:00', INTERVAL '1 day', INTERVAL 1 DAY + INTERVAL a DAY FROM t
+    t
+SELECT a NOT LIKE b, a NOT ILIKE b, a NOT BETWEEN 1 AND 2, NOT a IN u FROM t
+    u?, t
+SELECT a AT TIME ZONE 'UTC', a SIMILAR TO 'x', a IS TRUE FROM t
+    t
+SELECT a -> a FROM t
+    t
+SELECT $1, @@x FROM t
+    t
+SELECT a LIKE 'x' ESCAPE '\\' FROM t
+    t
+SELECT a || b, a <=> b, a !~ b FROM t
+    t
+SELECT a = ANY(SELECT 1 FROM u), a > ALL (SELECT 2 FROM w), EXISTS(SELECT 1 FROM x) FROM t
+    u, w, x, t
+SELECT (SELECT 1 FROM u) FROM t
+    u, t
+SELECT 1, FROM t
+    t
+SELECT 1, from FROM t
+    t
+SELECT 1, from, 2 FROM t
+    t
+SELECT 1, from.a FROM t
+    t
+SELECT 1, from + 1 FROM t
+    t
+SELECT 1, from AS x FROM t
+    t
+SELECT 1, from AS x
+    
+SELECT 1, FROM (SELECT 1)
+    
+SELECT 1, FROM numbers(1)
+    
+SELECT 1, FROM t, u
+    t, u
+SELECT 1, FROM `t`
+    t
+SELECT 1, FROM {t:Identifier}
+    {t}
+SELECT 1, from IN u FROM t
+    u?, t
+SELECT from.a FROM t
+    t
+SELECT from, a FROM t
+    t
+SELECT a FROM t |> WHERE a = 1 |> JOIN u ON 1 |> SELECT b
+    t
+    unclear: |> WHERE a = 1 |> JOIN u ON 1 |> SELECT b
+FROM t |> WHERE a = 1
+    t
+    unclear: |> WHERE a = 1
+SELECT 1 FROM shop.t.x
+    shop.`t.x`
+SELECT 1 FROM 'shop.t'
+    `shop.t`
+SELECT 1 FROM {db:Identifier}.t
+    {db}.t
+SELECT 1 FROM t AS x FINAL SAMPLE 0.1 OFFSET 0.2, u
+    t, u
+SELECT 1 FROM t FORMAT JSON
+    t
+SELECT 1 FROM t, format FORMAT JSON
+    t, format
+SELECT 1 FROM t GLOBAL ANY LEFT JOIN u USING x
+    t, u
+SELECT 1 FROM t LEFT SEMI JOIN u USING (x) ASOF JOIN w ON 1 AND a IN x
+    t, u, w, x?
+SELECT 1 FROM t JOIN u USING x JOIN w USING y, z
+    t, u, w
+SELECT 1 FROM t JOIN u USING *, w
+    t, u
+SELECT 1 FROM t ARRAY JOIN a, b JOIN u ON 1, w
+    t, u, w
+SELECT 1 FROM t LEFT ARRAY JOIN a, u
+    t
+SELECT 1 FROM ((SELECT 1 FROM t) UNION ALL (SELECT 2 FROM u)) AS x, w
+    t, u, w
+SELECT 1 FROM ((SELECT 1 FROM t) AS a JOIN u ON 1), w
+    t, u, w
+SELECT 1 FROM ((SELECT 1 FROM t) AS a, u), w
+    t, u, w
+SELECT 1 FROM ((t JOIN u ON 1) JOIN w ON 2), z
+    t, u, w, z
+SELECT 1 FROM ((SELECT 1), (SELECT 2 FROM u))
+    u
+SELECT 1 UNION ALL SELECT 2 FROM t EXCEPT SELECT 3 FROM u INTERSECT DISTINCT SELECT 4 FROM w
+    t, u, w
+(SELECT 1 FROM t) UNION DISTINCT SELECT 2 FROM u
+    t, u
+SELECT 1 UNION ALL FROM t SELECT 2
+    t
+SELECT a union FROM t
+    t
+SELECT 1 FROM t PREWHERE b IN u WHERE a IN w QUALIFY a IN x
+    t, u?, w?, x?
+WITH x AS (SELECT 1), 2 AS y, (SELECT 3 FROM t) AS z, a IN u AS q SELECT * FROM x
+    t, u?
+WITH x (a, b) AS (SELECT 1, 2) SELECT * FROM x
+    
+WITH x AS MATERIALIZED (SELECT 1) SELECT * FROM x
+    
+WITH `x y` AS (SELECT 1) SELECT * FROM "x y"
+    
+WITH x AS (SELECT 1), SELECT * FROM x
+    
+WITH x AS (FROM t SELECT 1) SELECT * FROM x
+    t
+WITH x AS (WITH y AS (SELECT 1 FROM u) SELECT * FROM y) SELECT * FROM x, y
+    u, y
+WITH x AS ((SELECT 1)) SELECT * FROM x
+    
+WITH x AS (EXPLAIN SELECT 1 FROM t) SELECT * FROM x
+    t
+WITH x AS (VALUES (1)) SELECT * FROM x
+    
+WITH a AS b SELECT b
+    
+WITH from AS x SELECT 1 FROM t
+    t
+WITH 1 AS from SELECT from FROM t
+    t
+WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x
+    
+WITH x -> x IN u AS f SELECT f(1)
+    u?
+SELECT * FROM t SETTINGS a = 1, b = 'x'
+    t
+SELECT 1 FROM t GROUP BY ALL
+    t
+SELECT 1 FROM t GROUP BY GROUPING SETS ((a), (b, c))
+    t
+SELECT 1 INTO OUTFILE 'x' FORMAT CSV
+    
+SELECT 1 FROM t AS from, u
+    t, u
+SELECT 1 FROM ONLY t
+    ONLY
+SELECT a IN (SELECT 1) FROM t
+    t
+SELECT a IN ((SELECT 1 FROM u)) FROM t
+    u, t
+SELECT a IN (SELECT 1 FROM u UNION ALL SELECT 2 FROM w) FROM t
+    u, w, t
+SELECT (a, b) IN u, (1, (SELECT 2 FROM w)) FROM t
+    u?, w, t
+SELECT `in`(a, u), "dictGet"('d', 'a', 1) FROM t
+    u?, d#, t
+SELECT a IN "u" FROM t
+    u?, t
+SELECT a IN u AS q, b FROM t
+    u?, t
+SELECT a IN u[1] FROM t
+    t
+SELECT a IN u::String FROM t
+    t
+SELECT a IN (u::String) FROM t
+    t
+SELECT a IN (u AS z) FROM t
+    u?, t
+SELECT a in from FROM t
+    from?, t
+SELECT 1 FROM t STREAM, u
+    t, u
+SELECT 1 FROM t SHUFFLE JOIN u ON 1
+    t, u
+SELECT 1 FROM t JOIN SHUFFLE u ON 1
+    t, SHUFFLE
+SELECT 1 FROM t STREAM CURSOR {'a': 1}, u
+    t, u
+SELECT interval FROM day
+    
+SELECT interval FROM day, u
+    
+SELECT case FROM t WHERE a = CASE b WHEN 1 THEN 2 END
+    t
+SELECT case FROM when
+    when
+SELECT case from + 1 WHEN 1 THEN 2 END FROM t
+    t
+SELECT CASE WHEN from THEN from ELSE from END FROM t
+    t
+SELECT 1, FROM as
+    as
+SELECT 1, FROM t AS x
+    t
+SELECT 1, FROM t x JOIN u ON 1
+    t, u
+SELECT 1, FROM t FINAL
+    t
+SELECT 1, FROM t WHERE a
+    t
+SELECT 1, FROM shop.t
+    shop.t
+SELECT 1, from is NULL FROM t
+    t
+SELECT 1, from div 2 FROM t
+    t
+SELECT 1, from::String FROM t
+    t
+SELECT 1, from[1] FROM t
+    t
+SELECT 1, from ? 1 : 2 FROM t
+    t
+SELECT 1, from between 1 and 2 FROM t
+    t
+SELECT 1, from not in (1) FROM t
+    t
+SELECT * EXCEPT (SELECT 1 FROM t)
+    t
+SELECT * EXCEPT STRICT (a) FROM t
+    t
+SELECT * EXCEPT 'a' FROM t
+    t
+SELECT * REPLACE STRICT (1 AS a) FROM t
+    t
+SELECT * EXCEPT (a) REPLACE (1 AS b) APPLY toString FROM t
+    t
+SELECT a replace FROM t
+    t
+SELECT a apply FROM t
+    t
+SELECT a EXCEPT SELECT b
+    
+SELECT a EXCEPT ALL SELECT b
+    
+SELECT a EXCEPT (SELECT b)
+    
+SELECT 1 FROM t LIMIT 1 BY from
+    t
+SELECT 1 FROM t LIMIT 1 OFFSET 2 BY from LIMIT 3
+    t
+SELECT 1 FROM t ORDER BY from
+    t
+SELECT 1 FROM t ORDER BY from DESC NULLS LAST, b
+    t
+SELECT 1 FROM t GROUP BY from
+    t
+FROM t SELECT from
+    t
+FROM t WHERE a = 1
+    t
+FROM t, u SELECT 1
+    t, u
+SELECT 1 WHERE from
+    
+SELECT sum(a) OVER (ORDER BY from) FROM t
+    t
+SELECT 1 FROM t WINDOW from AS (ORDER BY from)
+    t
+SELECT 1 FROM t WHERE a FORMAT JSON SETTINGS a = 1
+    t
+SELECT 1 FROM t SETTINGS a = 1 UNION ALL SELECT 2 FROM u
+    t, u
+SELECT 1 FROM t UNION SELECT 2 FROM u SETTINGS a = 1 FORMAT JSON
+    t, u
+SELECT 1 FROM t INTO OUTFILE 'x' TRUNCATE COMPRESSION 'gzip' LEVEL 3 FORMAT CSV
+    t
+SELECT 1 FROM t OFFSET 5
+    t
+SELECT 1 FROM t FETCH FIRST 5 ROWS ONLY
+    t
+    unclear: 5 ROWS ONLY
+SELECT 1 FROM t GROUP BY a WITH ROLLUP WITH TOTALS HAVING a
+    t
+SELECT 1 FROM t GROUP BY ROLLUP(a, b)
+    t
+SELECT 1 FROM t PASTE JOIN u
+    t, u
+SELECT 1 FROM t GLOBAL LEFT ANTI JOIN u ON 1
+    t, u
+SELECT 1 FROM t LOCAL JOIN u ON 1
+    t, u
+SELECT 1 FROM t FULL OUTER JOIN u ON 1
+    t, u
+SELECT 1 FROM t INNER ANY JOIN u USING a AS b
+    t, u
+SELECT 1 FROM t JOIN u USING a AS b, w
+    t, u
+SELECT 1 FROM t CROSS JOIN u CROSS JOIN w
+    t, u, w
+SELECT 1 FROM t INNER ARRAY JOIN a, b
+    t
+SELECT 1 FROM t ARRAY JOIN a AS x, b AS y WHERE x
+    t
+SELECT 1 FROM t AS x FINAL
+    t
+SELECT 1 FROM numbers(1) x, view(SELECT 1 FROM t) AS y
+    t
+SELECT 1 FROM numbers(1) SETTINGS a = 1
+    
+SELECT 1 FROM s3('x', 'CSV', SETTINGS a = 1), t
+    t
+SELECT a, b, FROM t WHERE a IN (1, 2,)
+    t
+SELECT EXISTS (SELECT 1 FROM t), exists FROM u
+    t, u
+SELECT a IN (SELECT 1 FROM t) AS q FROM u
+    t, u
+SELECT trim(LEADING 'x' FROM (SELECT max(s) FROM t))
+    t
+SELECT x.from, x.select FROM t AS x
+    t
+SELECT x.from.y FROM t AS x
+    t
+SELECT * FROM t WHERE a = 1 AND from
+    t
+SELECT a AS from, b FROM t
+    t
+SELECT a AS from FROM t
+    t
+SELECT 1 AS select FROM t
+    t
+SELECT a select FROM t
+    t
+SELECT 1 a, 2 b FROM t
+    t
+WITH 1 AS a SELECT a
+    
+WITH 1 AS a, SELECT a
+    
+WITH select AS (SELECT 1 FROM t) SELECT 1 FROM select
+    t
+WITH from AS (SELECT 1 FROM t) SELECT 1 FROM from
+    t
+WITH a AS (SELECT 1), b AS (SELECT 2) FROM a SELECT 1
+    
+WITH x AS (SELECT 1), x IN u AS y SELECT 1
+    u?
+SELECT 1 FROM t WHERE a = $1
+    t
+SELECT 1 FROM t WHERE a[1] IN u AND b.1 IN w
+    t, u?, w?
+SELECT 1 FROM t WHERE a IN u.w AND 1
+    t, u.w?
+SELECT 1 FROM t WHERE a IN u || 'x'
+    t
+SELECT 1 FROM t WHERE a IN (u) + 1
+    t, u?
+SELECT 1 FROM t WHERE a IN u AS x
+    t, u?
+SELECT 1 FROM t WHERE a IN u BETWEEN 1 AND 2
+    t, u?
+SELECT 1 FROM t WHERE a IN u IS NULL
+    t, u?
+SELECT 1 FROM t WHERE a IN u.1
+    t
+SELECT 1 FROM t WHERE a IN -u
+    t
+SELECT 1 FROM t WHERE a IN u ? 1 : 2
+    t, u?
+SELECT 1 FROM t WHERE a IN u IN w
+    t, u?, w?
+SELECT 1 FROM t
+    t
+SELECT a IN u FROM t
+    u?, t
+SELECT a IN (one) FROM t
+    one?, t
+SELECT a IN ((one)) FROM t
+    one?, t
+SELECT a IN one FROM t
+    one?, t
+SELECT a IN shop.one FROM t
+    shop.one?, t
+SELECT a IN c FROM t
+    c?, t
+SELECT a IN x FROM (SELECT a, [1] AS x FROM t)
+    x?, t
+SELECT 1 AS k, a IN arr FROM t
+    arr?, t
+WITH [1,2] AS one SELECT a IN one FROM t
+    one?, t
+WITH one AS (SELECT 1) SELECT a IN one FROM t
+    t
+WITH (SELECT [1]) AS one SELECT a IN one FROM t
+    one?, t
+SELECT in(a, one) FROM t
+    one?, t
+SELECT a IN numbers(10) FROM t
+    t
+SELECT a IN array(10) FROM t
+    t
+SELECT position('a' IN s) FROM t
+    t
+SELECT POSITION(s IN s) FROM t
+    t
+SELECT a NOT IN one FROM t
+    one?, t
+SELECT a GLOBAL IN one FROM t
+    one?, t
+SELECT a GLOBAL NOT IN one FROM t
+    one?, t
+SELECT nullIn(a, one) FROM t
+    one?, t
+SELECT notIn(a, one) FROM t
+    one?, t
+SELECT globalIn(a, one) FROM t
+    one?, t
+WITH t AS (SELECT * FROM t) SELECT * FROM t
+    t
+WITH t AS (SELECT * FROM u) SELECT * FROM t
+    u
+WITH t AS (SELECT * FROM u) SELECT * FROM shop.t
+    u, shop.t
+WITH T AS (SELECT * FROM u) SELECT * FROM t
+    u, t
+WITH x AS (SELECT 1 AS a) SELECT * FROM u UNION ALL SELECT a,a,[a],today(),'' FROM x
+    u
+WITH x AS (SELECT 1 AS a) SELECT * FROM x UNION ALL (WITH x AS (SELECT a FROM u) SELECT * FROM x)
+    u
+SELECT * FROM (WITH x AS (SELECT * FROM u) SELECT * FROM x) AS q, x
+    u, x
+WITH x AS (SELECT * FROM u), y AS (SELECT * FROM x) SELECT * FROM y
+    u
+WITH y AS (SELECT * FROM x), x AS (SELECT * FROM u) SELECT * FROM y
+    x?, u
+WITH RECURSIVE x AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM x WHERE n<3) SELECT * FROM x
+    
+WITH RECURSIVE x AS (SELECT * FROM x) SELECT * FROM x
+    x
+WITH (SELECT 1) AS x SELECT * FROM x
+    x
+WITH x AS (SELECT * FROM u) SELECT (SELECT max(a) FROM x), a FROM t
+    u, t
+WITH x AS (SELECT * FROM u) SELECT * FROM (SELECT * FROM (SELECT a FROM x))
+    u
+SELECT * FROM t, u
+    t, u
+SELECT * FROM t AS a, u AS b, w c
+    t, u, w
+SELECT * FROM t a JOIN u b ON a.a = b.a, w
+    t, u, w
+SELECT * FROM t JOIN u USING a, b
+    t, u
+SELECT * FROM t JOIN u USING (a), w
+    t, u, w
+SELECT * FROM t ARRAY JOIN c AS z, x
+    t
+SELECT * FROM t ARRAY JOIN c AS z, [1] AS b
+    t
+SELECT * FROM t LEFT ARRAY JOIN c AS z JOIN u ON 1=1
+    t, u
+SELECT * FROM t CROSS JOIN u
+    t, u
+SELECT * FROM t PASTE JOIN u
+    t, u
+SELECT * FROM t NATURAL JOIN u
+    t, u
+SELECT * FROM t SAMPLE 1/10 OFFSET 1/2, u
+    t, u
+SELECT * FROM t FINAL, u
+    t, u
+SELECT * FROM (t JOIN u ON t.a=u.a)
+    t, u
+SELECT * FROM (t, u)
+    t, u
+SELECT * FROM ((SELECT * FROM t))
+    t
+SELECT * FROM (SELECT * FROM t) , u
+    t, u
+SELECT * FROM (FROM t)
+    t
+FROM t
+    t
+FROM t SELECT a, b
+    t
+FROM t, u SELECT t.a, u.b
+    t, u
+SELECT from FROM t
+    t
+SELECT a AND from FROM t
+    t
+SELECT * FROM from
+    from
+SELECT * FROM `from`
+    from
+SELECT * FROM "odd `name"
+    odd `name
+SELECT * FROM 'one'
+    one
+SELECT * FROM numbers
+    numbers
+SELECT * FROM numbers(3)
+    
+SELECT * FROM shop.numbers(3)
+    shop.numbers
+SELECT * FROM pv(p = 1)
+    pv?
+    unclear: pv(p = 1)
+SELECT * FROM shop.pv(p = 1)
+    shop.pv
+SELECT * FROM v
+    v
+SELECT * FROM view(SELECT * FROM t)
+    t
+SELECT * FROM viewIfPermitted(SELECT * FROM t ELSE null('a Int8'))
+    t
+    unclear: viewIfPermitted(SELECT * FROM t ELSE null('a Int8'))
+    unclear: ELSE null('a Int8')
+SELECT * FROM (EXPLAIN SELECT * FROM t)
+    t
+SELECT * FROM viewExplain('EXPLAIN', '', (SELECT * FROM t))
+    t
+SELECT * FROM (VALUES (1), (2))
+    
+SELECT * FROM values('a Int8', 1)
+    
+SELECT * FROM loop(t) LIMIT 1
+    t
+SELECT * FROM loop(shop.t) LIMIT 1
+    shop.t
+SELECT * FROM loop('shop','t') LIMIT 1
+    shop.t
+SELECT * FROM loop(shop, t) LIMIT 1
+    shop.t
+SELECT * FROM loop(numbers(3)) LIMIT 1
+    
+SELECT * FROM merge('shop', '^t$')
+    
+    unclear: merge('shop', '^t$')
+SELECT * FROM merge('^t$')
+    
+    unclear: merge('^t$')
+SELECT * FROM merge(shop, '^t$')
+    
+    unclear: merge(shop, '^t$')
+SELECT * FROM mergeTreeIndex('shop', 't')
+    shop.t
+SELECT * FROM mergeTreeIndex(shop, t)
+    shop.t
+SELECT * FROM mergeTreeIndex(currentDatabase(), t)
+    t
+SELECT * FROM dictionary('shop.dict')
+    shop.dict#
+SELECT * FROM dictionary(shop.dict)
+    shop.dict#
+SELECT * FROM dictionary('dict')
+    dict#
+SELECT * FROM shop.dict
+    shop.dict
+SELECT dictGet('shop.dict','b',toUInt64(1))
+    shop.dict#
+SELECT dictGet('dict','b',toUInt64(1))
+    dict#
+SELECT dictGet(dict,'b',toUInt64(1))
+    dict#
+SELECT dictGet(shop.dict,'b',toUInt64(1))
+    shop.dict#
+SELECT dictGet(concat('shop','.dict'),'b',toUInt64(1))
+    
+    unclear: dictGet(concat('shop','.dict'),'b',toUInt64(1))
+SELECT joinGet('shop.j','v',toInt32(1))
+    shop.j
+SELECT joinGet(shop.j,'v',toInt32(1))
+    shop.j
+SELECT joinGet(j,'v',toInt32(1))
+    j
+SELECT joinGet('j','v',toInt32(1))
+    j
+SELECT * FROM remote('localhost', shop.t)
+    shop.t@
+SELECT * FROM remote('localhost', shop, t)
+    shop.t@
+SELECT * FROM remote('localhost', 'shop', 't')
+    shop.t@
+SELECT * FROM remote('localhost', 'shop.t')
+    shop.t@
+SELECT * FROM remote('localhost', `shop.t`)
+    shop.t@
+SELECT * FROM remote('localhost', currentDatabase(), 't')
+    t@
+SELECT * FROM remote('localhost', currentDatabase(), t)
+    t@
+SELECT * FROM remote('localhost', t)
+    
+    unclear: remote('localhost', t)
+SELECT * FROM remote('localhost', numbers(3))
+    
+SELECT * FROM remote('localhost', view(SELECT * FROM shop.t))
+    shop.t@
+SELECT * FROM remote('localhost', concat('sh','op'), 't')
+    
+    unclear: concat('sh','op')
+SELECT * FROM cluster('default', shop.t)
+    shop.t@
+SELECT * FROM cluster(default, shop.t, rand())
+    shop.t@
+SELECT * FROM cluster('default', shop, t)
+    shop.t@
+SELECT * FROM clusterAllReplicas('default', shop.t)
+    shop.t@
+SELECT * FROM cluster('default', view(SELECT * FROM t))
+    t@
+SELECT * FROM cluster('default', 'shop', 't')
+    shop.t@
+SELECT * FROM REMOTE('localhost', shop.t)
+    
+    unclear: REMOTE('localhost', shop.t)
+SELECT * FROM Cluster('default', shop.t)
+    
+    unclear: Cluster('default', shop.t)
+SELECT * FROM `remote`('localhost', shop.t)
+    shop.t@
+SELECT * FROM eval('SELECT * FROM t')
+    
+    unclear: eval('SELECT * FROM t')
+SELECT * FROM generateSeries(1, 3)
+    
+SELECT * FROM t AS x, x
+    t, x?
+SELECT * FROM x, t AS x
+    x?, t
+SELECT * FROM (SELECT * FROM u) AS x, x
+    u, x?
+WITH x AS (SELECT a FROM u) SELECT * FROM (WITH x AS (SELECT a FROM x) SELECT * FROM x)
+    u
+WITH x AS (SELECT a FROM u) SELECT (WITH x AS (SELECT max(a) AS a FROM x) SELECT a FROM x) FROM t
+    u, t
+SELECT 1 FROM t UNION ALL (WITH x AS (SELECT 1 FROM u) SELECT * FROM x) UNION ALL SELECT a FROM x
+    t, u, x
+SELECT 1 FROM t UNION ALL WITH x AS (SELECT 1 FROM u) SELECT * FROM x UNION ALL SELECT a FROM x
+    t, u, x
+WITH x AS (SELECT a FROM u) SELECT a FROM x UNION ALL WITH x AS (SELECT a FROM w) SELECT a FROM x UNION ALL SELECT a FROM x
+    u, w
+(WITH x AS (SELECT a FROM u) SELECT a FROM x) UNION ALL SELECT a FROM x
+    u
+WITH x AS (SELECT a FROM u) SELECT a FROM x UNION ALL (SELECT a FROM t UNION ALL SELECT a FROM x)
+    u, t
+WITH x AS (SELECT a FROM b), b AS (SELECT a FROM x) SELECT * FROM x
+    b?, x?
+WITH x AS (SELECT a FROM b), b AS (SELECT a FROM x) SELECT * FROM b
+    b?, x?
+WITH x AS (SELECT a FROM b), b AS (SELECT a FROM w) SELECT * FROM x SETTINGS enable_analyzer=0
+    b?, w
+WITH x AS (SELECT a FROM u) SELECT * FROM t WHERE a IN x
+    u, t
+WITH x AS (SELECT a FROM u) SELECT * FROM t WHERE a IN (x)
+    u, t
+WITH x AS (SELECT a FROM u) SELECT * FROM t WHERE in(a, x)
+    u, t
+SELECT * FROM t WHERE a IN 'one'
+    t
+SELECT * FROM t WHERE a IN (SELECT a FROM u AS x WHERE a IN x)
+    t, u, x?
+SELECT a AS one, a IN one FROM t
+    one?, t
+SELECT a IN tuple(one) FROM t
+    t
+SELECT * FROM t AS one WHERE a IN one
+    t, one?
+SELECT arrayExists(one -> 1 IN one, [[1]]) FROM t
+    one?, t
+SELECT * FROM t AS q WHERE 1 IN q.c
+    t, q.c?
+SELECT * FROM t WHERE 1 IN t.c
+    t, t.c?
+SELECT * FROM t WHERE 1 IN shop.t.c
+    t, shop.`t.c`?
+SELECT * FROM t WHERE a IN u.a
+    t, u.a?
+WITH RECURSIVE x AS (SELECT a FROM x UNION ALL SELECT a+1 FROM x WHERE a < 3) SELECT * FROM x
+    x
+WITH RECURSIVE x AS (SELECT a FROM t), y AS (SELECT a FROM x UNION ALL SELECT a+1 FROM y WHERE a<0) SELECT * FROM y
+    t
+WITH x AS (SELECT a FROM u) SELECT 1 FROM t
+    u, t
+WITH x AS (SELECT a FROM u) SELECT dictGet(x, 'b', toUInt64(1)) FROM t
+    u, x#, t
+WITH 'shop.dict' AS n SELECT dictGet(n, 'b', toUInt64(1))
+    n#?
+    unclear: n
+WITH x AS (SELECT a FROM u) SELECT * FROM remote('localhost', view(SELECT * FROM x))
+    u, x@
+WITH x AS (SELECT a FROM u) SELECT * FROM view(SELECT * FROM x)
+    u, x?
+SELECT * FROM (SELECT 1 AS a) AS x WHERE a IN (SELECT a FROM x)
+    x
+WITH x AS (SELECT a FROM u) SELECT * FROM x AS t, t
+    u, t?
+WITH x AS (SELECT a FROM u) SELECT * FROM t LEFT JOIN x ON t.a = x.a WHERE t.a IN (SELECT a FROM w WHERE a IN (SELECT a FROM x))
+    u, t, w
+SELECT count() FROM t
+    t
+SELECT 1 WHERE 0 AND 1 IN (SELECT a FROM u)
+    u
+SELECT if(1, 1, (SELECT max(a) FROM u))
+    u
+SELECT * FROM t LIMIT (SELECT count() FROM u)
+    t, u
+SELECT * FROM t WHERE 0
+    t
+SELECT a FROM t ORDER BY a IN u.c
+    t, u.c?
+SELECT * FROM shop.t.x
+    shop.`t.x`
+(WITH x AS (SELECT a FROM u) SELECT a FROM x UNION ALL SELECT a FROM t) UNION ALL SELECT a FROM x
+    u, t, x
+((WITH x AS (SELECT a FROM u) SELECT a FROM x)) UNION ALL SELECT a FROM x
+    u
+WITH x AS (SELECT a FROM u) SELECT a FROM x INTERSECT SELECT a FROM x
+    u
+WITH x AS (SELECT a FROM u) SELECT a FROM x EXCEPT SELECT a FROM x
+    u
+WITH x AS (SELECT a FROM u) SELECT a FROM t EXCEPT SELECT a FROM w UNION ALL SELECT a FROM x
+    u, t, w
+WITH x AS (SELECT a FROM u) SELECT a FROM t UNION ALL SELECT a FROM w INTERSECT SELECT a FROM x
+    u, t, w
+WITH x AS (SELECT a FROM b) SELECT * FROM (WITH b AS (SELECT a FROM u) SELECT a FROM x)
+    b?, u
+WITH x AS (SELECT a FROM u) SELECT * FROM (EXPLAIN SELECT * FROM x)
+    u, x?
+WITH x AS (SELECT 3 AS a FROM u) SELECT * FROM numbers((SELECT max(a) FROM x))
+    u, x?
+WITH x AS (SELECT a FROM u) SELECT * FROM viewExplain('EXPLAIN', '', (SELECT * FROM x))
+    u, x?
+SELECT 1 AS x FROM x
+    x
+SELECT * FROM t AS x JOIN (SELECT a FROM x) AS q ON 1
+    t, x
+SELECT * FROM t AS t
+    t
+SELECT 1 FROM x AS b, b AS x
+    x?, b?
+SELECT 1 FROM (t AS x JOIN u ON 1), x
+    t, u, x
+SELECT 1 FROM t AS x JOIN u ON x.a = u.a JOIN x AS y ON 1
+    t, u, x?
+SELECT 1 FROM t AS x, shop.x
+    t, shop.x
+WITH RECURSIVE x AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM (SELECT a FROM x) WHERE a < 3) SELECT * FROM x
+    
+WITH RECURSIVE x AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM x WHERE a < 3 AND a IN (SELECT a FROM u)) SELECT * FROM x
+    u
+WITH RECURSIVE x AS ((SELECT 1 AS a FROM x) UNION ALL (SELECT a + 1 FROM x WHERE a < 0)) SELECT * FROM x
+    x
+WITH RECURSIVE x AS (SELECT 1 AS a FROM t), b AS (SELECT a FROM b) SELECT * FROM x, b
+    t, b
+WITH RECURSIVE x AS (SELECT a FROM t EXCEPT SELECT a FROM x) SELECT * FROM x
+    t
+WITH x AS (SELECT a FROM u) SELECT * FROM shop.x
+    u, shop.x
+WITH X AS (SELECT a FROM u) SELECT * FROM x
+    u, x
+WITH x AS (SELECT a FROM u) SELECT * FROM 'x'
+    u
+WITH x AS (SELECT a FROM u) SELECT * FROM {n:Identifier}
+    u, {n}
+SELECT * FROM loop('shop.t') LIMIT 1
+    shop.t
+SELECT * FROM loop('shop', 't') LIMIT 1
+    shop.t
+SELECT * FROM mergeTreeCodecBlockCounts(shop, t)
+    shop.t
+SELECT * FROM mergeTreeProjection(shop, t, p)
+    shop.t
+SELECT * FROM viewIfPermitted(SELECT a FROM t ELSE null('a Int32'))
+    t
+    unclear: viewIfPermitted(SELECT a FROM t ELSE null('a Int32'))
+    unclear: ELSE null('a Int32')
+SELECT * FROM obfuscate(SELECT a FROM t) LIMIT 1
+    t
+SELECT * FROM remote('localhost', view(SELECT a FROM t))
+    t@
+SELECT * FROM cluster('default', loop(t)) LIMIT 1
+    t@
+SELECT * FROM cluster('default', numbers(3))
+    
+SELECT * FROM remote('localhost', shop.t, 'default')
+    shop.t@
+SELECT * FROM remote('localhost', shop, t, 'default', '')
+    shop.t@
+SELECT * FROM remote('localhost', 'shop.t', 'default')
+    shop.t@
+SELECT * FROM remote('localhost', shop.t, a)
+    shop.t@
+SELECT * FROM cluster(default, shop.t)
+    shop.t@
+SELECT * FROM cluster(shop.t)
+    
+    unclear: cluster(shop.t)
+SELECT dictGetOrDefault('dict', 'b', toUInt64(1), 0)
+    dict#
+SELECT DICTGET('dict', 'b', toUInt64(1))
+    
+SELECT dictget('dict', 'b', toUInt64(1))
+    
+SELECT joinGet(j, 'b', toUInt64(1))
+    j
+SELECT joinGet('shop.j', 'b', toUInt64(1))
+    shop.j
+SELECT * FROM t WHERE a = ANY (SELECT a FROM u)
+    t, u
+SELECT [a IN one] FROM t
+    one?, t
+SELECT 1 WHERE (1, 2) IN one
+    one?
+SELECT * FROM t WHERE a IN (one, 2)
+    t
+SELECT * FROM t WHERE a IN (one AS z)
+    t, one?
+CREATE TABLE a AS SELECT * FROM t
+    t
+CREATE TABLE a ENGINE = MergeTree ORDER BY ttl TTL d + INTERVAL 1 DAY SETTINGS x = 1 EMPTY AS SELECT * FROM t
+    t
+CREATE TABLE a CLONE AS shop.t ENGINE = MergeTree ORDER BY b
+    shop.t
+CREATE TABLE a AS t ENGINE = Distributed('c', shop, t, rand())
+    shop.t@
+CREATE TABLE a AS remote('h', shop.t)
+    shop.t@
+CREATE TABLE a (`from` String DEFAULT dictGet('shop.dict', 'b', in), in UInt8, b UInt8 DEFAULT a IN u, INDEX i b TYPE set(1), CONSTRAINT c CHECK b IN (SELECT a FROM w)) ENGINE = MergeTree ORDER BY (a, ttl) TTL d + INTERVAL 1 DAY DELETE WHERE a IN (SELECT 1 FROM x), d + toIntervalMonth(1) TO DISK 'x', d TO VOLUME 'v', d RECOMPRESS CODEC(ZSTD(1)), d GROUP BY a, b SET x = max(x), y = min(y), d + 1 DELETE COMMENT 'x'
+    shop.dict#, u?, w, x
+CREATE MATERIALIZED VIEW v ENGINE = Memory POPULATE AS SELECT * FROM t JOIN u USING a
+    t, u
+CREATE MATERIALIZED VIEW v (a Int8) ENGINE = MergeTree ORDER BY populate AS SELECT * FROM t COMMENT 'x'
+    t
+CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR DEPENDS ON shop.w TO shop.t EMPTY AS SELECT * FROM u
+    u
+CREATE VIEW v AS (SELECT * FROM t) UNION ALL SELECT * FROM u COMMENT 'hi'
+    t, u
+CREATE DICTIONARY d (a UInt64) PRIMARY KEY a SOURCE(CLICKHOUSE(TABLE 't' DB 'shop')) LAYOUT(FLAT())
+    
+    unclear: SOURCE(CLICKHOUSE(TABLE 't' DB 'shop'))
+CREATE DICTIONARY d (a UInt64) PRIMARY KEY a SOURCE(FILE(path 'x' format 'CSV')) LAYOUT(FLAT())
+    
+CREATE FUNCTION f AS (x) -> x IN (SELECT a FROM t)
+    t
+CREATE ROW POLICY p ON t FOR SELECT USING a IN (SELECT a FROM u) TO ann
+    u
+INSERT INTO t SELECT * FROM u
+    u
+INSERT INTO t (a, in) VALUES (1, 2), ((SELECT max(a) FROM u), 3)
+    u
+INSERT INTO t VALUES (1)
+    
+WITH x AS (SELECT * FROM u) INSERT INTO t SELECT * FROM x JOIN w USING a
+    u, w
+INSERT INTO t (from, to) SETTINGS async_insert = 1 WITH x AS (SELECT 1 FROM u) SELECT * FROM x
+    u
+INSERT INTO t FROM INFILE 'x' FORMAT CSV
+    
+INSERT INTO FUNCTION remote('h', shop.t) SELECT * FROM u
+    u
+INSERT INTO t (SELECT a FROM u)
+    u
+DELETE FROM t WHERE a IN (SELECT a FROM u)
+    u
+DELETE FROM t IN PARTITION 1 WHERE a IN u
+    u?
+UPDATE t SET a = (SELECT max(a) FROM u) WHERE b IN w
+    u, w?
+ALTER TABLE t UPDATE a = dictGet('d', 'b', a), c = 2 IN PARTITION 1 WHERE b IN (SELECT a FROM w), DELETE WHERE a = 1
+    d#, w
+ALTER TABLE t REPLACE PARTITION 1 FROM shop.u
+    shop.u
+ALTER TABLE t ATTACH PARTITION 1 FROM u, ADD COLUMN in String AFTER b
+    u
+ALTER TABLE t MOVE PARTITION 1 TO TABLE u
+    
+ALTER TABLE t MODIFY QUERY SELECT * FROM u
+    u
+ALTER TABLE t MODIFY COLUMN a Nullable(String) DEFAULT 'x' COMMENT 'x' CODEC(ZSTD) TTL d + INTERVAL 1 DAY AFTER b, ADD COLUMN IF NOT EXISTS n.x DOUBLE PRECISION NULL MATERIALIZED now() - INTERVAL 1 DAY FIRST
+    
+ALTER TABLE t MODIFY COLUMN a REMOVE TTL, MODIFY COLUMN b MODIFY SETTING x = 1, y = 2
+    
+ALTER TABLE t ALTER COLUMN a TYPE String, MODIFY COLUMN b DEFAULT 1
+    
+ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY TO DISK 'x', d DELETE
+    
+BACKUP TABLE t TO Disk('a', 'b')
+    
+    unclear: TABLE t TO Disk('a', 'b')
+OPTIMIZE TABLE t FINAL DEDUPLICATE
+    
+SELECT CASE from WHEN 1 THEN 2 END, CASE WHEN from THEN from ELSE from END, case FROM t
+    t
+CREATE TABLE a (x Int8) ENGINE = Remote('h', shop.t)
+    shop.t@
+CREATE TABLE a (x Int8) ENGINE = Buffer(shop, t, 1, 1, 1, 1, 1, 1, 1)
+    shop.t
+CREATE TABLE a (x Int8) ENGINE = Merge(shop, '^t')
+    
+    unclear: ENGINE = Merge(shop, '^t')
+CREATE DATABASE d ENGINE = Remote('h', shop)
+    
+    unclear: ENGINE = Remote('h', shop)
+CREATE DATABASE d ENGINE = Replicated('/x', 's', 'r')
+    
+SELECT * FROM t WHERE a IN (SELECT a FROM u) SETTINGS additional_table_filters = {'shop.t': 'a IN (SELECT a FROM shop.v)'}
+    t, u
+    unclear: {'shop.t': 'a IN (SELECT a FROM shop.v)'}
+SELECT * FROM t SETTINGS max_threads = 1, "additional_result_filter" == 'a IN v' FORMAT CSV
+    t
+    unclear: 'a IN v'
+SELECT * FROM (SELECT * FROM t SETTINGS log_queries, `filter` = 'a IN v', max_threads = 1), u
+    t, u
+    unclear: 'a IN v'
+SELECT 1 FROM t SETTINGS x = 1 FORMAT CSV SETTINGS additional_result_filter = {f:String}
+    t
+    unclear: {f:String}
+SELECT 1 FROM t SETTINGS x = 1, filter = 'a IN v' UNION ALL SELECT filter = 'x' FROM u
+    t, u
+    unclear: 'a IN v'
+SELECT a SETTINGS implicit_table_at_top_level = 'v'
+    
+    unclear: 'v'
+SELECT * FROM t SETTINGS select = 'a, (SELECT max(a) FROM shop.v)', max_threads = 1, order = 'a', profile = 'p', database = 'd'
+    t
+    unclear: 'a, (SELECT max(a) FROM shop.v)'
+    unclear: 'a'
+    unclear: 'p'
+    unclear: 'd'
+SELECT * FROM cluster('c', shop.t) SETTINGS parallel_replicas_custom_key = 'a IN v'
+    shop.t@
+    unclear: 'a IN v'
+INSERT INTO t SETTINGS select = 'a', additional_table_filters = {'u': 'a IN v'} SELECT * FROM u
+    u
+    unclear: 'a'
+    unclear: {'u': 'a IN v'}
+INSERT INTO t SETTINGS x = 1 SELECT a, database = 'x' FROM u
+    u
+CREATE VIEW x AS SELECT * FROM t SETTINGS additional_table_filters = {'t': 'a IN v'}
+    t
+    unclear: {'t': 'a IN v'}
+DELETE FROM t WHERE a IN u SETTINGS additional_table_filters = {'u': 'a IN v'}
+    u?
+    unclear: {'u': 'a IN v'}
+ALTER TABLE t DELETE WHERE a IN u SETTINGS mutations_sync = 1, additional_table_filters = {'u': 'a IN v'}
+    u?
+    unclear: {'u': 'a IN v'}
+SET x = 1, additional_table_filters = {'t': 'a IN v'}
+    
+    unclear: {'t': 'a IN v'}
+SET x = 1
+    
+CREATE USER ann SETTINGS max_threads = 1 MIN 1 MAX 3 READONLY, additional_result_filter = 'a IN v' CONST
+    
+    unclear: 'a IN v'
+ALTER USER ann MODIFY SETTING additional_result_filter = 'a IN v'
+    
+    unclear: 'a IN v'
+SELECT * FROM t SETTINGS http_response_headers = {'filter': 'a'}, query_cache_tag = 'filter = 1'
+    t
+SELECT a, filter = 1, (select = 1) FROM t WHERE database = 'x' AND profile = 'y'
+    t
+SELECT settings AS s, database = 'x' FROM t WHERE settings LIKE 'x' AND database = 'y'
+    t
+UPDATE t SET a = 1, filter = 'a IN v' WHERE b = 1
+    
+CREATE TABLE a ENGINE = Alias('shop.t')
+    shop.t
+CREATE TABLE a ENGINE = Alias(shop.`x.y`)
+    shop.`x.y`
+CREATE TABLE a ENGINE = Alias('shop', 'x.y')
+    shop.`x.y`
+SELECT * FROM loop(`shop.t`) LIMIT 1
+    shop.t
+SELECT * FROM t SETTINGS http_response_headers = {'a': 'b'}, additional_result_filter = 'a IN v'
+    t
+    unclear: 'a IN v'
+SELECT (SELECT max(a) FROM u SETTINGS max_threads = 1), database = 'x' FROM t
+    u, t
+SELECT if(a = 1, filter = 1, database = 'x') FROM t
+    t

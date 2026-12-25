@@ -1,0 +1,75 @@
+---
+source: crates/keephouse-cli/tests/commands.rs
+expression: plan
+---
+{
+  "accepted": [
+    "ch-1-2 may hold data that no other replica has. If so, it is lost."
+  ],
+  "change": "replace node ch-1-2",
+  "cluster": "prod",
+  "config_file": "/work/kh.toml",
+  "confirm": "ch-1-2",
+  "details": null,
+  "event": "plan",
+  "node": {
+    "address": null,
+    "cluster": "prod",
+    "data_disks": null,
+    "host": "ch-1-2.internal",
+    "id": "i-0ch-1-2",
+    "image": null,
+    "keeper_id": null,
+    "launched_at": null,
+    "machine_type": null,
+    "name": "ch-1-2",
+    "operation": null,
+    "phase": "active",
+    "replica": "ch-1-2",
+    "roles": [
+      "server"
+    ],
+    "shard": "1",
+    "state": "running",
+    "tags": {},
+    "zone": "eu-west-1a"
+  },
+  "refusals": [],
+  "resumed": false,
+  "steps": [
+    {
+      "danger": "none",
+      "id": "check",
+      "state": "ready",
+      "title": "Check that shard 1 keeps a healthy replica"
+    },
+    {
+      "danger": "reversible",
+      "id": "launch",
+      "state": "later",
+      "title": "Launch a machine like ch-1-2"
+    },
+    {
+      "danger": "reversible",
+      "id": "copy",
+      "state": "later",
+      "title": "Copy the schema and wait for all data parts"
+    },
+    {
+      "danger": "disruptive",
+      "id": "detach",
+      "state": "later",
+      "title": "Stop sending clients to ch-1-2"
+    },
+    {
+      "danger": "destructive",
+      "id": "destroy",
+      "state": "later",
+      "title": "Destroy the old machine i-0ch-1-2 and its disks"
+    }
+  ],
+  "will_not": [
+    "Destroy ch-1-2 unless another replica of its shard is healthy and has all of its data",
+    "Take a second node out of service"
+  ]
+}

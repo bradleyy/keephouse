@@ -1,0 +1,55 @@
+<clickhouse>
+    <listen_host>0.0.0.0</listen_host>
+    <logger><level>debug</level><size>50M</size><count>1</count></logger>
+
+    <!-- Hashing the binary at every start costs seconds of CPU per node. -->
+    <skip_binary_checksum_checks>1</skip_binary_checksum_checks>
+
+    <!-- Small caches and pools, so a whole cluster fits on a laptop. -->
+    <max_server_memory_usage>700000000</max_server_memory_usage>
+    <mark_cache_size>16777216</mark_cache_size>
+    <primary_index_cache_size>16777216</primary_index_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <index_mark_cache_size>0</index_mark_cache_size>
+    <query_condition_cache_size>1048576</query_condition_cache_size>
+    <compiled_expression_cache_size>1048576</compiled_expression_cache_size>
+    <background_pool_size>4</background_pool_size>
+    <background_fetches_pool_size>4</background_fetches_pool_size>
+    <background_move_pool_size>1</background_move_pool_size>
+    <background_common_pool_size>2</background_common_pool_size>
+    <background_buffer_flush_schedule_pool_size>1</background_buffer_flush_schedule_pool_size>
+    <background_schedule_pool_size>32</background_schedule_pool_size>
+    <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+    <background_distributed_schedule_pool_size>4</background_distributed_schedule_pool_size>
+    <merge_tree>
+        <!-- After a restart the servers can be up before Keeper is. The default is to try again after 60 s. -->
+        <initialization_retry_period>2</initialization_retry_period>
+        <!-- The defaults expect a larger pool, and the server refuses to start with them. -->
+        <number_of_free_entries_in_pool_to_execute_mutation>1</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>1</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>1</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+    </merge_tree>
+
+    <!-- query_log, part_log and crash_log stay: keephouse reads them. -->
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <background_schedule_pool_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <asynchronous_insert_log remove="1"/>
+    <blob_storage_log remove="1"/>
+    <aggregated_zookeeper_log remove="1"/>
+    <zookeeper_connection_log remove="1"/>
+    <instrumentation_trace_log remove="1"/>
+    <iceberg_metadata_log remove="1"/>
+    <delta_lake_metadata_log remove="1"/>
+    <error_log remove="1"/>
+
+    <mysql_port remove="1"/>
+    <postgresql_port remove="1"/>
+</clickhouse>

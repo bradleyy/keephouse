@@ -1,0 +1,18 @@
+[Unit]
+Description=Make this machine a ClickHouse node
+# cloud-init runs user data once. This goes on after a reboot in the middle.
+ConditionPathExists=!/var/lib/keephouse/bootstrapped
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Not "oneshot": the machine would count as starting until its disk is there.
+Type=exec
+# What the last run said is over.
+ExecStartPre=/usr/bin/rm -f /run/keephouse/bootstrap
+ExecStart=/usr/local/lib/keephouse/node-install
+# The console too, for a machine that nobody can log in to.
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

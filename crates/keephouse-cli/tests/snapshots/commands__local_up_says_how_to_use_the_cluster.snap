@@ -1,0 +1,19 @@
+---
+source: crates/keephouse-cli/tests/commands.rs
+expression: ran.out
+---
+Plan for cluster local: start it in Docker
+
+  1. Start 3 containers (can be undone)
+
+Running 1 step.
+[1/1] Start 3 containers
+      working on it
+      Done.
+All steps are done.
+
+To use it with other commands, put this in kh.toml:
+
+[clusters.local]
+clickhouse_cluster = "main"
+provider = "docker"

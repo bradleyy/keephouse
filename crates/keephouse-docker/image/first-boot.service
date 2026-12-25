@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the user data of this machine once
+
+[Service]
+ExecStart=/usr/local/bin/first-boot
+# When the machine goes down in the middle, the script must not see its child fail and call that the result.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

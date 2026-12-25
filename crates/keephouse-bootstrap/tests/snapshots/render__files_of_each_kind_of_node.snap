@@ -1,0 +1,34 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "format!(\"server and Keeper\\n{}\\nKeeper only\\n{}\", list(&full()),\nlist(&keeper))"
+---
+server and Keeper
+0600 root:root  /etc/keephouse/node.env secret=false
+0755 root:root  /usr/local/lib/keephouse/node-install secret=false
+0644 root:root  /etc/systemd/system/keephouse-node-install.service secret=false
+0644 root:root  /etc/sysctl.d/60-keephouse.conf secret=false
+0644 root:root  /etc/tmpfiles.d/keephouse.conf secret=false
+0644 root:root  /etc/systemd/journald.conf.d/50-keephouse.conf secret=false
+0755 root:root  /usr/local/lib/keephouse/data-volume secret=false
+0755 root:root  /usr/local/lib/keephouse/secrets secret=false
+0644 root:root  /etc/systemd/system/keephouse-data-volume.service secret=false
+0644 root:root  /etc/systemd/system/clickhouse-server.service.d/10-keephouse.conf secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-server/config.d/10-keephouse.xml secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-server/config.d/20-keephouse-logs.xml secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-server/users.d/10-keephouse.xml secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-server/config.d/20-keephouse-node.xml secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-server/config.d/zz-keephouse-cluster.xml secret=false
+0644 root:root  /etc/systemd/system/clickhouse-keeper.service.d/10-keephouse.conf secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-keeper/keeper_config.d/10-keephouse.xml secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-keeper/keeper_config.d/zz-keephouse-members.xml secret=false
+
+Keeper only
+0600 root:root  /etc/keephouse/node.env secret=false
+0755 root:root  /usr/local/lib/keephouse/node-install secret=false
+0644 root:root  /etc/systemd/system/keephouse-node-install.service secret=false
+0644 root:root  /etc/sysctl.d/60-keephouse.conf secret=false
+0644 root:root  /etc/tmpfiles.d/keephouse.conf secret=false
+0644 root:root  /etc/systemd/journald.conf.d/50-keephouse.conf secret=false
+0644 root:root  /etc/systemd/system/clickhouse-keeper.service.d/10-keephouse.conf secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-keeper/keeper_config.d/10-keephouse.xml secret=false
+0400 clickhouse:clickhouse /etc/clickhouse-keeper/keeper_config.d/zz-keephouse-members.xml secret=false

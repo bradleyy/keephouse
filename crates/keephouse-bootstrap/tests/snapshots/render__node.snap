@@ -1,0 +1,13 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+<clickhouse>
+    <macros>
+        <cluster>main</cluster>
+        <shard>1</shard>
+        <replica>ch1</replica>
+    </macros>
+    <!-- Other replicas fetch parts from this name. It is stored in Keeper. -->
+    <interserver_http_host>ch1</interserver_http_host>
+</clickhouse>

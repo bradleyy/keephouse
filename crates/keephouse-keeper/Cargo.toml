@@ -1,0 +1,23 @@
+[package]
+name = "keephouse-keeper"
+description = "ClickHouse Keeper membership and keys, through a node."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+keephouse-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+keephouse-testkit.workspace = true

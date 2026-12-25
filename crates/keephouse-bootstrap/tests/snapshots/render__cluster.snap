@@ -1,0 +1,22 @@
+---
+source: crates/keephouse-bootstrap/tests/render.rs
+expression: "files[path].contents"
+---
+<clickhouse>
+    <!-- Written by kh when a node joins or leaves. The same on every server.
+         The name makes it the last file but one to be read, so it wins over other files. -->
+    <remote_servers replace="1">
+        <main>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica><host>ch1</host><port>9000</port></replica>
+                <replica><host>ch2</host><port>9000</port></replica>
+            </shard>
+        </main>
+    </remote_servers>
+    <zookeeper replace="1">
+        <node><host>k1</host><port>9181</port></node>
+        <node><host>k2</host><port>9181</port></node>
+        <node><host>ch1</host><port>9181</port></node>
+    </zookeeper>
+</clickhouse>

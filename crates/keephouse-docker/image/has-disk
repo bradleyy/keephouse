@@ -1,0 +1,6 @@
+#!/bin/sh
+# Is there a data disk? Without one, /var/lib/clickhouse is a folder `empty/<name>` that only this node has, as
+# on a machine that waits for its disk. The answer comes from the mount, which no script here can change or delete.
+case $(findmnt -no FSROOT /var/lib/clickhouse | tail -n 1) in
+  '' | */empty/*) exit 1 ;;
+esac
