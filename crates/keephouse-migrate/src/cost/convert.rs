@@ -15,7 +15,8 @@ pub(crate) struct Conversion {
     pub default: bool,
 }
 
-/// Types that ClickHouse stores in the same bytes. Measured on 26.3, 26.8 and 26.12.
+/// Types that ClickHouse stores in the same bytes. Measured on 26.3, 26.8 and 26.12. `UInt8` to `Bool` is missing here,
+/// because a copy would make 1 of a 2.
 const SAME_BYTES: [(&str, &str); 3] = [("Enum8", "Int8"), ("Enum16", "Int16"), ("Bool", "UInt8")];
 /// And these in both directions.
 const SAME_BOTH_WAYS: [(&str, &str); 2] = [("DateTime", "UInt32"), ("Date", "UInt16")];
@@ -139,9 +140,15 @@ fn holds_others(name: &str) -> bool {
     TYPES.contains(&name)
 }
 
+/// As `isMetadataOnlyConversion` in ClickHouse's `AlterCommands.cpp`.
 fn same_bytes(old: &str, new: &str) -> bool {
-    if Scan::new(old).words() == Scan::new(new).words() {
+    if without_zones(old) == without_zones(new) {
         return true;
+    }
+    if let (Some(("Array", old)), Some(("Array", new))) | (Some(("Nullable", old)), Some(("Nullable", new))) =
+        (wrapped(old), wrapped(new))
+    {
+        return same_bytes(old, new);
     }
     let (a, b) = (name(old), name(new));
     if a == b
@@ -150,6 +157,26 @@ fn same_bytes(old: &str, new: &str) -> bool {
         return old.iter().all(|value| new.contains(value));
     }
     SAME_BYTES.contains(&(a, b)) || SAME_BOTH_WAYS.contains(&(a, b)) || SAME_BOTH_WAYS.contains(&(b, a))
+}
+
+/// The words of a type. Two that differ only in time zones are equal to ClickHouse, inside of any other type too.
+fn without_zones(type_name: &str) -> Vec<&str> {
+    let mut kept = Vec::new();
+    let mut words = Scan::new(type_name).words().into_iter();
+    while let Some(word) = words.next() {
+        match kept[..] {
+            // The brackets go too.
+            [.., "DateTime", "("] => {
+                kept.pop();
+                words.next();
+            }
+            [.., "DateTime64", "(", _, ","] => {
+                kept.pop();
+            }
+            _ => kept.push(word),
+        }
+    }
+    kept
 }
 
 /// The names, with their quotes, and numbers of an Enum.
@@ -191,6 +218,13 @@ mod tests {
             ("DateTime", "UInt32", true),
             ("Enum8('a' = 1)", "Enum8('a' = 1, 'b' = -2)", true),
             ("Enum8('a' = 1)", "Int8", true),
+            ("DateTime", "DateTime('UTC')", true),
+            ("DateTime64(3, 'Europe/Berlin')", "DateTime64(3)", true),
+            ("DateTime64(3)", "DateTime64(6, 'UTC')", false),
+            ("Map(String, DateTime('UTC'))", "Map(String, DateTime)", true),
+            ("Array(Nullable(Enum8('a' = 1)))", "Array(Nullable(Enum8('a' = 1, 'b' = 2)))", true),
+            ("Map(String, Enum8('a' = 1))", "Map(String, Enum8('a' = 1, 'b' = 2))", false),
+            ("Array(DateTime)", "Nullable(DateTime)", false),
             ("Int8", "Enum8('a' = 1)", false),
             ("Enum8('a' = 1, 'b' = 2)", "Enum8('a' = 1)", false),
             ("Enum8('a' = 1)", "Enum8('b' = 1)", false),

@@ -99,7 +99,8 @@ async fn a_table_that_keeps_the_newest_version_gets_another_key() {
 async fn a_table_of_events_becomes_one_of_sums() {
     rebuild(
         "rebuild_summing",
-        "CREATE TABLE t (day Date, shop UInt8, n UInt64) ENGINE = ReplicatedMergeTree ORDER BY day;",
+        // The new partitions need the new type.
+        "CREATE TABLE t (day String, shop UInt8, n UInt64) ENGINE = ReplicatedMergeTree ORDER BY day;",
         "INSERT INTO t SELECT toDate('2026-01-01') + number % 5, number % 3, $n + number FROM numbers(300)",
         "-- rebuild\nCREATE TABLE t (day Date, shop UInt8, n UInt64) ENGINE = ReplicatedSummingMergeTree(n) \
          PARTITION BY toYYYYMM(day) ORDER BY (shop, day);",

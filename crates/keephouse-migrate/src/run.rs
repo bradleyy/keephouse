@@ -289,22 +289,19 @@ impl Run<'_> {
                 Some(Err(problem)) => return Err(self.block(id, problem).await),
             };
             if let Err(problem) = self.caught_up(sent).await? {
-                // Some hosts may have it already.
-                return Err(if only.is_some() { self.block(id, problem).await } else { self.fail(id, problem).await });
+                return Err(self.give_up(id, only.as_deref(), problem).await);
             }
             let answer = match self.send(sent, targets.as_deref(), &mut lost).await? {
                 Ok(answer) => answer,
-                Err(problem) => return Err(self.fail(id, problem).await),
+                Err(problem) => return Err(self.give_up(id, only.as_deref(), problem).await),
             };
             match self.settle(sent, &answer).await? {
                 Verdict::Done { how, unchecked } => {
                     return self.done(id, &sent.intent.fingerprint, how, unchecked).await;
                 }
-                Verdict::NotRun(Some(problem)) => return Err(self.fail(id, problem).await),
-                Verdict::Partly { problem: Some(mut problem), lacking } => {
-                    let names = self.names(&lacking);
-                    problem.message = format!("on {names} only: {}", problem.message);
-                    return Err(self.block(id, problem).await);
+                Verdict::NotRun(Some(problem)) => return Err(self.give_up(id, only.as_deref(), problem).await),
+                Verdict::Partly { problem: Some(problem), lacking } => {
+                    return Err(self.give_up(id, Some(&lacking), problem).await);
                 }
                 Verdict::Partly { problem: None, lacking } => only = Some(lacking),
                 Verdict::Failing(problem) | Verdict::Unclear(problem) => return Err(self.block(id, problem).await),
@@ -313,7 +310,15 @@ impl Run<'_> {
         }
         let problem =
             Problem::new("no-connection", format!("the statement did not reach a server in {TRIES} tries: {lost}"));
-        Err(self.fail(id, problem.with_fix("Check the connection and run this again")).await)
+        let problem = problem.with_fix("Check the connection and run this again");
+        Err(self.give_up(id, only.as_deref(), problem).await)
+    }
+
+    /// `lacking` are the hosts without the effect, when others have it.
+    async fn give_up(&self, id: &StepId, lacking: Option<&[usize]>, mut problem: Problem) -> Halt {
+        let Some(lacking) = lacking else { return self.fail(id, problem).await };
+        problem.message = format!("it took effect, but not on {}: {}", self.names(lacking), problem.message);
+        self.block(id, problem).await
     }
 
     fn names(&self, hosts: &[usize]) -> String {
@@ -858,7 +863,40 @@ impl StepCx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::Reach;
+    use crate::ledger::tests::server;
+
+    /// With the word that nothing changed, the next run would send it to all hosts again.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_that_some_hosts_have_is_not_called_failed() {
+        let (server, cluster) = server().await;
+        let lease = Duration::from_secs(60);
+        let session = Session::acquire(cluster, lease, lease, "here", None, |_| ()).await.unwrap();
+        let (options, listener): (_, Listener) = (Options::default(), Arc::new(|_| ()));
+        let run = Run { options: &options, listener: &listener, session: &session };
+        let id = StepId { migration: "1_a".into(), direction: Direction::Up, step: 1, part: None };
+        let step = |table| Step::read(&format!("CREATE TABLE {table} (id UInt8) ENGINE = Memory"), 1).unwrap();
+        // This one cannot be sent at all.
+        let update = || Action::Mutate { table: Name { database: None, name: "t".into() } };
+        for (step, action, only, event, said) in [
+            (step("t"), None, None, "failed", "the statement did not reach a server in 3 tries"),
+            (step("t"), None, Some(vec![0]), "blocked", "not on a:9000: the statement did not reach a server"),
+            (step("t"), Some(update()), Some(vec![0]), "blocked", "not on a:9000: the statement has no plain WHERE"),
+            (step("refused"), None, Some(vec![0]), "blocked", "not on a:9000: no"),
+        ] {
+            let intent = Intent {
+                fingerprint: step.fingerprint.clone(),
+                title: step.title.clone(),
+                action: action.unwrap_or(step.action.clone()),
+                route: Route::Hosts { hosts: ["a:9000".to_owned()].into() },
+                idempotent: false,
+                before: vec![],
+            };
+            let sent = Sent { id: &id, step: &step, intent: &intent, tag: "tag".into(), since: 0 };
+            let ended = run.carry(&sent, only).await.unwrap_err().into_error().to_string();
+            assert!(ended.contains(said), "{ended}");
+            assert_eq!(server.rows.lock().unwrap().last().unwrap().1["event"], event);
+        }
+    }
 
     #[test]
     fn what_a_step_was_interrupted_by_can_be_continued() {
