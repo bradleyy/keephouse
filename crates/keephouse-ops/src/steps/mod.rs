@@ -18,7 +18,7 @@
 //! A new replica: [`Launch`], [`MoveName`], [`WaitBoot`], [`StartService`], [`CopySchema`],
 //! [`WaitComplete`], [`UpdateClusterLists`], [`WaitDdl`], then [`CopySchema`] and [`WaitComplete`]
 //! [again](Named::again) for what `ON CLUSTER` statements made before the lists had the new server, [`JoinTraffic`] and
-//! [`Finish`]. After [`WaitBoot`] ClickHouse may still be starting, and [`StartService`] waits for that.
+//! [`Mark::finished`]. After [`WaitBoot`] ClickHouse may still be starting, and [`StartService`] waits for that.
 //!
 //! Removing one: [`CheckRemovable`] before anything changes, [`Mark::retiring`], everything for taking
 //! it down, [`Terminate`], then [`ForgetReplica`]. In the other order the old machine could come back
@@ -44,7 +44,6 @@ mod checks;
 mod data;
 mod ddl;
 mod drain;
-mod finish;
 mod keeper;
 mod keeper_list;
 mod lists;
@@ -69,7 +68,6 @@ pub use data::{CopySchema, ForgetReplica, WaitComplete};
 pub use ddl::WaitDdl;
 pub use drain::{CloseListeners, Flush, HandOver, WaitQuiet};
 pub(crate) use drain::{HANDED_OVER, reopen, waiting};
-pub use finish::Finish;
 pub use keeper::{AddKeeper, MoveLeadership, RemoveKeeper};
 pub use keeper_list::{Change, UpdateLists};
 pub use lists::UpdateClusterLists;
@@ -273,22 +271,40 @@ async fn until<Fut>(
 where
     Fut: Future<Output = Result<Vec<String>>>,
 {
+    let missing = watch(cx, step, (patience, every), look).await?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Timeout { what: format!("{what}; last seen: {}", missing.join("; ")), after: patience })
+}
+
+/// Looks until nothing is missing or the time is up, and gives what is missing then. What cannot be found out is
+/// missing too.
+async fn watch<Fut>(
+    cx: &OpCx,
+    step: &str,
+    (patience, every): (Duration, Duration),
+    look: impl Fn() -> Fut,
+) -> Result<Vec<String>>
+where
+    Fut: Future<Output = Result<Vec<String>>>,
+{
     let deadline = Instant::now() + patience;
-    let mut shown = String::new();
+    let mut last = vec!["the cluster did not answer in time".to_owned()];
     loop {
-        let missing = match tokio::time::timeout_at(deadline, look()).await {
-            Ok(Ok(missing)) if missing.is_empty() => return Ok(()),
-            Ok(Ok(missing)) => missing.join("; "),
+        let missing = match timeout_at(deadline, look()).await {
+            Err(_) => return Ok(last),
             Ok(Err(end @ (Error::Halted { .. } | Error::Locked(_)))) => return Err(end),
-            Ok(Err(error)) => brief(error),
-            Err(_) => shown.clone(),
+            Ok(Err(error)) => vec![brief(error)],
+            Ok(Ok(missing)) if missing.is_empty() => return Ok(missing),
+            Ok(Ok(missing)) => missing,
         };
-        if missing != shown {
-            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: missing.clone() });
-            shown = missing;
+        if missing != last {
+            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: missing.join("; ") });
+            last = missing;
         }
         if Instant::now() + every >= deadline {
-            return Err(Error::Timeout { what: format!("{what}; last seen: {shown}"), after: patience });
+            return Ok(last);
         }
         sleep(every).await;
     }
@@ -319,29 +335,12 @@ pub(crate) fn blocked_by(state: &StepState) -> &[Refusal] {
     if let StepState::Blocked(refusals) = state { refusals } else { &[] }
 }
 
-/// Like [`until`], but gives back what is still missing when the time is up. What cannot be found out is
-/// missing too.
+/// Like [`until`], but gives back what is still missing when the time is up.
 pub(crate) async fn wait<Fut>(cx: &OpCx, step: &str, patience: Duration, look: impl Fn() -> Fut) -> Vec<String>
 where
     Fut: Future<Output = Result<Vec<String>>>,
 {
-    let deadline = Instant::now() + patience;
-    let mut last = vec!["the cluster did not answer in time".to_owned()];
-    loop {
-        let Ok(answer) = timeout_at(deadline, look()).await else { return last };
-        let missing = answer.unwrap_or_else(|error| vec![brief(error)]);
-        if missing.is_empty() {
-            return missing;
-        }
-        if missing != last {
-            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: missing.join("; ") });
-            last = missing;
-        }
-        if Instant::now() + 3 * SECOND >= deadline {
-            return last;
-        }
-        sleep(3 * SECOND).await;
-    }
+    watch(cx, step, (patience, 3 * SECOND), look).await.unwrap_or_else(|error| vec![words(&error)])
 }
 
 pub(crate) const SECOND: Duration = Duration::from_secs(1);

@@ -36,7 +36,6 @@
 mod find;
 mod names;
 mod only_here;
-mod patient;
 mod queues;
 #[cfg(test)]
 pub(crate) use queues::QUEUES;
@@ -65,7 +64,6 @@ use names::Names;
 pub use names::new_keeper_id;
 pub(crate) use names::{next_keeper_id, own_keeper_ids};
 use only_here::CheckOnlyHere;
-use patient::Patient;
 use queues::SendQueued;
 use serde::Deserialize;
 
@@ -73,9 +71,9 @@ use crate::begin::{self, Begun, MigrationLock, OperationId, Preview, begin};
 use crate::observe::{Service, ensemble, is_unknown, keeps_rows_alone, server_facts, shard_peers};
 use crate::replace;
 use crate::steps::{
-    AddKeeper, CanReload, Change, CheckFit, CheckRemovable, CloseListeners, CopySchema, Finish, Flush, ForgetReplica,
-    HandOver, JoinTraffic, Launch, LeaveTraffic, Mark, MoveName, Named, RemoveKeeper, StartService, StopService,
-    Target, Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet, last_in_traffic,
+    AddKeeper, CanReload, Change, CheckFit, CheckRemovable, CloseListeners, CopySchema, Flush, ForgetReplica, HandOver,
+    JoinTraffic, Launch, LeaveTraffic, Mark, MoveName, Named, RemoveKeeper, StartService, StopService, Target,
+    Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet, last_in_traffic,
 };
 use crate::version::{self, Release};
 
@@ -302,7 +300,7 @@ pub async fn add(
     } else {
         steps.push(Box::new(UpdateLists::new(UpdateClusterLists::new(), [Change::Joined(target.clone())])));
     }
-    steps.push(Box::new(Finish::new(target)));
+    steps.push(Box::new(Mark::finished(target)));
     if new.keeper_id.is_some() {
         will_not.extend(advice(others + 1));
     }
@@ -569,7 +567,7 @@ pub async fn remove(
         steps.push(Box::new(CheckRemovable::new(target.clone(), operation, policy)));
         // Everything on a new node is a copy.
         if !is_new {
-            steps.push(Box::new(Patient(CheckOnlyHere::new(node, operation, policy))));
+            steps.push(Box::new(CheckOnlyHere::new(node, operation, policy)));
         }
     }
     if is_server && !is_unused {

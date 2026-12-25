@@ -346,8 +346,14 @@ async fn open_ddl(cx: &OpCx, node: &Node) -> BTreeMap<String, String> {
         Some(Ok(tasks)) => {
             let its =
                 tasks.into_iter().filter(|t| t.host == node.host && t.status != "Finished" && t.exception_code == 0);
-            its.map(|t| (t.entry.clone(), format!("an ON CLUSTER statement has not run on it yet ({})", t.entry)))
-                .collect()
+            // A server that does not find itself under its own name at its start skips them for good.
+            let why = |entry: &str| {
+                format!(
+                    "the ON CLUSTER statement {entry} has not run on it yet; if it never does, restart \
+                     clickhouse-server there"
+                )
+            };
+            its.map(|t| (t.entry.clone(), why(&t.entry))).collect()
         }
         unknown => {
             let why = unknown.and_then(Result::err).unwrap_or_default();

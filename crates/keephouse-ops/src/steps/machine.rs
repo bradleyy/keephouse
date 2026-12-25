@@ -67,10 +67,37 @@ impl Mark {
         Self { id: format!("{verb}:{}", target.name()), target, phase, operation: operation.cloned() }
     }
 
-    fn is_on(&self, node: &Node) -> bool {
-        let id = node.operation.as_deref().filter(|id| !id.is_empty());
-        node.phase == self.phase && id == self.operation.as_ref().map(OperationId::as_str)
+    async fn is_there(&self, cx: &OpCx) -> Result<bool> {
+        match self.target.look(cx).await? {
+            Some(node) => {
+                let id = node.operation.as_deref().filter(|id| !id.is_empty());
+                Ok(node.phase == self.phase && id == self.operation.as_ref().map(OperationId::as_str))
+            }
+            None if self.phase == Phase::Retiring => Ok(true),
+            None => Err(self.target.missing()),
+        }
     }
+
+    /// For [`Mark::finished`]. Once that is on a machine, nothing connects it with this run any more. After a mere
+    /// error the operator would run the command again, and get one more node.
+    fn unknown(&self, error: Error) -> Error {
+        let name = self.target.name();
+        let reason = format!("nobody can say whether {name} is marked as in service: {}", brief(error));
+        let refusal = Refusal::new("mark-unknown", reason).with_fix(format!(
+            "Look at the tags of {name} when the provider answers again. With keephouse-op:phase = active the operation \
+             is over, and the same command would begin another one"
+        ));
+        halt(&self.id, refusal)
+    }
+}
+
+/// How long [`Mark::finished`] asks a provider that does not answer.
+const LAST_MARK: Duration = Duration::from_secs(10 * 60);
+
+/// One answer of the provider.
+async fn answer<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
+    let silent = |_| Err(Error::Timeout { what: "the provider".into(), after: MINUTE });
+    timeout(MINUTE, call).await.unwrap_or_else(silent)
 }
 
 #[async_trait]
@@ -92,16 +119,26 @@ impl Step for Mark {
         Danger::Reversible
     }
 
+    fn timeout(&self) -> Duration {
+        LAST_MARK + 5 * MINUTE
+    }
+
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        match self.target.look(cx).await? {
-            Some(node) => Ok(done_when(self.is_on(&node))),
-            None if self.phase == Phase::Retiring => Ok(StepState::Done),
-            None => Err(self.target.missing()),
+        let began = Instant::now();
+        loop {
+            match answer(self.is_there(cx)).await {
+                Err(error) if self.operation.is_none() => {
+                    if began.elapsed() >= LAST_MARK {
+                        return Err(self.unknown(error));
+                    }
+                    sleep(5 * SECOND).await;
+                }
+                seen => return Ok(done_when(seen?)),
+            }
         }
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
-        let node = self.target.get(cx).await?;
         let phase = match self.phase {
             Phase::Joining => "joining",
             Phase::Active => "active",
@@ -115,12 +152,28 @@ impl Step for Mark {
             // and what stands there from now on counts as the choice of the operation that removes it.
             tags.insert(NOTED.into(), String::new());
         }
-        cx.cloud.set_tags(&node.id, &tags).await?;
-        until(cx, &self.id, "the provider to show the new tags", (2 * MINUTE, 2 * SECOND), || async {
-            let shown = self.target.look(cx).await?.is_some_and(|node| self.is_on(&node));
-            Ok(if shown { vec![] } else { vec![format!("{} still has its old tags", node.name)] })
-        })
-        .await
+        let is_last = self.operation.is_none();
+        let patience = if is_last { LAST_MARK } else { 2 * MINUTE };
+        let send = async || {
+            let node = self.target.get(cx).await?;
+            answer(cx.cloud.set_tags(&node.id, &tags)).await
+        };
+        if !is_last {
+            send().await?;
+        }
+        let sent = AtomicBool::new(!is_last);
+        let marked = until(cx, &self.id, "the provider to show the new tags", (patience, 2 * SECOND), || async {
+            if !sent.load(Ordering::Relaxed) {
+                send().await?;
+                sent.store(true, Ordering::Relaxed);
+            }
+            let is_there = answer(self.is_there(cx)).await?;
+            Ok(if is_there { vec![] } else { vec![format!("{} still has its old tags", self.target.name())] })
+        });
+        match marked.await {
+            Err(error) if is_last => Err(self.unknown(error)),
+            marked => marked,
+        }
     }
 }
 
@@ -545,10 +598,27 @@ impl Step for MoveDisk {
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
         let to = self.to.get(cx).await?;
-        if let Some(from) = self.from.look(cx).await? {
-            cx.cloud.detach_disk(&from.id, &self.disk, 4 * MINUTE).await?;
+        let moved = async {
+            if let Some(from) = self.from.look(cx).await? {
+                cx.cloud.detach_disk(&from.id, &self.disk, 4 * MINUTE).await?;
+            }
+            cx.cloud.attach_disk(&to.id, &self.disk, 4 * MINUTE).await
+        };
+        let gone = format!("disk {}", self.disk);
+        match moved.await {
+            Err(Error::NotFound(what)) if what == gone => {
+                let name = self.from.name();
+                let reason = format!("{gone} does not exist any more, and it had the data of {name}");
+                let refusal = Refusal::new("disk-lost", reason).with_fix(format!(
+                    "Look for it at the provider. If it is lost, terminate the new machine {}, which holds nothing, and \
+                     the old machine of {name} if that is still there. Then run the command again: it builds a new \
+                     replica from the others",
+                    to.id
+                ));
+                return Err(halt(&self.id, refusal));
+            }
+            moved => moved?,
         }
-        cx.cloud.attach_disk(&to.id, &self.disk, 4 * MINUTE).await?;
         until(cx, &self.id, "the provider to show the disk", (MINUTE, 2 * SECOND), || async {
             let there = self.to.look(cx).await?.is_some_and(|node| self.has_disk(&node));
             Ok(if there { vec![] } else { vec![format!("{} is not on the new machine", self.disk)] })

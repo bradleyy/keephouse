@@ -11,7 +11,6 @@ use keephouse_core::plan::{Danger, OpCx, Step, StepState};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Node, NodeState, Phase, Refusal, Result};
 use keephouse_schema::{Completeness, LostParts, lost_parts, prove_complete};
-use keephouse_server::system;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{LAST_PARTS, READY};
@@ -22,7 +21,7 @@ use crate::observe::{
 };
 use crate::steps::{
     HANDED_OVER, JoinTraffic, MINUTE, Mark, SECOND, StartService, Target, Terminate, WaitReady, blocked_by,
-    done_unless, done_when, patiently, ready_unless, refusals_of, reopen, wait, waiting, words,
+    done_unless, done_when, halt, patiently, ready_unless, refusals_of, reopen, wait, waiting, words,
 };
 
 /// More than all waiting in [`bring_back`] together, because that says best why it did not work.
@@ -268,18 +267,14 @@ impl Step for Note {
     }
 }
 
-/// What to do about an error, when that lies with the new machine. It has this id.
-type Advice = Box<dyn Fn(&Error, &str) -> Option<Refusal> + Send + Sync>;
-
-/// A step whose error does not say what the operator can do.
-pub(super) struct Advised {
+/// A step that waits for a new machine which holds nothing yet, so that the operator may throw it away.
+pub(super) struct OnEmptyMachine {
     pub step: Box<dyn Step>,
     pub new: Target,
-    pub advice: Advice,
 }
 
 #[async_trait]
-impl Step for Advised {
+impl Step for OnEmptyMachine {
     fn id(&self) -> &str {
         self.step.id()
     }
@@ -301,11 +296,17 @@ impl Step for Advised {
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
-        let Err(error) = self.step.run(cx).await else { return Ok(()) };
-        let topology = cx.cloud.topology(&cx.cluster).await;
-        let new = topology.ok().and_then(|topology| self.new.find(&topology).ok()?.map(|new| new.id.clone()));
-        let advice = new.and_then(|id| (self.advice)(&error, id.as_str()));
-        Err(advice.map_or(error, |refusal| Error::Halted { next: self.id().to_owned(), refusals: vec![refusal] }))
+        let error = match self.step.run(cx).await {
+            Err(error) if !matches!(error, Error::Refused(_) | Error::Halted { .. } | Error::Locked(_)) => error,
+            clear => return clear,
+        };
+        let Ok(new) = self.new.get(cx).await else { return Err(error) };
+        let refusal = Refusal::new("new-machine-stuck", brief(error)).with_fix(format!(
+            "If machine {} does not answer, look at its console output at the provider. It is the new one and holds \
+             nothing yet, so you can also terminate it. Then run the command again",
+            new.id
+        ));
+        Err(halt(self.id(), refusal))
     }
 }
 
@@ -474,63 +475,6 @@ impl Step for BringBack {
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
         bring_back(cx, &self.old, &self.operation).await
-    }
-}
-
-/// Waits until a server that was away has run its share of the `ON CLUSTER` statements.
-pub(super) struct WaitMissedDdl {
-    id: String,
-    target: Target,
-}
-
-impl WaitMissedDdl {
-    pub fn new(target: Target) -> Self {
-        Self { id: format!("wait-missed-ddl:{}", target.name()), target }
-    }
-
-    async fn missing(&self, cx: &OpCx) -> Result<Vec<String>> {
-        let node = self.target.get(cx).await?;
-        let tasks = system::unfinished_ddl(cx.sql.as_ref(), &node).await?;
-        // One that has failed here stays in the list for days. The comparison with the peers finds what it left.
-        let open = tasks.iter().filter(|t| t.host == node.host && t.status != "Finished" && t.exception_code == 0);
-        Ok(open.map(|t| format!("the ON CLUSTER statement {} has not run on {}", t.entry, node.name)).collect())
-    }
-}
-
-#[async_trait]
-impl Step for WaitMissedDdl {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn title(&self) -> String {
-        format!("Wait until {} has run the ON CLUSTER statements it missed", self.target.name())
-    }
-
-    fn danger(&self) -> Danger {
-        Danger::None
-    }
-
-    fn timeout(&self) -> Duration {
-        31 * MINUTE
-    }
-
-    async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        Ok(done_when(self.missing(cx).await?.is_empty()))
-    }
-
-    async fn run(&self, cx: &OpCx) -> Result<()> {
-        let missing = wait(cx, &self.id, 30 * MINUTE, || self.missing(cx)).await;
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let refusal = Refusal::new("ddl-running", missing.join("; "))
-            .with_fix(format!(
-                "When {0} did not find itself under its own name at its start, it has skipped them: then restart \
-                 clickhouse-server on {0}. Otherwise look into system.distributed_ddl_queue. Then run the command again",
-                self.target.name()
-            ));
-        Err(Error::Halted { next: self.id.clone(), refusals: vec![refusal] })
     }
 }
 

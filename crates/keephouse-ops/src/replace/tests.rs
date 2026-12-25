@@ -905,14 +905,15 @@ async fn a_server_that_runs_again_is_not_destroyed() {
 #[tokio::test(start_paused = true)]
 async fn a_node_that_lacks_a_statement_gets_no_clients() {
     let sim = network_disks();
-    let refused = struck(&sim, "add-keeper:s1r1", |sim| {
+    let ended = struck(&sim, "add-keeper:s1r1", |sim| {
         let ddl = File { contents: "s1r1.sim".into(), mode: 0o644, owner: "root:root".into() };
         sim.with(|state| state.machines.last_mut().unwrap().files.insert("/sim/ddl".into(), ddl));
-    })
-    .await;
-    assert_eq!(rules(refused), ["ddl-running"]);
+    });
+    let ended = tokio::time::timeout(Duration::from_secs(10 * 60), ended).await;
+    assert!(ended.is_err(), "it did not wait: {ended:?}");
     sim.with(|state| {
-        assert!(!state.machines.last().unwrap().in_traffic);
+        let new = state.machines.last().unwrap();
+        assert!(new.runs("clickhouse-server") && !new.in_traffic);
         assert!(state.machine("i-0001").is_live());
         state.machines.last_mut().unwrap().files.remove("/sim/ddl");
     });

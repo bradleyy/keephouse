@@ -74,23 +74,21 @@ use keephouse_core::config::NewNodes;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::keeper::Member;
 use keephouse_core::plan::{OpCx, Plan, Step};
-use keephouse_core::text::brief;
 use keephouse_core::{Error, Node, Phase, Refusal, Result, Role, tags};
 use keephouse_schema::{LostParts, lost_parts};
 
 use crate::begin::{self, Begun, OperationId};
 use crate::observe::Service;
 use crate::steps::{
-    AddKeeper, CanReload, Change, CheckFit, CloseListeners, CopySchema, Finish, Flush, ForgetReplica, HandOver,
-    JoinTraffic, Launch, LeaveTraffic, Mark, MoveDisk, MoveName, Named, PowerOff, RemoveKeeper, StartService,
-    StopService, Target, Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet,
-    WaitReady,
+    AddKeeper, CanReload, Change, CheckFit, CloseListeners, CopySchema, Flush, ForgetReplica, HandOver, JoinTraffic,
+    Launch, LeaveTraffic, Mark, MoveDisk, MoveName, Named, PowerOff, RemoveKeeper, StartService, StopService, Target,
+    Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet, WaitReady,
 };
 use crate::version::{NOTED, Release, service_of};
 use facts::{Condition, Facts, Found, Identity, Way};
 pub(crate) use facts::{MOVES_DISK, SERVES};
 use lost::WhileLost;
-use steps::{Advised, BringBack, CheckDisk, CheckLog, CheckLoss, Gate, Note, OrBack, TerminateBehind, WaitMissedDdl};
+use steps::{BringBack, CheckDisk, CheckLog, CheckLoss, Gate, Note, OnEmptyMachine, OrBack, TerminateBehind};
 
 /// The kind of operation for [`begin`](crate::begin::begin). Its subject is the name of the node.
 pub const KIND: &str = "replace";
@@ -202,7 +200,7 @@ fn no_source(facts: &Facts) -> Refusal {
 
 /// Everything is done, and the last run died before it could say so.
 fn finished(operation: &OperationId, old: Node, new: &Node) -> Replacement {
-    let steps: Steps = vec![Box::new(UpdateClusterLists::new()), Box::new(Finish::new(Target::of(new)))];
+    let steps: Steps = vec![Box::new(UpdateClusterLists::new()), Box::new(Mark::finished(Target::of(new)))];
     Replacement { plan: Plan { operation: operation.to_string(), steps, will_not: vec![] }, node: old }
 }
 
@@ -363,13 +361,12 @@ impl Planner<'_> {
         // The name goes before the disk, because ClickHouse starts when the disk comes. It then looks once
         // which `ON CLUSTER` statements are for a host that is itself, and skips all others for good.
         add(&mut steps, MoveName::new(&self.identity.host, new.clone()));
-        steps.push(self.move_it(disk));
+        add(&mut steps, MoveDisk::new(disk, old.clone(), new.clone()));
         if self.identity.keeper_id.is_some() {
             add(&mut steps, AddKeeper::new(new.clone()));
         }
         add(&mut steps, WaitBoot::new(new.clone()));
         self.start(&mut steps);
-        add(&mut steps, WaitMissedDdl::new(new.clone()));
         add(&mut steps, self.ready());
         if self.has_peers() {
             add(&mut steps, WaitComplete::new(new.clone(), self.lost_before.clone(), COPYING));
@@ -377,7 +374,7 @@ impl Planner<'_> {
         add(&mut steps, JoinTraffic::new(new.clone()));
         add(&mut steps, Terminate::new(&facts.old, self.operation, self.policy).after_moving(disk));
         add(&mut steps, UpdateClusterLists::new().with(new.clone()));
-        add(&mut steps, Finish::new(new.clone()));
+        add(&mut steps, Mark::finished(new.clone()));
         steps
     }
 
@@ -442,7 +439,7 @@ impl Planner<'_> {
         let left = facts.old.keeper_id.map(|_| self.left());
         let lists = UpdateClusterLists::new().with(new.clone());
         add(&mut steps, Named::again(UpdateLists::new(lists, left), title));
-        add(&mut steps, Finish::new(new.clone()));
+        add(&mut steps, Mark::finished(new.clone()));
         steps
     }
 
@@ -483,7 +480,7 @@ impl Planner<'_> {
         add(&mut steps, ForgetReplica::new(&facts.old, self.operation, self.policy));
         self.copy(&mut steps, None);
         self.serve(&mut steps);
-        add(&mut steps, Finish::new(new.clone()));
+        add(&mut steps, Mark::finished(new.clone()));
         steps
     }
 
@@ -507,7 +504,7 @@ impl Planner<'_> {
             add(&mut steps, Terminate::new(&facts.old, self.operation, self.policy));
         }
         add(&mut steps, UpdateLists::new(UpdateClusterLists::new(), [Change::Joined(new.clone()), self.left()]));
-        add(&mut steps, Finish::new(new.clone()));
+        add(&mut steps, Mark::finished(new.clone()));
         steps
     }
 
@@ -538,38 +535,13 @@ impl Planner<'_> {
         Box::new(WhileLost::new(step, &self.facts.old, self.operation))
     }
 
-    /// A step that waits for the new machine. As long as that holds nothing, the operator may throw it away.
+    /// A step that waits for the new machine.
     fn on_new_machine(&self, step: impl Step + 'static) -> Box<dyn Step> {
+        let step = Box::new(step);
         if self.facts.new.as_ref().is_some_and(|new| self.facts.is_known(new)) {
-            return Box::new(step);
+            return step;
         }
-        let advice = |error: &Error, id: &str| {
-            let is_unclear = !matches!(error, Error::Refused(_) | Error::Halted { .. } | Error::Locked(_));
-            is_unclear.then(|| {
-                Refusal::new("new-machine-stuck", brief(error)).with_fix(format!(
-                    "If machine {id} does not answer, look at its console output at the provider. It is the new one \
-                     and holds nothing yet, so you can also terminate it. Then run the command again"
-                ))
-            })
-        };
-        Box::new(Advised { step: Box::new(step), new: self.new.clone(), advice: Box::new(advice) })
-    }
-
-    fn move_it(&self, disk: &str) -> Box<dyn Step> {
-        let step = Box::new(MoveDisk::new(disk, self.old.clone(), self.new.clone()));
-        let (gone, old, name) = (format!("disk {disk}"), self.facts.old.id.clone(), self.facts.old.name.clone());
-        let advice = move |error: &Error, id: &str| {
-            let is_gone = matches!(error, Error::NotFound(what) if *what == gone);
-            is_gone.then(|| {
-                Refusal::new("disk-lost", format!("{gone} does not exist any more, and it had the data of {name}"))
-                    .with_fix(format!(
-                        "Look for it at the provider. If it is lost, terminate the new machine {id}, which holds \
-                         nothing, and {old} if that is still there. Then run the command again: it builds a new \
-                         replica from the others"
-                    ))
-            })
-        };
-        Box::new(Advised { step, new: self.new.clone(), advice: Box::new(advice) })
+        Box::new(OnEmptyMachine { step, new: self.new.clone() })
     }
 
     /// The cluster has to be healthy but for the old node, and nothing may be left of machines that earlier

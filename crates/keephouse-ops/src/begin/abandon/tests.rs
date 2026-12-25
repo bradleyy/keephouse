@@ -115,7 +115,7 @@ async fn giving_up_survives_a_crash_anywhere() {
 async fn a_server_that_was_to_leave_is_in_the_lists_again() {
     let sim = cluster();
     let mut steps = drain(&sim, Mark::retiring(s1r1(&sim), &op()));
-    steps.push(Box::new(UpdateClusterLists::new().without(&sim.node("s1r1").id)));
+    steps.push(Box::new(UpdateClusterLists::new()));
     run(&sim, steps).await.unwrap();
     let lists_it = |sim: &SimCluster| {
         let file = sim.with(|state| state.machine("s1r2").files[LISTS].contents.clone());
