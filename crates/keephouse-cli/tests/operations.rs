@@ -684,6 +684,21 @@ async fn backups_are_listed_and_checked() {
     assert_eq!(ran.code, ExitCode::Findings, "{}", story(&ran, &sim));
 }
 
+/// A server can answer with anything, also with what somebody has sent it.
+#[tokio::test(start_paused = true)]
+async fn an_error_of_a_server_is_not_printed_as_it_is() {
+    let sim = servers();
+    sim.on_sql("SELECT hostName() AS host_name, ...", |ask, _| {
+        Err(ask.sql_error(62, "Syntax error: failed at position 1: \u{1b}[31mSELECT * FROM t WHERE key = 'hunter2'"))
+    });
+    for flags in ["", " --json"] {
+        let ran = kh(&sim, &format!("node replace s1r1 --plan{flags}")).await;
+        assert_ne!(ran.code, ExitCode::Ok);
+        let all = ran.out + &ran.err;
+        assert!(!all.contains("hunter2") && !all.contains('\u{1b}') && !all.contains("u001b"), "{all}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_the_config_lacks_is_said_before_anything_happens() {
     let sim = with_a_bucket();

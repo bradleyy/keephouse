@@ -5,8 +5,7 @@ use keephouse_core::{Node, Refusal, Result};
 use serde::Serialize;
 
 use crate::backend::migrate::{Gap, Goal, Plan};
-use crate::backend::{Change, Details, Prepared, Target};
-use crate::backend::{NewRoles, Restart, Service};
+use crate::backend::{Change, Details, NewRoles, Prepared, Restart, Service, Target};
 
 /// A plan as it is shown, before anything ran.
 #[derive(Debug, Clone, PartialEq, Serialize)]

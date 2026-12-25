@@ -9,8 +9,7 @@ use keephouse_core::config::{Access, ClusterConfig, Config, Provider};
 use keephouse_core::{ClusterName, Error, Result};
 use keephouse_docker::CLICKHOUSE_CLUSTER;
 
-use crate::backend::NewRoles;
-use crate::backend::{Change, Target};
+use crate::backend::{Change, NewRoles, Target};
 use crate::ops::one_role;
 
 const FILE: &str = "kh.toml";
