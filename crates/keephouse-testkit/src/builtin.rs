@@ -48,13 +48,17 @@ fn missing_table(ask: &Ask, name: &str) -> Result<()> {
     }
 }
 
-/// `CREATE DATABASE name UUID '...' ENGINE = Atomic`
+/// `CREATE DATABASE [IF NOT EXISTS] name UUID '...' ENGINE = Atomic`
 fn create_database(ask: &mut Ask, mut words: Words) -> Known {
+    let if_absent = words.takes("IF NOT EXISTS");
     let (Some(name), Some(uuid)) = (words.name(), words.uuid()) else { return Ok(None) };
     if words.0 != "ENGINE = Atomic" {
         return Ok(None);
     }
     if ask.machine().clickhouse.databases.contains_key(&name) {
+        if if_absent {
+            return Ok(Some(()));
+        }
         return Err(ask.sql_error(82, format!("Database {name} already exists")));
     }
     ask.machine_mut().clickhouse.database(&name).uuid = uuid;
