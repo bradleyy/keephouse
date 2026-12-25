@@ -353,10 +353,11 @@ impl Aws {
         let request = request.set_tags(Some(tags.iter().map(|(k, v)| tag(k, v)).collect()));
         let mut wait = Wait::new(format!("AWS to tag {id}"), SETTLE);
         loop {
-            match request.clone().send().await.map_err(|e| failed_on("CreateTags", id, &e)) {
-                // Normal for a few seconds after a launch.
-                Err(Error::NotFound(what)) => wait.again("").await.map_err(|_| Error::NotFound(what))?,
-                done => return done.map(|_| ()),
+            let Err(e) = request.clone().send().await else { return Ok(()) };
+            // Normal for a few seconds after a launch, and while somebody else changes the same tags.
+            let is_early = matches!(e.code(), Some("InvalidInstanceID.NotFound" | "ConcurrentTagAccess"));
+            if !is_early || wait.again("").await.is_err() {
+                return Err(failed_on("CreateTags", id, &e));
             }
         }
     }
@@ -433,15 +434,23 @@ impl Aws {
 
         // Nothing but the destruction itself may come after this line.
         let id = permit.redeem()?;
-        let mut error = None;
         let mut unlocked = Vec::new();
-        for protection in ["termination protection", "stop protection", ""] {
+        let mut protections = ["termination protection", "stop protection"].into_iter();
+        let mut wait = Wait::new(format!("AWS to let go of machine {id}"), SETTLE);
+        let error = loop {
             let sent = self.ec2.terminate_instances().instance_ids(id.as_str()).send().await;
-            let Err(e) = sent else { break };
-            if e.code() != Some("OperationNotPermitted") || protection.is_empty() {
-                error = Some(failed_on("TerminateInstances", &id, &e));
-                break;
+            let Err(e) = sent else { break None };
+            let error = failed_on("TerminateInstances", &id, &e);
+            if e.code() != Some("OperationNotPermitted") {
+                break Some(error);
             }
+            let Some(protection) = protections.next() else {
+                // Protection that was turned off can hold for some seconds more.
+                match wait.again("").await {
+                    Ok(()) => continue,
+                    Err(_) => break Some(error),
+                }
+            };
             // Stop protection keeps a machine from being terminated as well.
             let off = AttributeBooleanValue::builder().value(false).build();
             let change = self.ec2.modify_instance_attribute().instance_id(id.as_str());
@@ -458,7 +467,7 @@ impl Aws {
                 return Err(unprotected(error, &unlocked));
             }
             unlocked.push(protection.to_owned());
-        }
+        };
         self.see_it_go(&id, error).await.map_err(|e| unprotected(e, &unlocked))?;
         // A target group goes on checking the address, and would send clients to whoever gets it next.
         self.deregister(&id, &groups).await.map_err(|e| match e {

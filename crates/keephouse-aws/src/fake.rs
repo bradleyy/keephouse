@@ -109,6 +109,8 @@ pub struct State {
     pub disk_moves_for: Option<u64>,
     /// For how many of these seconds the disk still looks as it did before.
     pub disk_moves_unseen_for: u64,
+    /// How many seconds protection still holds after it was turned off.
+    pub protects_for: u64,
     /// How many seconds a machine still looks as if it ran after it was terminated.
     pub terminates_unseen_for: u64,
     pub machines: BTreeMap<String, Machine>,

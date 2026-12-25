@@ -27,6 +27,15 @@ async fn a_machine_that_was_launched_a_moment_ago_can_be_tagged() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_tag_that_somebody_else_is_changing_is_tried_again() {
+    let fake = Fake::with_cluster();
+    let node = fake.id("ch-1a");
+    fake.fail("CreateTags", 3, "ConcurrentTagAccess");
+    fake.aws().set_tags(&node, &[("a".to_owned(), "b".to_owned())].into()).await.unwrap();
+    assert_eq!(fake.lock().get("ch-1a").tags["a"], "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_machine_that_would_lose_data_is_not_stopped() {
     let fake = Fake::with_cluster();
     fake.lock().get("ch-1a").kind = "i7gd.2xlarge".into();
@@ -282,6 +291,23 @@ async fn terminating_turns_protection_off_only_after_everything_was_checked() {
     let state = fake.lock();
     assert_eq!(state.machines[node.id.as_str()].state, "shutting-down");
     assert!(state.machines.values().filter(|m| m.state == "running").count() == 1, "only that machine");
+}
+
+/// EC2 shows a change of protection to its own calls only after a moment.
+#[tokio::test(start_paused = true)]
+async fn terminating_waits_until_protection_is_really_off() {
+    for (seconds, works) in [(5, true), (600, false)] {
+        let fake = Fake::with_cluster();
+        let node = fake.node("ch-1a").await;
+        fake.lock().get("ch-1a").keep_existing = true;
+        fake.lock().protects_for = seconds;
+        let result = fake.aws().terminate(permit(&node)).await;
+        assert_eq!(result.is_ok(), works, "{seconds}: {result:?}");
+        assert_eq!(fake.calls("ModifyInstanceAttribute").len(), 2, "each protection is turned off once");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("OperationNotPermitted"), "{error}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
