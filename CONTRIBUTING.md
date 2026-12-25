@@ -21,6 +21,9 @@ less, leave out the AWS crate and the CLI, which joins everything. CI tests them
 cargo test --workspace --exclude keephouse-aws --exclude keephouse-cli
 ```
 
+`tests/aws/run.sh` runs `kh` on a throwaway cluster in your own AWS account, for about 1 dollar. Read
+[its README](tests/aws/README.md) first. CI does not run it.
+
 The containers run systemd, which needs inotify instances. Linux allows 128 for each user by default, and with many
 containers at once that runs out: a container then stops right after it started. With Docker in a virtual machine, set this
 there:
