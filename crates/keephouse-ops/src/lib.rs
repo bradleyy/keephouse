@@ -32,6 +32,7 @@
 
 pub mod backup;
 pub mod begin;
+mod nodes;
 pub mod observe;
 pub mod replace;
 pub mod roll;

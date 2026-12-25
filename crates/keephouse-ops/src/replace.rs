@@ -74,19 +74,20 @@ use keephouse_core::config::NewNodes;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::keeper::Member;
 use keephouse_core::plan::{OpCx, Plan, Step};
-use keephouse_core::{Error, Node, Phase, Refusal, Result, Role, tags};
+use keephouse_core::{Error, Node, Phase, Refusal, Result, Role};
 use keephouse_schema::{LostParts, lost_parts};
 
 use crate::begin::{self, Begun, OperationId};
+use crate::nodes::{MOVES_DISK, OLD_KEEPER, OLD_REPLICA, SERVES, disk_like, launch_request};
 use crate::observe::Service;
 use crate::steps::{
     AddKeeper, CanReload, Change, CheckFit, CloseListeners, CopySchema, Flush, ForgetReplica, HandOver, JoinTraffic,
-    Launch, LeaveTraffic, Mark, MoveDisk, MoveName, Named, PowerOff, RemoveKeeper, StartService, StopService, Target,
-    Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet, WaitReady,
+    Launch, LeaveTraffic, Mark, MoveDisk, MoveName, Named, PowerOff, RAFT_PORT, RemoveKeeper, StartService,
+    StopService, Target, Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet,
+    WaitReady,
 };
 use crate::version::{NOTED, Release, service_of};
 use facts::{Condition, Facts, Found, Identity, Way};
-pub(crate) use facts::{MOVES_DISK, SERVES};
 use lost::WhileLost;
 use steps::{BringBack, CheckDisk, CheckLog, CheckLoss, Gate, Note, OnEmptyMachine, OrBack, TerminateBehind};
 
@@ -102,9 +103,6 @@ const COPYING: Duration = Duration::from_secs(48 * 60 * 60);
 /// How long another replica gets to fetch the last parts of a server that is out of service. It had everything
 /// a moment ago, so more would only keep the server out.
 const LAST_PARTS: Duration = Duration::from_secs(5 * 60);
-
-/// Between leader and follower. The same port as everywhere in keephouse.
-const RAFT_PORT: u16 = 9234;
 
 /// What the new machine needs and nobody can read from the cluster.
 pub struct Setup<'a> {
@@ -204,8 +202,7 @@ fn finished(operation: &OperationId, old: Node, new: &Node) -> Replacement {
     Replacement { plan: Plan { operation: operation.to_string(), steps, will_not: vec![] }, node: old }
 }
 
-/// What to launch. It depends only on the cluster: a run that died right after the launch asks for the
-/// same machine again.
+/// What to launch.
 fn request(
     cx: &OpCx,
     facts: &Facts,
@@ -219,7 +216,7 @@ fn request(
     let model = facts.model()?;
     let disk = match way {
         Way::MoveDisk { disk } => Some(Disk::Existing { id: disk.clone() }),
-        Way::TakeOver | Way::Rebuild => Some(facts::new_disk(model)?),
+        Way::TakeOver | Way::Rebuild => Some(disk_like(model, "unclear-disks")?),
         Way::KeeperOnly => None,
     };
     let own = Node { host: identity.host.clone(), ..old.clone() };
@@ -231,62 +228,22 @@ fn request(
     let dead_members = facts.dead_members(operation)?;
     let mut members: Vec<Member> = facts.ensemble.members.clone();
     members.retain(|m| Some(m.id) != old.keeper_id && !dead_members.contains(&m.id));
-    members.extend(identity.keeper_id.map(|id| Member {
-        id,
-        host: identity.host.clone(),
-        raft_port: RAFT_PORT,
-        votes: true,
-    }));
+    let host = &identity.host;
+    members.extend(identity.keeper_id.map(|id| Member { id, host: host.clone(), raft_port: RAFT_PORT, votes: true }));
+    let server = old.shard.clone().zip(identity.replica.clone()).zip(disk);
     let spec = NodeSpec {
         cluster: cx.cluster.clone(),
-        host: identity.host.clone(),
+        host: host.clone(),
         version,
-        server: old.shard.clone().zip(identity.replica.clone()).zip(disk).map(|((shard, replica), disk)| ServerSpec {
-            shard,
-            replica,
-            disk,
-        }),
+        server: server.map(|((shard, replica), disk)| ServerSpec { shard, replica, disk }),
         keeper_id: identity.keeper_id,
         layout: Layout::new(&cx.clickhouse_cluster, servers, &members)?,
         settings: setup.settings.clone(),
     };
-
-    let roles: Vec<&str> = [(Role::Server, "server"), (Role::Keeper, "keeper")]
-        .into_iter()
-        .filter(|(role, _)| old.has_role(*role))
-        .map(|(_, name)| name)
-        .collect();
-    let mut tags = BTreeMap::from([
-        (tags::CLUSTER, cx.cluster.to_string()),
-        (tags::ROLES, roles.join("+")),
-        (tags::HOST, identity.host.clone()),
-        (tags::OP_LAUNCHED_BY, operation.to_string()),
-        (facts::OLD_REPLICA, old.replica.clone().unwrap_or_default()),
-        (facts::OLD_KEEPER, old.keeper_id.map(|id| id.to_string()).unwrap_or_default()),
-        (facts::MOVES_DISK, String::new()),
-        (facts::SERVES, String::new()),
-    ]);
-    tags.extend(spec.server.as_ref().map(|server| (tags::SHARD, server.shard.clone())));
-    tags.extend(spec.server.as_ref().map(|server| (tags::REPLICA, server.replica.clone())));
-    tags.extend(identity.keeper_id.map(|id| (tags::KEEPER_ID, id.to_string())));
-    if let Way::MoveDisk { disk } = way {
-        tags.insert(facts::MOVES_DISK, disk.clone());
-    }
-    Ok(LaunchRequest {
-        like: model.id.clone(),
-        name: identity.name.clone(),
-        tags: tags.into_iter().map(|(key, value)| (key.to_owned(), value)).collect(),
-        user_data: (setup.user_data)(&spec)?,
-        new_data_disk: match way {
-            Way::MoveDisk { .. } => false,
-            Way::TakeOver | Way::Rebuild => true,
-            // The disk of a server is for ClickHouse.
-            Way::KeeperOnly => !model.has_role(Role::Server),
-        },
-        // `Launch` finds one for the version, and makes a token from the operation.
-        image: None,
-        idempotency_token: String::new(),
-    })
+    let mut request = launch_request(&spec, &identity.name, model, operation, setup)?;
+    request.tags.insert(OLD_REPLICA.into(), old.replica.clone().unwrap_or_default());
+    request.tags.insert(OLD_KEEPER.into(), old.keeper_id.map(|id| id.to_string()).unwrap_or_default());
+    Ok(request)
 }
 
 type Steps = Vec<Box<dyn Step>>;
@@ -346,7 +303,7 @@ impl Planner<'_> {
         add(&mut steps, Mark::retiring(old.clone(), self.operation));
         let title = format!("Note on the old machine that disk {disk} moves");
         let version = self.release.version.to_string();
-        let tags = [(facts::MOVES_DISK, disk.to_owned()), (NOTED, version)];
+        let tags = [(MOVES_DISK, disk.to_owned()), (NOTED, version)];
         let tags = tags.map(|(key, value)| (key.to_owned(), value)).into();
         add(&mut steps, Note { id: format!("note-disk:{disk}"), title, on: old.clone(), tags });
         if silence.is_none() {
@@ -614,7 +571,7 @@ impl Planner<'_> {
         add(steps, self.ready());
         add(steps, JoinTraffic::new(self.new.clone()));
         let title = format!("Note that {name} has everything and serves");
-        let tags = BTreeMap::from([(facts::SERVES.to_owned(), self.operation.to_string())]);
+        let tags = BTreeMap::from([(SERVES.to_owned(), self.operation.to_string())]);
         add(steps, Note { id: format!("note-serves:{name}"), title, on: self.new.clone(), tags });
     }
 
@@ -687,7 +644,7 @@ impl Planner<'_> {
 
     fn has_new_network_disk(&self) -> bool {
         let model = self.facts.new.as_ref().or(self.facts.model().ok());
-        model.is_some_and(|n| matches!(facts::new_disk(n), Ok(Disk::New)))
+        model.is_some_and(|n| matches!(disk_like(n, "unclear-disks"), Ok(Disk::New)))
     }
 
     /// Why the old node goes without being emptied first.

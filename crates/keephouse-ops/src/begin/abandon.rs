@@ -16,8 +16,8 @@ use keephouse_keeper::Ensemble;
 use tokio::time::timeout;
 
 use super::{Begun, OperationId, Preview, lock, read_lock, wait_for};
+use crate::nodes::MOVES_DISK;
 use crate::observe::{Activity, PATIENCE, Service, confirm_target, ensemble, fitness, listeners, service_state};
-use crate::replace;
 use crate::roll::views::StartViews;
 use crate::scale::is_half_made;
 use crate::steps::{JoinTraffic, Mark, MoveName, Named, Target, UpdateClusterLists, WaitReady, reopen};
@@ -188,7 +188,7 @@ async fn keeps_its_mark(cx: &OpCx, topology: &Topology, node: &Node) -> Option<R
     let name = &node.name;
     if node.phase == Phase::Joining || is_half_made(node) {
         let id = &node.id;
-        let disk = node.tags.get(replace::MOVES_DISK).filter(|disk| !disk.is_empty());
+        let disk = node.tags.get(MOVES_DISK).filter(|disk| !disk.is_empty());
         let has_it = |disk: &String| node.data_disks.as_ref().is_none_or(|disks| disks.iter().any(|d| d.id == *disk));
         let (what, fix) = match disk {
             Some(disk) if has_it(disk) => {

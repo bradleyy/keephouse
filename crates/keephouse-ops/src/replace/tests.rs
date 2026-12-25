@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use keephouse_core::config::SqlObjects;
 use keephouse_core::plan::{Danger, StepState};
 use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{DataDisk, Error, NodeState};
+use keephouse_core::{DataDisk, Error, NodeState, tags};
 use keephouse_testkit::state::{File, State};
 use keephouse_testkit::{Builder, CrashPoint, Fault, Kind, On, SimCluster, crash_everywhere};
 use serde_json::json;
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::begin::{MigrationLock, begin};
+use crate::nodes::{OLD_NAMES, OTHER_LISTS};
 use crate::testing::{After, get, rules, set, teach};
 
 mod given_up;
@@ -44,10 +45,8 @@ fn ready(builder: Builder) -> SimCluster {
         text.lines().map(|line| vec![json!(line)]).collect::<Vec<_>>()
     };
     // The facts `old-names` and `other-list`.
-    sim.on_sql(facts::OLD_NAMES, move |ask, _| {
-        Ok(Rows { columns: vec!["name".into()], rows: lines(ask, "old-names") })
-    });
-    sim.on_sql(facts::OTHER_LISTS, move |ask, query| {
+    sim.on_sql(OLD_NAMES, move |ask, _| Ok(Rows { columns: vec!["name".into()], rows: lines(ask, "old-names") }));
+    sim.on_sql(OTHER_LISTS, move |ask, query| {
         assert!(query.params["host"].ends_with(".sim") && query.params["own"] == "sim");
         Ok(Rows { columns: vec!["cluster".into()], rows: lines(ask, "other-list") })
     });

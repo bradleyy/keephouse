@@ -68,6 +68,7 @@ pub use data::{CopySchema, ForgetReplica, WaitComplete};
 pub use ddl::WaitDdl;
 pub use drain::{CloseListeners, Flush, HandOver, WaitQuiet};
 pub(crate) use drain::{HANDED_OVER, lost_inserts, reopen, waiting};
+pub(crate) use keeper::RAFT_PORT;
 pub use keeper::{AddKeeper, MoveLeadership, RemoveKeeper};
 pub use keeper_list::{Change, UpdateLists};
 pub use lists::UpdateClusterLists;

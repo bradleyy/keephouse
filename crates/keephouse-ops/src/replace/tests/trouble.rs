@@ -906,12 +906,8 @@ async fn an_old_machine_is_not_one_that_was_launched_for_this() {
     let build = || {
         let sim = local_disks();
         go_silent(&sim);
-        let tags = [
-            (tags::OP_LAUNCHED_BY, earlier),
-            (tags::OP_REPLACES, "i-9999"),
-            (facts::OLD_REPLICA, "s1r0"),
-            (facts::OLD_KEEPER, "9"),
-        ];
+        let tags =
+            [(tags::OP_LAUNCHED_BY, earlier), (tags::OP_REPLACES, "i-9999"), (OLD_REPLICA, "s1r0"), (OLD_KEEPER, "9")];
         sim.with(|state| {
             state.machine_mut("s1r1").tags.extend(tags.map(|(key, value)| (key.to_owned(), value.to_owned())));
         });

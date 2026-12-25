@@ -28,7 +28,7 @@ use keephouse_ops::begin::{Begun, MigrationLock, begin};
 use keephouse_ops::observe::Service;
 use keephouse_ops::replace::{self, Setup};
 use keephouse_ops::roll::{self, Upgrade};
-use keephouse_ops::scale::{self, NewNode, NewRoles};
+use keephouse_ops::scale::{self, NewRoles};
 use keephouse_server::{Credentials, ExecSql};
 use killer::Killer;
 use tokio::task::LocalSet;
@@ -292,8 +292,9 @@ async fn replaced(cluster: &LocalCluster, name: &str) {
 async fn added(cluster: &LocalCluster, roles: NewRoles) {
     let topology = Docker.topology(cluster.name()).await.unwrap();
     command(cluster, scale::ADD, &roles.subject(), async |begun| {
-        let user_data = |new: &NewNode| Ok(first_boot(&topology, &new.spec(settings())?));
-        scale::add(&begun.cx, &begun.topology, &begun.operation, &roles, &user_data).await
+        let user_data = |spec: &NodeSpec| Ok(first_boot(&topology, spec));
+        let setup = Setup { user_data: &user_data, settings: settings() };
+        scale::add(&begun.cx, &begun.topology, &begun.operation, &roles, &setup).await
     })
     .await;
 }

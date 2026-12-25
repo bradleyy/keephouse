@@ -30,7 +30,7 @@ fn both() -> NewRoles {
 async fn added_on(images: &Arc<Images>, roles: &NewRoles) -> Result<()> {
     let begun = begin(images.cx(), ADD, &roles.subject(), "test", &Idle).await?;
     tokio::time::advance(Duration::from_secs(1)).await;
-    match add(&begun.cx, &begun.topology, &begun.operation, roles, &user_data).await {
+    match add(&begun.cx, &begun.topology, &begun.operation, roles, &setup()).await {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {
             begun.release().await;
@@ -64,7 +64,7 @@ async fn a_new_node_runs_what_the_nodes_run_that_it_joins() {
         assert_eq!(new.tags["keephouse-op:version"], wanted);
         // What it is told is what it gets.
         let request = sim.with(|s| s.machine(new.id.as_str()).request.clone()).unwrap();
-        assert!(request.user_data.contains(&format!("version: \"{wanted}\"")), "{}", request.user_data);
+        assert!(request.user_data.contains(&format!("version {wanted},")), "{}", request.user_data);
     }
 }
 

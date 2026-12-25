@@ -27,11 +27,10 @@ async fn removed(sim: SimCluster, node: &str) -> Result<Vec<String>> {
     }
 }
 
-/// With what a removal asks besides. Nothing waits for the new machine, and nobody else lists it.
+/// With what a removal asks besides. Nothing waits for the new machine.
 fn local_disks() -> SimCluster {
     let sim = super::local_disks();
     sim.on_sql(crate::scale::QUEUES, |_, _| Ok(Rows::default()));
-    sim.on_sql(crate::scale::LISTS, |_, _| Ok(Rows::default()));
     sim
 }
 

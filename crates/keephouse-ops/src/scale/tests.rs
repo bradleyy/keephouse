@@ -8,15 +8,16 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use keephouse_core::DataDisk;
-use keephouse_core::config::SqlObjects;
+use keephouse_core::config::{NewNodes, SqlObjects};
 use keephouse_core::plan::{Danger, StepState};
 use keephouse_core::sql::{Rows, Sql};
+use keephouse_core::{ClusterName, DataDisk, DiskKind};
 use keephouse_testkit::{CrashPoint, Fault, Kind, On, SimCluster, crash_everywhere};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::begin::{MigrationLock, begin};
+use crate::nodes::{OLD_NAMES, OTHER_LISTS};
 use crate::testing::{get, op, rules, set, teach};
 
 /// No migration is running.
@@ -58,11 +59,11 @@ fn ready(builder: keephouse_testkit::Builder) -> SimCluster {
         Ok(Rows { columns, rows: waiting.map(row).collect() })
     });
     // The fact `used-names` has what Keeper remembers, and `other-list` a cluster with every server.
-    sim.on_sql(USED_NAMES, move |ask, query| {
+    sim.on_sql(OLD_NAMES, move |ask, query| {
         assert!(!query.params["shard"].is_empty());
         Ok(table("name", lines(ask, "used-names")))
     });
-    sim.on_sql(LISTS, move |ask, query| {
+    sim.on_sql(OTHER_LISTS, move |ask, query| {
         assert!(!query.params["host"].is_empty() && query.params["own"] == "sim");
         Ok(table("cluster", lines(ask, "other-list")))
     });
@@ -84,8 +85,16 @@ fn shard_of(replicas: u32) -> SimCluster {
     ready(SimCluster::shape(1, replicas).separate_keepers(3))
 }
 
-fn user_data(new: &NewNode) -> Result<String> {
-    Ok(format!("{new:?}"))
+fn setup() -> Setup<'static> {
+    Setup {
+        user_data: &|spec| Ok(format!("version {}, {spec:?}", spec.version)),
+        settings: NewNodes {
+            interserver_password: "/kh/interserver".into(),
+            cluster_secret: "/kh/cluster".into(),
+            sql_objects: SqlObjects::InKeeper,
+            metrics: false,
+        },
+    }
 }
 
 /// Every run is one of the same operation. Without that, the run after one that died when all was done would
@@ -100,7 +109,7 @@ async fn added_with_lock(sim: SimCluster, roles: NewRoles) -> Result<()> {
     let begun = begin(sim.op_cx(), ADD, &roles.subject(), "test", &Idle).await?;
     // The operation began by the real clock, and disks are made by that of the simulator, which stands still.
     tokio::time::advance(Duration::from_secs(1)).await;
-    let plan = add(&begun.cx, &begun.topology, &begun.operation, &roles, &user_data).await;
+    let plan = add(&begun.cx, &begun.topology, &begun.operation, &roles, &setup()).await;
     match plan {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {
@@ -397,7 +406,7 @@ async fn a_keeper_node_leaves() {
 async fn planned_add(sim: &SimCluster, roles: &NewRoles) -> Result<Plan> {
     let cx = sim.op_cx();
     let topology = cx.cloud.topology(&cx.cluster).await?;
-    add(&cx, &topology, &op(), roles, &user_data).await
+    add(&cx, &topology, &op(), roles, &setup()).await
 }
 
 async fn planned_removal(sim: &SimCluster, node: &str) -> Result<Plan> {
@@ -529,7 +538,7 @@ fn a_disk_is_copied_only_when_it_is_clear_which() {
     let (network, local) = (disk(DiskKind::Network), disk(DiskKind::Local));
     let like = |disks: &[&DataDisk]| {
         let disks = Some(disks.iter().map(|d| (*d).clone()).collect());
-        disk_like(&Node { data_disks: disks, ..crate::testing::cluster().node("s1r1") }).ok()
+        disk_like(&Node { data_disks: disks, ..crate::testing::cluster().node("s1r1") }, "unclear-disk").ok()
     };
     assert_eq!(like(&[&network]), Some(Disk::New));
     assert_eq!(like(&[&local, &local]), Some(Disk::Local { count: 2 }));
@@ -736,21 +745,15 @@ async fn the_new_machine_is_told_who_it_is() {
     let cx = sim.op_cx();
     let topology = cx.cloud.topology(&cx.cluster).await.unwrap();
     let seen = std::sync::Mutex::new(None);
-    let keep = |new: &NewNode| {
+    let keep = |new: &NodeSpec| {
         *seen.lock().unwrap() = Some(new.clone());
-        let settings = NewNodes {
-            interserver_password: "/kh/interserver".into(),
-            cluster_secret: "/kh/cluster".into(),
-            sql_objects: SqlObjects::InKeeper,
-            metrics: false,
-        };
-        new.spec(settings)?.user_data()
+        new.user_data()
     };
     let roles = NewRoles::Both { shard: "2".into() };
-    add(&cx, &topology, &op(), &roles, &keep).await.unwrap();
+    add(&cx, &topology, &op(), &roles, &Setup { user_data: &keep, ..setup() }).await.unwrap();
     let new = seen.into_inner().unwrap().unwrap();
-    assert_eq!((new.name.as_str(), new.host.as_str(), new.version.as_str()), ("s2r3", "s2r3.sim", "26.8.74.6"));
-    let server = NewServer { shard: "2".into(), replica: "s2r3".into(), disk: Disk::New };
+    assert_eq!((new.host.as_str(), new.version.to_string().as_str()), ("s2r3.sim", "26.8.74.6"));
+    let server = ServerSpec { shard: "2".into(), replica: "s2r3".into(), disk: Disk::New };
     assert_eq!((new.server, new.keeper_id), (Some(server), Some(new_keeper_id(&op()).unwrap())));
     let file = new.layout.cluster_file().contents;
     let (servers, keepers) = file.split_once("</remote_servers>").unwrap();
@@ -764,6 +767,7 @@ fn both_plans_can_be_made_on_any_thread() {
     let sim = crate::testing::cluster();
     let (cx, op, roles) = (sim.op_cx(), op(), NewRoles::Keeper);
     let topology = Topology { cluster: ClusterName::new("sim"), nodes: vec![] };
-    is_send(add(&cx, &topology, &op, &roles, &user_data));
+    let setup = setup();
+    is_send(add(&cx, &topology, &op, &roles, &setup));
     is_send(remove(&cx, &topology, &op, "s1r1", RemovalPolicy::default()));
 }

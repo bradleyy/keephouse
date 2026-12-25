@@ -15,14 +15,14 @@
 //! [`preview_removal`].
 //!
 //! ```no_run
-//! # use keephouse_core::{Result, config::NewNodes, plan::OpCx};
+//! # use keephouse_core::{Result, plan::OpCx};
 //! # use keephouse_ops::begin::{MigrationLock, begin};
-//! # use keephouse_ops::scale::{self, NewNode, NewRoles};
-//! # async fn example(cx: OpCx, settings: NewNodes, migrations: &'static dyn MigrationLock) -> Result<()> {
+//! # use keephouse_ops::replace::Setup;
+//! # use keephouse_ops::scale::{self, NewRoles};
+//! # async fn example(cx: OpCx, setup: Setup<'_>, migrations: &'static dyn MigrationLock) -> Result<()> {
 //! let roles = NewRoles::Server { shard: "1".into() };
 //! let begun = begin(cx, scale::ADD, &roles.subject(), "host 1", migrations).await?;
-//! let user_data = |new: &NewNode| new.spec(settings.clone())?.user_data();
-//! let plan = scale::add(&begun.cx, &begun.topology, &begun.operation, &roles, &user_data).await;
+//! let plan = scale::add(&begun.cx, &begun.topology, &begun.operation, &roles, &setup).await;
 //! match plan {
 //!     Ok(plan) => begun.execute(&plan).await,
 //!     Err(error) => {
@@ -42,21 +42,16 @@ pub(crate) use queues::QUEUES;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub(crate) use find::is_half_made;
 use find::{find, half_made};
 use keephouse_bootstrap::{Disk, Layout, NodeSpec, ServerSpec};
-use keephouse_core::cloud::LaunchRequest;
-use keephouse_core::config::NewNodes;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::keeper::Member;
 use keephouse_core::plan::{OpCx, Plan, Step};
-use keephouse_core::sql::Query;
-use keephouse_core::{
-    ClusterName, DiskKind, Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags,
-};
+use keephouse_core::{Error, Node, NodeState, Phase, Refusal, Result, Role, Topology, tags};
 use keephouse_keeper::Ensemble;
 use keephouse_schema::LostParts;
 use keephouse_server::system;
@@ -65,15 +60,15 @@ pub use names::new_keeper_id;
 pub(crate) use names::{next_keeper_id, own_keeper_ids};
 use only_here::CheckOnlyHere;
 use queues::SendQueued;
-use serde::Deserialize;
 
 use crate::begin::{self, Begun, MigrationLock, OperationId, Preview, begin};
+use crate::nodes::{disk_like, launch_request, listed_elsewhere, names_in_keeper};
 use crate::observe::{Service, ensemble, is_unknown, keeps_rows_alone, server_facts, shard_peers};
-use crate::replace;
+use crate::replace::{self, Setup};
 use crate::steps::{
     AddKeeper, CanReload, Change, CheckFit, CheckRemovable, CloseListeners, CopySchema, Flush, ForgetReplica, HandOver,
-    JoinTraffic, Launch, LeaveTraffic, Mark, MoveName, Named, RemoveKeeper, StartService, StopService, Target,
-    Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet, last_in_traffic,
+    JoinTraffic, Launch, LeaveTraffic, Mark, MoveName, Named, RAFT_PORT, RemoveKeeper, StartService, StopService,
+    Target, Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet, last_in_traffic,
 };
 use crate::version::{self, Release};
 
@@ -81,8 +76,6 @@ use crate::version::{self, Release};
 pub const ADD: &str = "add";
 /// The kind of [`remove`]. [`begin_removal`] knows what goes with it.
 pub const REMOVE: &str = "remove";
-
-const RAFT_PORT: u16 = 9234;
 
 /// Copying a replica takes as long as its data needs over the network.
 const COPY: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -126,53 +119,8 @@ impl NewRoles {
     }
 }
 
-/// The machine that [`add`] launches, for whoever writes its user data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewNode {
-    pub cluster: ClusterName,
-    pub name: String,
-    /// Name the other nodes will reach it by.
-    pub host: String,
-    pub server: Option<NewServer>,
-    pub keeper_id: Option<u32>,
-    /// What its shard runs, or the Keeper nodes when it joins only them, like `26.8.74.6`.
-    pub version: String,
-    /// The servers that are in service, and the Keeper members including this one.
-    pub layout: Layout,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewServer {
-    pub shard: String,
-    pub replica: String,
-    pub disk: Disk,
-}
-
-impl NewNode {
-    /// For machines that `keephouse-bootstrap` sets up. The settings must be those of the nodes that are there
-    /// already.
-    ///
-    /// # Errors
-    /// When the other nodes run a version that cannot be installed by its number.
-    pub fn spec(&self, settings: NewNodes) -> Result<NodeSpec> {
-        let server = self.server.clone().map(|NewServer { shard, replica, disk }| ServerSpec { shard, replica, disk });
-        Ok(NodeSpec {
-            cluster: self.cluster.clone(),
-            host: self.host.clone(),
-            version: self.version.parse()?,
-            server,
-            keeper_id: self.keeper_id,
-            layout: self.layout.clone(),
-            settings,
-        })
-    }
-}
-
 /// Plan one more node, which is a copy of an existing machine with a new name, an empty disk and, for a
 /// Keeper member, an id that was never used.
-///
-/// `user_data` turns the new node into what its machine runs at its first boot, and must give the same
-/// text for the same node.
 ///
 /// # Errors
 /// [`Error::Refused`] when there is no such shard, no machine to copy, no name to go by, or when nobody knows
@@ -182,7 +130,7 @@ pub async fn add(
     topology: &Topology,
     operation: &OperationId,
     roles: &NewRoles,
-    user_data: &(dyn Fn(&NewNode) -> Result<String> + Sync),
+    setup: &Setup<'_>,
 ) -> Result<Plan> {
     let model = model(topology, roles)?;
     let members = ensemble(cx, topology).await?.members;
@@ -219,21 +167,22 @@ pub async fn add(
     let in_service = topology.with_role(Role::Server).filter(|n| n.phase == Phase::Active);
     let server = match (roles.shard(), &names.replica) {
         (Some(shard), Some(replica)) => {
-            Some(NewServer { shard: shard.into(), replica: replica.clone(), disk: disk_like(model)? })
+            Some(ServerSpec { shard: shard.into(), replica: replica.clone(), disk: disk_like(model, "unclear-disk")? })
         }
         (Some(shard), None) => {
             return Err(Error::Config(format!("the servers of shard {shard} have no tag for their replica name")));
         }
         (None, _) => None,
     };
-    let new = NewNode {
+    let name = names.name;
+    let new = NodeSpec {
         cluster: cx.cluster.clone(),
-        name: names.name,
         host: names.host,
+        version: release.version,
         server,
         keeper_id,
-        version: release.version.to_string(),
         layout: Layout::new(&cx.clickhouse_cluster, in_service, &members)?,
+        settings: setup.settings.clone(),
     };
 
     let mut steps: Vec<Box<dyn Step>> = vec![Box::new(CheckFit::all(operation).with_leaving(leaving.clone()))];
@@ -243,7 +192,7 @@ pub async fn add(
     for gone in half_made.iter().filter(|n| n.has_role(Role::Server)) {
         steps.push(Box::new(ForgetReplica::new(gone, operation, RemovalPolicy::default())));
     }
-    let launch = Launch::new(launch_request(&new, &model.id, user_data(&new)?, operation), None, operation)
+    let launch = Launch::new(launch_request(&new, &name, model, operation, setup)?, None, operation)
         .with_version(release.version);
     let target = launch.target();
     let boot = if new.server.as_ref().is_some_and(|server| server.disk == Disk::New) {
@@ -263,7 +212,7 @@ pub async fn add(
     let mut will_not = vec!["Restart ClickHouse or Keeper on any other node".to_owned()];
     will_not.extend(release.will_not());
     if let Some(zone) = &model.zone {
-        will_not.push(format!("Choose a zone for {}. It is a copy of {} and will run in {zone}", new.name, model.name));
+        will_not.push(format!("Choose a zone for {name}. It is a copy of {} and will run in {zone}", model.name));
     }
     if let Some(server) = &new.server {
         let facts = server_facts(cx.sql.as_ref(), model).await?;
@@ -285,13 +234,11 @@ pub async fn add(
         steps.push(Box::new(WaitDdl::new(target.clone())));
         let title = format!("Look again for tables that {} got in the meantime", model.name);
         steps.push(Box::new(Named::again(copy(), title)));
-        steps.push(Box::new(Named::again(complete(), format!("Wait until {} has the data of those too", new.name))));
+        steps.push(Box::new(Named::again(complete(), format!("Wait until {name} has the data of those too"))));
         steps.push(Box::new(JoinTraffic::new(target.clone())));
 
-        will_not
-            .push(format!("Move rows from one shard to another. {} gets a copy of shard {}", new.name, server.shard));
-        will_not
-            .push(format!("Send queries or clients to {} before it has all tables and data of its shard", new.name));
+        will_not.push(format!("Move rows from one shard to another. {name} gets a copy of shard {}", server.shard));
+        will_not.push(format!("Send queries or clients to {name} before it has all tables and data of its shard"));
         let alone = facts.tables.iter().filter(|t| keeps_rows_alone(t));
         let alone: Vec<_> = alone.map(|t| format!("{}.{}", t.database, t.name)).collect();
         if !alone.is_empty() {
@@ -305,31 +252,6 @@ pub async fn add(
         will_not.extend(advice(others + 1));
     }
     Ok(Plan { operation: operation.to_string(), steps, will_not })
-}
-
-fn launch_request(new: &NewNode, like: &NodeId, user_data: String, operation: &OperationId) -> LaunchRequest {
-    let mut roles = Vec::new();
-    let mut tags = BTreeMap::from([(tags::HOST, new.host.clone()), (tags::OP_LAUNCHED_BY, operation.to_string())]);
-    if let Some(server) = &new.server {
-        roles.push("server");
-        tags.insert(tags::SHARD, server.shard.clone());
-        tags.insert(tags::REPLICA, server.replica.clone());
-    }
-    if let Some(id) = new.keeper_id {
-        roles.push("keeper");
-        tags.insert(tags::KEEPER_ID, id.to_string());
-    }
-    tags.insert(tags::ROLES, roles.join("+"));
-    LaunchRequest {
-        like: like.clone(),
-        name: new.name.clone(),
-        tags: tags.into_iter().map(|(key, value)| (key.to_owned(), value)).collect(),
-        user_data,
-        new_data_disk: true,
-        // `Launch` sets both.
-        image: None,
-        idempotency_token: String::new(),
-    }
 }
 
 /// The nodes that the new one joins.
@@ -361,24 +283,6 @@ fn model<'a>(topology: &'a Topology, roles: &'a NewRoles) -> Result<&'a Node, Re
     })
 }
 
-fn disk_like(model: &Node) -> Result<Disk, Refusal> {
-    let disks = model.data_disks.as_deref().unwrap_or_default();
-    let is_local = |kind| disks.iter().all(|d| d.kind == kind);
-    match u8::try_from(disks.len()) {
-        Ok(1) if is_local(DiskKind::Network) => Ok(Disk::New),
-        Ok(count @ 1..) if is_local(DiskKind::Local) => Ok(Disk::Local { count }),
-        _ => {
-            let what = match &model.data_disks {
-                None => "the provider does not show its data disks".to_owned(),
-                Some(disks) => format!("it has {} data disks", disks.len()),
-            };
-            let reason = format!("{} cannot be copied: {what}", model.name);
-            Err(Refusal::new("unclear-disk", reason)
-                .with_fix("A server needs one network disk, or only local ones, with the tag for data disks"))
-        }
-    }
-}
-
 /// The version for the new node: the oldest that its shard runs, or the Keeper nodes when it joins only them. A run
 /// that has launched the machine already stays with what it chose.
 async fn release(cx: &OpCx, topology: &Topology, roles: &NewRoles, mine: Option<&Node>) -> Result<Release> {
@@ -401,17 +305,8 @@ async fn release(cx: &OpCx, topology: &Topology, roles: &NewRoles, mine: Option<
     Release::new(cx, version, &servers, if is_server { &keepers } else { &[] }).await
 }
 
-/// Replica names that Keeper knows from `Replicated` databases, and hosts in the queue of `ON CLUSTER`. A
-/// new server under such a host name would run old statements again.
-const USED_NAMES: &str = "SELECT database_replica_name AS name FROM system.clusters \
-     WHERE database_shard_name = {shard:String} AND database_replica_name != '' \
-     UNION DISTINCT SELECT ifNull(host, '') AS name FROM system.distributed_ddl_queue";
-
+/// Names that a node has or had. Those of replicas count for their shard only.
 async fn used_names(cx: &OpCx, topology: &Topology, model: &Node, members: &[Member]) -> Result<BTreeSet<String>> {
-    #[derive(Deserialize)]
-    struct Used {
-        name: String,
-    }
     let mut used: BTreeSet<String> = members.iter().map(|m| m.host.clone()).collect();
     used.extend(topology.nodes.iter().flat_map(|n| [n.name.clone(), n.host.clone()]));
     if let Some(shard) = model.shard.as_ref().filter(|_| model.has_role(Role::Server)) {
@@ -419,8 +314,7 @@ async fn used_names(cx: &OpCx, topology: &Topology, model: &Node, members: &[Mem
         used.extend(of_shard.filter_map(|n| n.replica.clone()));
         let tables = system::replicas(cx.sql.as_ref(), model).await?;
         used.extend(tables.into_iter().flat_map(|t| t.replica_is_active.into_keys()));
-        let names = cx.sql.query(model, &Query::new(USED_NAMES).param("shard", shard)).await?;
-        used.extend(names.decode::<Used>()?.into_iter().map(|row| row.name));
+        used.extend(names_in_keeper(cx, model, Some(shard)).await?);
     }
     Ok(used)
 }
@@ -529,7 +423,8 @@ pub async fn remove(
                     .with_fix("Add another replica first. keephouse does not remove shards"),
             );
         }
-        refusals.extend(listed_elsewhere(cx, topology, node).await?);
+        let others = topology.with_role(Role::Server).filter(|n| n.id != node.id && n.state == NodeState::Running);
+        refusals.extend(listed_elsewhere(cx, node, others.collect()).await?);
         // `LeaveTraffic` refuses this too, but by then the node is marked as leaving and off every list.
         if node.phase == Phase::Active && node.state == NodeState::Running && cx.cloud.traffic(&node.id).await?.serves()
         {
@@ -598,39 +493,6 @@ pub async fn remove(
         steps.push(Box::new(ForgetReplica::new(node, operation, policy)));
     }
     Ok(Removal { plan: Plan { operation: operation.to_string(), steps, will_not }, node: node.clone() })
-}
-
-/// Other clusters in `remote_servers` that have the node. A `Distributed` table over one of them would go
-/// on taking rows for it.
-pub(crate) const LISTS: &str = "SELECT DISTINCT cluster FROM system.clusters \
-     WHERE host_name = {host:String} AND cluster != {own:String} AND database_replica_name = '' ORDER BY cluster";
-
-async fn listed_elsewhere(cx: &OpCx, topology: &Topology, node: &Node) -> Result<Vec<Refusal>> {
-    #[derive(Deserialize)]
-    struct List {
-        cluster: String,
-    }
-    let query = Query::new(LISTS).param("host", &node.host).param("own", &cx.clickhouse_cluster);
-    let mut servers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for server in topology.with_role(Role::Server).filter(|n| n.id != node.id && n.state == NodeState::Running) {
-        for List { cluster } in cx.sql.query(server, &query).await?.decode()? {
-            servers.entry(cluster).or_default().push(&server.name);
-        }
-    }
-    let refusal = |(cluster, servers): (String, Vec<&str>)| {
-        let reason = format!(
-            "the cluster `{cluster}` in remote_servers has {} too, on {}, and keephouse did not write that",
-            node.name,
-            servers.join(", ")
-        );
-        let fix = format!(
-            "Run SYSTEM FLUSH DISTRIBUTED on the tables that use `{cluster}`, take {} out of it, then run the command \
-             again",
-            node.host
-        );
-        Refusal::new("listed-elsewhere", reason).with_fix(fix)
-    };
-    Ok(servers.into_iter().map(refusal).collect())
 }
 
 /// Whether Keeper may lose this member for good.

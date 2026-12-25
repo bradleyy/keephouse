@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use common::{Docker, MIDDLE, NEWEST, OLDEST};
+use keephouse_bootstrap::NodeSpec;
 use keephouse_core::cloud::{Cloud as _, LaunchRequest};
+use keephouse_core::config::{NewNodes, SqlObjects};
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::plan::{OpCx, Plan, Step};
@@ -21,20 +23,28 @@ use keephouse_core::sql::Sql;
 use keephouse_core::{Error, Node, NodeId, NodeState, Result, Role, tags};
 use keephouse_ops::begin::{MigrationLock, OperationId, begin};
 use keephouse_ops::observe::Service;
-use keephouse_ops::scale::{self, NewNode, NewRoles, begin_removal};
+use keephouse_ops::replace::Setup;
+use keephouse_ops::scale::{self, NewRoles, begin_removal};
 use keephouse_ops::steps::{AddKeeper, Launch, Mark, MoveName, StartService, UpdateClusterLists, WaitBoot};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-/// The machines of these tests are configured by `common`, not by their user data.
-fn user_data(new: &NewNode) -> Result<String> {
-    Ok(new.name.clone())
+fn setup() -> Setup<'static> {
+    Setup {
+        user_data: &NodeSpec::user_data,
+        settings: NewNodes {
+            interserver_password: "/kh/interserver".into(),
+            cluster_secret: "/kh/cluster".into(),
+            sql_objects: SqlObjects::InKeeper,
+            metrics: false,
+        },
+    }
 }
 
 async fn plan_add(cx: &OpCx, op: &OperationId, roles: &NewRoles) -> Result<Plan> {
     let topology = cx.cloud.topology(&cx.cluster).await?;
-    scale::add(cx, &topology, op, roles, &user_data).await
+    scale::add(cx, &topology, op, roles, &setup()).await
 }
 
 async fn plan_removal(cx: &OpCx, op: &OperationId, node: &str, policy: RemovalPolicy) -> Result<Plan> {
@@ -573,7 +583,7 @@ async fn remove_with(cx: OpCx, node: &str, policy: RemovalPolicy) -> Result<()> 
 
 async fn add_with(cx: OpCx, roles: &NewRoles) -> Result<()> {
     let begun = begin(cx, scale::ADD, &roles.subject(), "test", &Idle).await?;
-    let plan = scale::add(&begun.cx, &begun.topology, &begun.operation, roles, &user_data).await;
+    let plan = scale::add(&begun.cx, &begun.topology, &begun.operation, roles, &setup()).await;
     match plan {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {
