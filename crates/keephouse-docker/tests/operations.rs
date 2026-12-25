@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stderr)]
 
-#[path = "../../keephouse-ops/tests/replace/killer.rs"]
+#[path = "../../keephouse-ops/tests/common/killer.rs"]
 mod killer;
 
 use std::process::Command;
@@ -24,7 +24,7 @@ use keephouse_core::sql::Sql;
 use keephouse_core::{DiskKind, Node, NodeState, Result, Topology};
 use keephouse_docker::{CLICKHOUSE_CLUSTER, Docker, LocalCluster, LocalRole, Shape, user_data};
 use keephouse_keeper::KeeperClient;
-use keephouse_ops::begin::{Begun, MigrationLock, begin};
+use keephouse_ops::begin::{Begun, MigrationLock, OperationId, begin};
 use keephouse_ops::observe::Service;
 use keephouse_ops::replace::{self, Setup};
 use keephouse_ops::roll::{self, Upgrade};
@@ -145,7 +145,14 @@ async fn replace(cluster: &LocalCluster, topology: &Topology) {
         let events = Arc::new(SlowBoot { network: cluster.network(), goes_on: goes_on.clone(), events });
         OpCx { events, ..op_cx(cluster).unwrap() }
     };
-    let mut killer = Killer::new(cx, setup, "s1r1");
+    let operation = OperationId::new(replace::KIND, "s1r1").unwrap();
+    let command = async |cx: OpCx| {
+        let topology = cx.cloud.topology(&cx.cluster).await?;
+        let begun = Begun { cx, operation: operation.clone(), topology, resumed: true };
+        let ready = replace::plan(&begun, RemovalPolicy::default(), &setup).await?;
+        begun.execute(&ready.plan).await
+    };
+    let mut killer = Killer::new(cx);
     let (network, boots) = (cluster.network(), goes_on.clone());
     killer.after("wait-install", async move {
         boots.store(true, Ordering::Relaxed);
@@ -179,7 +186,7 @@ async fn replace(cluster: &LocalCluster, topology: &Topology) {
     let (before, is_known) = tokio::sync::oneshot::channel();
     let peer = find(topology, "s1r2");
     killer.after("terminate", async move { before.send(sql(&peer, session).await).unwrap() });
-    killer.run().await.unwrap();
+    killer.run(command).await.unwrap();
     killer.assert_killed_in(&[
         "launch",
         "mark-retiring",

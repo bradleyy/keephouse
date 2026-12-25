@@ -9,22 +9,18 @@ mod common;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use common::{Docker, MIDDLE, NEWEST, OLDEST};
+use common::{Docker, Idle, NEWEST, OLDEST, docker_ok, on_versions};
 use futures_util::future::join_all;
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::plan::OpCx;
-use keephouse_core::sql::Sql;
-use keephouse_core::{ClusterName, Error, Node, NodeState, Result};
+use keephouse_core::{ClusterName, Error, NodeState, Result};
 use keephouse_ops::backup::{self, Backup, Depth, Kind, Place, Wanted};
-use keephouse_ops::begin::{MigrationLock, OperationId, begin};
+use keephouse_ops::begin::{OperationId, begin};
 use keephouse_ops::observe::readiness;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -33,19 +29,17 @@ use tokio::time::{sleep, timeout};
 const BYTES_PER_SECOND: u32 = 2_000_000;
 const PASSWORD: &str = "hunter2-of-app";
 
-struct NoMigrations;
-
-#[async_trait]
-impl MigrationLock for NoMigrations {
-    async fn holder(&self, _sql: &dyn Sql, _servers: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
+on_versions! {
+    [OLDEST MIDDLE NEWEST]
+    there_and_back
+    with_care
+    many_files
+    damage_and_prune
 }
 
-async fn docker(args: &[&str]) -> String {
-    let done = Command::new("docker").args(args).stdin(Stdio::null()).kill_on_drop(true).output().await.unwrap();
-    assert!(done.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&done.stderr));
-    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+on_versions! {
+    [OLDEST NEWEST]
+    first_server_is_lost
 }
 
 fn prefix() -> String {
@@ -72,43 +66,43 @@ impl Bucket {
         for (file, text) in [("Dockerfile", DOCKERFILE), ("start.sh", START), ("role.py", ROLE), ("break.sh", BREAK)] {
             std::fs::write(folder.join(file), text).unwrap();
         }
-        docker(&["build", "-q", "-t", &image, folder.to_str().unwrap()]).await;
+        docker_ok(&["build", "-q", "-t", &image, folder.to_str().unwrap()]).await;
         std::process::Command::new("docker").args(["rm", "-f", "-v", &bucket.name]).output().unwrap();
         let limits = ["--memory=1500m", "--cpus=2"];
         let keys = ["-e", "RUSTFS_ACCESS_KEY=labroot", "-e", "RUSTFS_SECRET_KEY=labrootsecret123"];
-        docker(&[&["run", "-d", "--name", &bucket.name][..], &limits, &keys, &[&image]].concat()).await;
+        docker_ok(&[&["run", "-d", "--name", &bucket.name][..], &limits, &keys, &[&image]].concat()).await;
         bucket.serve(what).await;
         for _ in 0..300 {
-            if docker(&["logs", &bucket.name]).await.contains("ready") {
+            if docker_ok(&["logs", &bucket.name]).await.contains("ready") {
                 return bucket;
             }
             sleep(Duration::from_millis(200)).await;
         }
-        panic!("the bucket does not start: {}", docker(&["logs", &bucket.name]).await);
+        panic!("the bucket does not start: {}", docker_ok(&["logs", &bucket.name]).await);
     }
 
     /// Let this cluster find it as `bucket`.
     async fn serve(&self, what: &str) {
         let network = format!("{}-{what}", prefix());
-        docker(&["network", "connect", "--alias", "bucket", &network, &self.name]).await;
+        docker_ok(&["network", "connect", "--alias", "bucket", &network, &self.name]).await;
     }
 
     /// `flip` one bit of an object, `cut` its end off, `put` a new one, or `undo` that.
     async fn change(&self, how: &str, key: &str) {
-        docker(&["exec", &self.name, "sh", "/break.sh", how, key]).await;
+        docker_ok(&["exec", &self.name, "sh", "/break.sh", how, key]).await;
     }
 
     /// Copy these objects of `prod` into another folder.
     async fn copy(&self, keys: &[String], to: &str) {
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        docker(&[&["exec", &self.name, "sh", "/break.sh", "copy", to][..], &keys].concat()).await;
+        docker_ok(&[&["exec", &self.name, "sh", "/break.sh", "copy", to][..], &keys].concat()).await;
     }
 
     /// The key, the secret and the token of the role.
     async fn secrets(&self) -> Vec<String> {
         let address = "http://127.0.0.1/latest/meta-data/iam/security-credentials/node";
         let role: serde_json::Value =
-            serde_json::from_str(&docker(&["exec", &self.name, "curl", "-sS", address]).await).unwrap();
+            serde_json::from_str(&docker_ok(&["exec", &self.name, "curl", "-sS", address]).await).unwrap();
         ["AccessKeyId", "SecretAccessKey", "Token"].iter().map(|key| role[key].as_str().unwrap().to_owned()).collect()
     }
 }
@@ -288,7 +282,7 @@ impl Clients {
 /// One run of `kh backup create`, from the first call to the last.
 async fn create_with_lock(cx: OpCx, kind: Kind) -> Result<()> {
     let name = backup::next_name(&cx, &place(), kind).await?;
-    let begun = begin(cx, backup::CREATE, &name, "test", &NoMigrations).await?;
+    let begun = begin(cx, backup::CREATE, &name, "test", &Idle).await?;
     let plan = backup::create(&begun.cx, &place(), &name).await?;
     begun.execute(&plan).await
 }
@@ -415,7 +409,7 @@ async fn objects(cluster: &Docker, like: &str) -> Vec<String> {
 /// for a moment.
 async fn power_on(cluster: &Docker, name: &str) {
     for _ in 0..20 {
-        docker(&["start", cluster.node(name).await.id.as_str()]).await;
+        docker_ok(&["start", cluster.node(name).await.id.as_str()]).await;
         sleep(Duration::from_secs(1)).await;
         if cluster.node(name).await.state == NodeState::Running {
             return;
@@ -531,9 +525,9 @@ fn rule(result: &Result<()>) -> &str {
 
 /// A full backup with `kh` killed again and again, an incremental one with a server killed, both under
 /// load; then everything is lost and comes back.
-async fn there_and_back(what: &str, version: &str) {
-    let cluster = Docker::start(what, version, 2, 2).await;
-    let bucket = Bucket::start(what).await;
+async fn there_and_back(version: &str) {
+    let cluster = Docker::start("backup", version, 2, 2).await;
+    let bucket = Bucket::start("backup").await;
     give_role(&cluster).await;
     fill(&cluster).await;
     let mut clients = Clients::start(&cluster);
@@ -610,24 +604,6 @@ async fn there_and_back(what: &str, version: &str) {
     restore(&cx, &operation(&full.name, &single), &full.name, &single).await.unwrap();
     assert_nobody_is_marked(&cluster).await;
     clients.assert_all_in(&cluster, &full).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn everything_comes_back_on_the_oldest_version() {
-    there_and_back("backup-old", OLDEST).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn everything_comes_back_on_the_middle_version() {
-    there_and_back("backup-mid", MIDDLE).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn everything_comes_back_on_the_newest_version() {
-    there_and_back("backup-new", NEWEST).await;
 }
 
 /// Give clients a limit that no backup and no restore of this size can keep.
@@ -723,9 +699,9 @@ async fn assert_as_filled_with_care(cluster: &Docker, has_collections: bool) {
 
 /// Rows on their way, a server that is silent for a while, `kh` that dies, clients with a short limit,
 /// tables with passwords, and a server that dies while it restores.
-async fn with_care(what: &str, version: &str) {
-    let cluster = Docker::start(what, version, 2, 2).await;
-    let bucket = Bucket::start(what).await;
+async fn with_care(version: &str) {
+    let cluster = Docker::start("backup-care", version, 2, 2).await;
+    let bucket = Bucket::start("backup-care").await;
     give_role(&cluster).await;
     fill_with_care(&cluster).await;
     // No table has these for a quarter of an hour: neither where they were sent nor on the other shard.
@@ -782,7 +758,7 @@ async fn with_care(what: &str, version: &str) {
     limit(&cluster, 4).await;
     let restore = async |cx: OpCx| {
         let wanted = Wanted::default();
-        let begun = begin(cx, backup::RESTORE, &wanted.subject(&backup.name), "test", &NoMigrations).await?;
+        let begun = begin(cx, backup::RESTORE, &wanted.subject(&backup.name), "test", &Idle).await?;
         let (cx, name) = (&begun.cx, &backup.name);
         let plan = backup::restore(cx, &begun.topology, &begun.operation, &place(), name, &wanted).await?;
         begun.execute(&plan).await
@@ -828,28 +804,10 @@ async fn with_care(what: &str, version: &str) {
     drop(bucket);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn special_tables_and_broken_runs_on_the_oldest_version() {
-    with_care("backup-care-old", OLDEST).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn special_tables_and_broken_runs_on_the_middle_version() {
-    with_care("backup-care-mid", MIDDLE).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn special_tables_and_broken_runs_on_the_newest_version() {
-    with_care("backup-care-new", NEWEST).await;
-}
-
 /// A table of ten thousand parts, which have ten files each.
-async fn many_files(what: &str, version: &str) {
-    let cluster = Docker::start(what, version, 1, 1).await;
-    let _bucket = Bucket::start(what).await;
+async fn many_files(version: &str) {
+    let cluster = Docker::start("backup-many", version, 1, 1).await;
+    let _bucket = Bucket::start("backup-many").await;
     give_role(&cluster).await;
     cluster.sql("s1r1", "CREATE DATABASE app").await;
     let table = "CREATE TABLE app.parts (id UInt64) ENGINE = MergeTree ORDER BY id PARTITION BY id
@@ -866,28 +824,10 @@ async fn many_files(what: &str, version: &str) {
     assert!(files > 90_000, "only {files}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn a_backup_of_many_files_can_be_checked_on_the_oldest_version() {
-    many_files("backup-many-old", OLDEST).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn a_backup_of_many_files_can_be_checked_on_the_middle_version() {
-    many_files("backup-many-mid", MIDDLE).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn a_backup_of_many_files_can_be_checked_on_the_newest_version() {
-    many_files("backup-many-new", NEWEST).await;
-}
-
 /// Damage of every kind is found, and `prune` deletes what is old and nothing else.
-async fn damage_and_prune(what: &str, version: &str) {
-    let cluster = Docker::start(what, version, 2, 1).await;
-    let bucket = Bucket::start(what).await;
+async fn damage_and_prune(version: &str) {
+    let cluster = Docker::start("backup-prune", version, 2, 1).await;
+    let bucket = Bucket::start("backup-prune").await;
     give_role(&cluster).await;
     for statement in &SCHEMA[..5] {
         everywhere(&cluster, statement).await;
@@ -1009,24 +949,6 @@ async fn damage_and_prune(what: &str, version: &str) {
     assert!(error.to_string().contains("s3:ListBucket"), "{error}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn damage_is_found_and_prune_is_careful_on_the_oldest_version() {
-    damage_and_prune("backup-prune-old", OLDEST).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn damage_is_found_and_prune_is_careful_on_the_middle_version() {
-    damage_and_prune("backup-prune-mid", MIDDLE).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn damage_is_found_and_prune_is_careful_on_the_newest_version() {
-    damage_and_prune("backup-prune-new", NEWEST).await;
-}
-
 /// The old cluster is gone with its machines, and the new one runs a newer version.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
@@ -1037,7 +959,7 @@ async fn a_backup_moves_into_a_new_cluster_with_a_newer_version() {
     fill(&old).await;
     create(&old.op_cx(), Kind::Full).await.unwrap();
     let name = list(&old).await[0].name.clone();
-    docker(&["network", "disconnect", &format!("{}-backup-from", prefix()), &bucket.name]).await;
+    docker_ok(&["network", "disconnect", &format!("{}-backup-from", prefix()), &bucket.name]).await;
     drop(old);
 
     let new = Docker::start("backup-to", NEWEST, 2, 2).await;
@@ -1152,9 +1074,9 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 80), Metadata).serve_forever()
 
 /// The first server of the shard is lost while it restores. Its peers have not fetched a row yet, and only their queues
 /// say that there are some.
-async fn first_server_is_lost(what: &str, version: &str) {
-    let cluster = Docker::start(what, version, 1, 3).await;
-    let _bucket = Bucket::start(what).await;
+async fn first_server_is_lost(version: &str) {
+    let cluster = Docker::start("backup-lost", version, 1, 3).await;
+    let _bucket = Bucket::start("backup-lost").await;
     give_role(&cluster).await;
     for statement in &SCHEMA[..5] {
         everywhere(&cluster, statement).await;
@@ -1225,16 +1147,4 @@ async fn first_server_is_lost(what: &str, version: &str) {
             cluster.eventually(peer, &rows, "24000\t24000").await;
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn rows_that_only_a_lost_server_had_are_not_restored_twice_on_the_oldest_version() {
-    first_server_is_lost("backup-lost-old", OLDEST).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn rows_that_only_a_lost_server_had_are_not_restored_twice_on_the_newest_version() {
-    first_server_is_lost("backup-lost-new", NEWEST).await;
 }
