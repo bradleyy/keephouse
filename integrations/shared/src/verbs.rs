@@ -8,14 +8,14 @@ use keephouse_core::sql::{Query, Rows};
 use keephouse_core::{Error, ExitCode, Refusal, Result};
 use keephouse_migrate::catchup::CatchUp;
 use keephouse_migrate::catchup::report::Remedy;
-use keephouse_migrate::generate::Schema;
+use keephouse_migrate::generate::{Answers, Schema};
 use keephouse_migrate::report::{CheckReport, Event, FORMAT, Plan, Unchecked};
 use keephouse_migrate::{Engine, Held, Listener, Options, Ruling, Set, Source, files};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::time::timeout;
 
-use crate::command::{Args, Verb};
+use crate::command::{Args, Make, Verb};
 use crate::consent::{consent, listen, stop};
 use crate::gate::is_applied;
 use crate::output::Output;
@@ -76,8 +76,8 @@ pub fn read(settings: &Settings) -> Result<Set> {
 ///
 /// # Errors
 /// Also when there are none.
-pub fn read_for(verb: Verb, settings: &Settings) -> Result<Set> {
-    if verb == Verb::Make {
+pub fn read_for(verb: &Verb, settings: &Settings) -> Result<Set> {
+    if matches!(verb, Verb::Make(_)) {
         // It writes the first file into a folder that does not exist yet.
         return if settings.migrations.exists() { read(settings) } else { Ok(Set::default()) };
     }
@@ -107,7 +107,10 @@ impl Run {
     /// [`Error::Refused`] when a name is wrong, or [`Error::Stopped`] before the turn of this one came.
     pub fn may_begin(&self) -> Result<()> {
         // These say it later, together with everything else that they find.
-        let says_it = self.args.check || matches!(self.args.verb, Verb::Plan | Verb::Apply | Verb::Down);
+        let says_it = matches!(
+            self.args.verb,
+            Verb::Plan { .. } | Verb::Apply { .. } | Verb::Down { .. } | Verb::Make(Make { check: true, .. })
+        );
         if !self.refusals.is_empty() && !says_it {
             return Err(Error::Refused(self.refusals.clone()));
         }
@@ -118,14 +121,12 @@ impl Run {
     }
 
     fn options(&self) -> Options {
-        let defaults = Options::default();
-        Options {
-            place: self.out.app.place(self.args.verb),
-            stop: stop(),
-            wait_for_lock: self.args.wait.unwrap_or(defaults.wait_for_lock),
-            leave_behind: self.args.leave_behind.clone(),
-            ..defaults
+        let mut options = Options { place: self.out.app.place(&self.args.name), stop: stop(), ..Options::default() };
+        if let Some(patience) = self.args.verb.patience() {
+            options.leave_behind.clone_from(&patience.leave_behind);
+            options.wait_for_lock = patience.wait.unwrap_or(options.wait_for_lock);
         }
+        options
     }
 
     /// # Errors
@@ -149,7 +150,8 @@ impl Run {
         if let Some(tenant) = &self.out.tenant {
             self.out.text(&format!("This is for {tenant}, in the database {database}."));
         }
-        consent(self.args.yes, self.args.confirm.as_deref(), self.args.json, database, destroys)?;
+        let (yes, confirm) = self.args.verb.running().map_or((false, None), |run| (run.yes, run.confirm.as_deref()));
+        consent(yes, confirm, self.args.json, database, destroys)?;
         listen(self.out.app);
         Ok(())
     }
@@ -197,9 +199,11 @@ impl Run {
     ///
     /// # Errors
     /// When one is missing, or a question is open.
-    pub async fn make(&self, declared: &Schema) -> Result<ExitCode> {
-        let draft = self.engine().await?.make(&self.set, None, declared, &self.args.answers).await?;
-        if self.args.check {
+    pub async fn make(&self, args: Make, declared: &Schema) -> Result<ExitCode> {
+        let answers =
+            Answers { renamed: args.renamed.into_iter().collect(), dropped: args.dropped.into_iter().collect() };
+        let draft = self.engine().await?.make(&self.set, None, declared, &answers).await?;
+        if args.check {
             let mut refusals = self.refusals.clone();
             match draft.check() {
                 Ok(_) => (),
@@ -212,16 +216,15 @@ impl Run {
             self.out.draft(&draft, None)?;
             return Ok(ExitCode::Ok);
         }
-        let file =
-            draft.write(&self.settings.migrations, self.args.subject.as_deref()).map_err(|error| match error {
-                Error::Refused(mut refusals) => {
-                    for question in refusals.iter_mut().filter(|r| r.rule == "question") {
-                        question.fix = question.fix.take().map(|fix| format!("{fix}, with --renamed or --dropped"));
-                    }
-                    Error::Refused(refusals)
+        let file = draft.write(&self.settings.migrations, args.name.as_deref()).map_err(|error| match error {
+            Error::Refused(mut refusals) => {
+                for question in refusals.iter_mut().filter(|r| r.rule == "question") {
+                    question.fix = question.fix.take().map(|fix| format!("{fix}, with --renamed or --dropped"));
                 }
-                other => other,
-            })?;
+                Error::Refused(refusals)
+            }
+            other => other,
+        })?;
         self.out.draft(&draft, file.as_deref())?;
         Ok(ExitCode::Ok)
     }
@@ -343,12 +346,8 @@ impl Run {
 
     /// # Errors
     /// When there is no such step, or it is still at work.
-    pub async fn settle(&self) -> Result<ExitCode> {
-        let (id, step) = (self.args.subject.as_deref().unwrap_or_default(), self.args.step);
-        let (ruling, word) = match self.args.ruling {
-            Some(Ruling::Done) => (Ruling::Done, "done"),
-            _ => (Ruling::NotRun, "not-run"),
-        };
+    pub async fn settle(&self, id: &str, step: Option<usize>, done: bool) -> Result<ExitCode> {
+        let (ruling, word) = if done { (Ruling::Done, "done") } else { (Ruling::NotRun, "not-run") };
         self.engine().await?.settle(&self.set, id, step, ruling).await?;
         let what = step.map_or_else(|| id.to_owned(), |step| format!("step {step} of {id}"));
         self.out.text(&format!("Noted: {what} counts as {word}"));
@@ -403,7 +402,7 @@ mod tests {
             let file = folder.path().join("0001_add_events.sql");
             let text = std::fs::read_to_string(&file).unwrap();
             std::fs::write(&file, text + "CREATE TABLE events (a UInt8) ENGINE = Memory;").unwrap();
-            assert_eq!(read_for(Verb::Apply, &settings).unwrap().migrations[0].id, "0001_add_events");
+            assert_eq!(read_for(&Verb::Status, &settings).unwrap().migrations[0].id, "0001_add_events");
         }
     }
 }

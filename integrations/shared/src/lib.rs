@@ -14,6 +14,7 @@ pub mod table;
 pub mod verbs;
 
 pub use app::App;
+pub use clap;
 
 /// What the macros expand to.
 #[doc(hidden)]

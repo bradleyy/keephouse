@@ -2,8 +2,6 @@
 
 use std::io::Write;
 
-use crate::command::Verb;
-
 /// The names of one integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct App {
@@ -35,8 +33,8 @@ impl App {
     }
 
     /// What others read in the ledger about this program while it has the lock.
-    pub(crate) fn place(&self, verb: Verb) -> String {
-        format!("{} {}, process {}", self.name, verb.name(), std::process::id())
+    pub(crate) fn place(&self, verb: &str) -> String {
+        format!("{} {verb}, process {}", self.name, std::process::id())
     }
 }
 

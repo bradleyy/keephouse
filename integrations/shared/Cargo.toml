@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
 inventory = "0.3.27"
 keephouse-core.workspace = true
 keephouse-migrate.workspace = true
