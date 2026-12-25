@@ -114,6 +114,9 @@ async fn walk(sim: &SimCluster, [k1, k2, k3, k4]: &[Node; 4]) -> String {
     note!("k4 is lost again: members {}, k3 says {}", ids(k3).await, role(k3).await);
     up(k4).await;
     note!("k4 is back again: {}", key(k3).await);
+    down(k1).await;
+    up(k1).await;
+    note!("k1, removed and restarted: lists {}, says {}", ids(k1).await, role(k1).await);
     seen.join("\n")
 }
 
@@ -150,7 +153,8 @@ fn recorded(version: &str) -> String {
          set: false\n\
          k4 is back: members [3, 4]\n\
          k4 is lost again: members no answer, k3 says Alone\n\
-         k4 is back again: d at 1"
+         k4 is back again: d at 1\n\
+         k1, removed and restarted: lists no answer, says no answer"
     )
 }
 
