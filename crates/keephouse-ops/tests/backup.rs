@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Docker, Idle, NEWEST, OLDEST, docker_ok, on_versions};
+use common::{Docker, Idle, NEWEST, OLDEST, on_versions};
 use futures_util::future::join_all;
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::plan::OpCx;
@@ -21,6 +21,7 @@ use keephouse_core::{ClusterName, Error, NodeState, Result};
 use keephouse_ops::backup::{self, Backup, Kind, Place, Wanted};
 use keephouse_ops::begin::{OperationId, begin};
 use keephouse_ops::observe::readiness;
+use keephouse_testkit::docker::{Cleanup, docker, docker_ok};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -46,20 +47,16 @@ fn prefix() -> String {
     std::env::var("KH_TEST_PREFIX").unwrap_or_else(|_| "c-ops".into())
 }
 
-/// The S3 server, removed at the end.
+/// The S3 server.
 struct Bucket {
     name: String,
-}
-
-impl Drop for Bucket {
-    fn drop(&mut self) {
-        std::process::Command::new("docker").args(["rm", "-f", "-v", &self.name]).output().unwrap();
-    }
+    _cleanup: Cleanup,
 }
 
 impl Bucket {
     async fn start(what: &str) -> Self {
-        let bucket = Self { name: format!("{}-{what}-bucket", prefix()) };
+        let name = format!("{}-{what}-bucket", prefix());
+        let bucket = Self { _cleanup: Cleanup::of(&name), name };
         let image = format!("{}-bucket", prefix());
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&bucket.name);
         std::fs::create_dir_all(&folder).unwrap();
@@ -67,7 +64,7 @@ impl Bucket {
             std::fs::write(folder.join(file), text).unwrap();
         }
         docker_ok(&["build", "-q", "-t", &image, folder.to_str().unwrap()]).await;
-        std::process::Command::new("docker").args(["rm", "-f", "-v", &bucket.name]).output().unwrap();
+        docker(&["rm", "-f", "-v", &bucket.name], "").await;
         let limits = ["--memory=1500m", "--cpus=2"];
         let keys = ["-e", "RUSTFS_ACCESS_KEY=labroot", "-e", "RUSTFS_SECRET_KEY=labrootsecret123"];
         docker_ok(&[&["run", "-d", "--name", &bucket.name][..], &limits, &keys, &[&image]].concat()).await;

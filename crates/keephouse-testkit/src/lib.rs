@@ -8,6 +8,7 @@
 //! - [`crash_everywhere`] kills an operation at every call and runs it again.
 //! - [`contract`]: what every implementation of the four traits must do. The simulator keeps the promises of `Cloud`
 //!   and `Keeper`.
+//! - [`docker`]: containers with real servers, which are removed when the test ends.
 //!
 //! ```
 //! use keephouse_core::sql::{Query, Sql};
@@ -44,6 +45,7 @@ mod builder;
 mod builtin;
 pub mod contract;
 mod crash;
+pub mod docker;
 mod fault;
 mod journal;
 mod keeper;

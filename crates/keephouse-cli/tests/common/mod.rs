@@ -2,7 +2,7 @@
 
 #![allow(dead_code, clippy::unwrap_used)] // Each test file uses its own part of this.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ use keephouse_cli::backend::{
 use keephouse_core::event::Event;
 use keephouse_core::lease::Lease;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState, StopFlag};
-use keephouse_core::{ClusterName, Error, Moment, Node, NodeId, NodeState, Phase, Refusal, Result, Role};
+use keephouse_core::{Error, Moment, Node, Refusal, Result, Role};
 use keephouse_testkit::SimCluster;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -408,24 +408,12 @@ impl Backend for FakeBackend {
 
 pub fn node(name: &str, shard: &str) -> Node {
     Node {
-        id: NodeId::new(format!("i-0{name}")),
-        cluster: ClusterName::new("prod"),
-        name: name.into(),
         roles: [Role::Server].into(),
         shard: Some(shard.into()),
         replica: Some(name.into()),
-        keeper_id: None,
         host: format!("{name}.internal"),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
         zone: Some("eu-west-1a".into()),
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
+        ..Node::new(&format!("i-0{name}"), "prod", name)
     }
 }
 

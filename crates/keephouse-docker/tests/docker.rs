@@ -12,6 +12,7 @@ use keephouse_core::config::{NewNodes, SqlObjects};
 use keephouse_core::exec::{NodeExec, Script};
 use keephouse_core::{Error, Node, NodeId, NodeState, Role, Topology, keeper, tags};
 use keephouse_docker::{CLICKHOUSE_CLUSTER, DEFAULT_VERSION, Docker, Health, LocalCluster, Shape, Wanted, user_data};
+use keephouse_testkit::docker::blocking::docker_ok;
 use keephouse_testkit::{contract, permit, stale_permit};
 use tokio::sync::Mutex;
 
@@ -45,24 +46,17 @@ where
     }
 }
 
-/// What `docker` prints, which must work.
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker").args(args).output().unwrap();
-    assert!(output.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
 fn container_exists(id: &NodeId) -> bool {
-    docker(&["ps", "--all", "--quiet", "--no-trunc"]).lines().any(|line| line == id.as_str())
+    docker_ok(&["ps", "--all", "--quiet", "--no-trunc"]).lines().any(|line| line == id.as_str())
 }
 
 /// The disks. Each is a folder with the data and a volume with what is known about it, and none is only one of the two.
 fn disks_of(cluster: &LocalCluster) -> Vec<String> {
     let label = format!("label=keephouse.local/network={}", cluster.network());
     let args = ["volume", "ls", "--quiet", "--filter", &label, "--filter", "label=keephouse:disk=data"];
-    let mut known: Vec<String> = docker(&args).lines().map(str::to_owned).collect();
+    let mut known: Vec<String> = docker_ok(&args).lines().map(str::to_owned).collect();
     known.sort_unstable();
-    let images = docker(&["ps", "--all", "--filter", &label, "--format", "{{.Image}}"]);
+    let images = docker_ok(&["ps", "--all", "--filter", &label, "--format", "{{.Image}}"]);
     let folders = in_slots(cluster, images.lines().next().unwrap(), "LC_ALL=C ls disks");
     assert_eq!(folders.lines().collect::<Vec<_>>(), known);
     known
@@ -95,7 +89,7 @@ async fn sql(node: &Node, query: &str) -> String {
 fn in_slots(cluster: &LocalCluster, image: &str, script: &str) -> String {
     let slots = format!("{}-slots:/slots", cluster.network());
     let args = ["run", "--rm", "--network", "none", "--volume", &slots, "--workdir", "/slots", "--entrypoint", "sh"];
-    docker(&[&args[..], &[image, "-c", script]].concat())
+    docker_ok(&[&args[..], &[image, "-c", script]].concat())
 }
 
 /// Launch a machine and wait until it takes commands.
@@ -201,7 +195,7 @@ async fn the_default_shape_starts_in_one_piece() {
         cluster.down().await.unwrap();
         let label = format!("label=keephouse.local/network={}", cluster.network());
         for kind in [&["ps", "--all"][..], &["volume", "ls"], &["network", "ls"]] {
-            assert_eq!(docker(&[kind, &["--quiet", "--filter", &label]].concat()), "", "{kind:?}");
+            assert_eq!(docker_ok(&[kind, &["--quiet", "--filter", &label]].concat()), "", "{kind:?}");
         }
     })
     .await;
@@ -216,8 +210,8 @@ async fn up_changes_nothing_that_operations_did() {
         let nodes = ["k1", "s1r1", "s1r2"].map(|name| find(&topology, name));
         let [k1, first, second] = &nodes;
         let reboot = async || {
-            let running = docker(&["ps", "--quiet", "--filter", &format!("name={}-", cluster.network())]);
-            docker(&[&["stop"][..], &running.lines().collect::<Vec<_>>()].concat());
+            let running = docker_ok(&["ps", "--quiet", "--filter", &format!("name={}-", cluster.network())]);
+            docker_ok(&[&["stop"][..], &running.lines().collect::<Vec<_>>()].concat());
             let topology = cluster.up(shape, DEFAULT_VERSION).await.unwrap();
             topology.live().map(|n| (n.id.clone(), n.state)).collect::<Vec<_>>()
         };
@@ -231,7 +225,7 @@ async fn up_changes_nothing_that_operations_did() {
         Docker.terminate(permit(second)).await.unwrap();
         assert_eq!(reboot().await, [k1, first].map(|node| (node.id.clone(), on)));
         // Nor does it make a node again that was lost.
-        docker(&["rm", "--force", first.id.as_str()]);
+        docker_ok(&["rm", "--force", first.id.as_str()]);
         assert_eq!(reboot().await, [(k1.id.clone(), on)]);
 
         // Without its mark this is what a first run leaves that was cut short. There may be rows in it all the same.
@@ -249,11 +243,11 @@ async fn what_others_made_is_left_alone() {
     let cluster = LocalCluster::new("taken").unwrap().with_prefix(PREFIX).unwrap();
     cluster.down().await.unwrap();
     for (kind, name) in [("network", cluster.network()), ("volume", format!("{}-slots", cluster.network()))] {
-        docker(&[kind, "create", &name]);
+        docker_ok(&[kind, "create", &name]);
         let up = cluster.up(ONE, DEFAULT_VERSION).await;
         cluster.down().await.unwrap();
-        let still_there = docker(&[kind, "ls", "--quiet", "--filter", &format!("name={name}")]);
-        docker(&[kind, "rm", &name]);
+        let still_there = docker_ok(&[kind, "ls", "--quiet", "--filter", &format!("name={name}")]);
+        docker_ok(&[kind, "rm", &name]);
         assert_eq!(refused(up), "name-taken", "a {kind} of somebody else was used");
         assert!(!still_there.is_empty(), "the {kind} of somebody else is gone");
     }
@@ -348,18 +342,18 @@ async fn user_data_runs_once_as_root_and_its_failure_shows() {
         // The way keephouse-bootstrap tells, on EC2, that this very machine is set up.
         let set_up = "cd /var/lib; cmp keephouse/bootstrapped cloud/data/instance-id && cat keephouse/bootstrapped";
         assert_eq!(sh(&good, set_up).await, good.id.as_str());
-        docker(&["restart", good.id.as_str()]);
+        docker_ok(&["restart", good.id.as_str()]);
         Docker.wait_ready(&good.id, MINUTE).await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(sh(&good, "wc -l </root/ran").await, "1", "a reboot must not run the user data again");
         assert_eq!(sh(&good, "cloud-init status --wait").await, "status: done", "a reboot changes no result");
-        let inspected = docker(&["inspect", good.id.as_str()]);
+        let inspected = docker_ok(&["inspect", good.id.as_str()]);
         assert!(!inspected.contains(secret));
 
         // A machine that goes down in the middle does not begin again: nobody knows what a second run does.
         let slow = run("slow", "#!/bin/sh\necho run >>/root/ran\nsleep 5\necho end >>/root/ran\n".into()).await;
         sh(&slow, "until [ -s /root/ran ]; do sleep 0.1; done").await;
-        docker(&["restart", slow.id.as_str()]);
+        docker_ok(&["restart", slow.id.as_str()]);
         Docker.wait_ready(&slow.id, MINUTE).await.unwrap();
         let status = "cloud-init status --wait; cat /root/ran; tail -n 1 /var/log/cloud-init-output.log";
         let status = sh(&slow, status).await;
@@ -428,7 +422,7 @@ async fn a_node_is_a_machine_not_a_process() {
         // Only what is enabled comes back after a reboot. The data does in any case.
         for (verb, expected) in [("disable", "inactive"), ("enable", "active")] {
             sh(&node, &format!("systemctl {verb} clickhouse-server")).await;
-            docker(&["restart", node.id.as_str()]);
+            docker_ok(&["restart", node.id.as_str()]);
             Docker.wait_ready(&node.id, MINUTE).await.unwrap();
             let deadline = Instant::now() + Duration::from_secs(20);
             while active("clickhouse-server").await.1 != expected {
@@ -463,11 +457,11 @@ async fn terminate_needs_the_right_cluster_and_takes_the_disk() {
         // A container of somebody else is out of reach.
         let image = node.image.clone().unwrap();
         let name = format!("{PREFIX}stranger");
-        let stranger = NodeId::new(docker(&["create", "--name", &name, "--memory", "100m", &image]));
+        let stranger = NodeId::new(docker_ok(&["create", "--name", &name, "--memory", "100m", &image]));
         let as_node = Node { id: stranger.clone(), ..node.clone() };
         let not_ours = refused(Docker.terminate(permit(&as_node)).await);
         let still_there = container_exists(&stranger);
-        docker(&["rm", "--force", stranger.as_str()]);
+        docker_ok(&["rm", "--force", stranger.as_str()]);
         assert_eq!((not_ours.as_str(), still_there), ("not-a-local-node", true));
 
         assert_eq!(disks_of(&cluster).len(), 2);
@@ -560,9 +554,9 @@ async fn scripts_leak_nothing_and_end_in_time() {
             not_sent(Docker.put_file(node, "/root/ran", b"x", 0o600, "root:root").await, because);
         };
         anything(&Node { id: NodeId::new("0".repeat(64)), ..node.clone() }, "No such container").await;
-        docker(&["pause", node.id.as_str()]);
+        docker_ok(&["pause", node.id.as_str()]);
         anything(&node, "is paused").await;
-        docker(&["unpause", node.id.as_str()]);
+        docker_ok(&["unpause", node.id.as_str()]);
 
         // Nobody saw the end of this one, so it is not `NotSent`.
         let gone = tokio::spawn({
@@ -570,12 +564,12 @@ async fn scripts_leak_nothing_and_end_in_time() {
             async move { Docker.run(&node, &Script::new("gone", "touch /run/began; sleep 60")).await }
         });
         sh(&node, "until [ -e /run/began ]; do sleep 0.1; done; sed -i '2i sleep 5' /usr/local/bin/first-boot").await;
-        docker(&["kill", node.id.as_str()]);
+        docker_ok(&["kill", node.id.as_str()]);
         let gone = gone.await.unwrap();
         assert!(!matches!(gone, Ok(_) | Err(Error::NotSent { .. })), "{gone:?}");
         anything(&node, "is not running").await;
         // While it starts, a machine takes no commands. On EC2 that lasts a minute or more.
-        docker(&["start", node.id.as_str()]);
+        docker_ok(&["start", node.id.as_str()]);
         anything(&node, "the machine is still starting").await;
         Docker.wait_ready(&node.id, MINUTE).await.unwrap();
         sh(&node, "[ ! -e /root/ran ]").await;
@@ -621,7 +615,7 @@ async fn a_disk_moves_with_its_data() {
 
             // What `terminate` knows of the disk can be a moment old. It never removes one that moved on.
             let slot = "{{index .Config.Labels \"keephouse.local/slot\"}}";
-            let slot = docker(&["inspect", "--format", slot, old.id.as_str()]);
+            let slot = docker_ok(&["inspect", "--format", slot, old.id.as_str()]);
             let note = format!("echo '{disk} dies' >'nodes/{slot}/disk'");
             in_slots(&cluster, old.image.as_deref().unwrap(), &note);
             Docker.terminate(permit(&old)).await.unwrap();
@@ -682,7 +676,7 @@ async fn a_name_moves_to_another_node() {
             // Nor does it matter whether the node runs.
             Docker.stop(&old.id, MINUTE).await.unwrap();
             Docker.point_name("s1r1", &new.id).await.unwrap();
-            docker(&["start", old.id.as_str()]);
+            docker_ok(&["start", old.id.as_str()]);
             assert_eq!(leads_to(&keeper, "s1r1").await, address("new").await);
             for bad in ["", "a b", "--alias", "$(id)"] {
                 assert!(matches!(Docker.point_name(bad, &new.id).await, Err(Error::Config(_))), "{bad:?}");

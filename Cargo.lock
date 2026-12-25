@@ -1822,6 +1822,7 @@ dependencies = [
  "insta",
  "jiff",
  "keephouse-core",
+ "keephouse-testkit",
  "tempfile",
 ]
 
@@ -1978,6 +1979,7 @@ dependencies = [
  "keephouse-core",
  "keephouse-server",
  "keephouse-sql",
+ "keephouse-testkit",
  "secrecy",
  "serde",
  "serde_json",
@@ -2016,6 +2018,7 @@ dependencies = [
  "hex",
  "insta",
  "keephouse-core",
+ "keephouse-testkit",
  "proptest",
  "serde_json",
  "sha2",

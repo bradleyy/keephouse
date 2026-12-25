@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{ClusterName, Error, Node, NodeId, NodeState, Phase, Result, Role};
+use keephouse_core::{Error, Node, NodeId, Result, Role};
 use keephouse_server::{Credentials, DirectSql};
 use url::Url;
 
@@ -54,26 +54,7 @@ pub fn by_address(
 }
 
 pub(crate) fn node(name: &str, host: String) -> Node {
-    Node {
-        id: NodeId::new(name),
-        cluster: ClusterName::new(""),
-        name: name.to_owned(),
-        roles: [Role::Server].into(),
-        shard: None,
-        replica: None,
-        keeper_id: None,
-        host,
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
-    }
+    Node { roles: [Role::Server].into(), host, ..Node::new(name, "", name) }
 }
 
 /// One client for each server, because each may have a port of its own.

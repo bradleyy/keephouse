@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use common::{Crash, Scene, When, Wire, node};
 use futures_util::future::join_all;
-use keephouse_core::event::EventSink;
 use keephouse_core::plan::{Danger, OpCx};
 use keephouse_core::sql::{Query, Sql};
 use keephouse_migrate::catchup::CatchUp;
@@ -425,12 +424,6 @@ async fn die_in(name: &str, when: When) -> usize {
     died
 }
 
-struct Quiet;
-
-impl EventSink for Quiet {
-    fn emit(&self, _event: keephouse_core::event::Event) {}
-}
-
 /// `kh` repairs through the executor that all its operations share.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
@@ -451,7 +444,7 @@ async fn as_an_operation_of_kh() {
     assert_eq!(operation.plan.steps[0].danger(), Danger::Reversible);
     assert_eq!(operation.plan.steps[1].title(), "bring ch2:9000 up to date: kh_repair.mv");
     let sim = SimCluster::shape(1, 1).build();
-    let cx = OpCx { lease: operation.lease.clone(), events: Arc::new(Quiet), ..sim.op_cx() };
+    let cx = OpCx { lease: operation.lease.clone(), ..sim.op_cx() };
     operation.plan.execute(&cx).await.unwrap();
     operation.lease.release().await.unwrap();
     let now = catch_up.compare(&set).await.unwrap();
@@ -459,7 +452,7 @@ async fn as_an_operation_of_kh() {
     let status = scene.engine().await.status(&set).await.unwrap();
     assert_eq!(status.holder, None);
     let again = catch_up.clone().operation(set.clone(), &now);
-    let cx = OpCx { lease: again.lease.clone(), events: Arc::new(Quiet), ..sim.op_cx() };
+    let cx = OpCx { lease: again.lease.clone(), ..sim.op_cx() };
     again.plan.execute(&cx).await.unwrap();
     again.lease.release().await.unwrap();
     let found = catch_up.compare(&set).await.unwrap();

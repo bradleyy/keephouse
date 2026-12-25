@@ -6,7 +6,7 @@ use keephouse_bootstrap::{Disk, NodeSpec};
 use keephouse_core::cloud::LaunchRequest;
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::Query;
-use keephouse_core::{DiskKind, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags};
+use keephouse_core::{DiskKind, Node, NodeState, Refusal, Result, Role, Topology, tags};
 use serde::Deserialize;
 
 use crate::begin::OperationId;
@@ -157,24 +157,14 @@ pub(crate) fn forgotten(
     let roles = [server.as_ref().map(|_| Role::Server), keeper_id.map(|_| Role::Keeper)];
     let (shard, replica) = server.unzip();
     Node {
-        id: NodeId::new(format!("gone-{name}")),
-        cluster: topology.cluster.clone(),
-        name: name.to_owned(),
         roles: roles.into_iter().flatten().collect(),
         shard,
         replica,
         keeper_id,
         host: host.to_owned(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
         state: NodeState::Terminated,
-        launched_at: None,
         tags: BTreeMap::from([(tags::CLUSTER.to_owned(), topology.cluster.to_string())]),
+        ..Node::new(&format!("gone-{name}"), topology.cluster.as_str(), name)
     }
 }
 

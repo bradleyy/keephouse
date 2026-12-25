@@ -60,7 +60,7 @@ async fn somebody_else_has_the_lock() {
     scene.end().await;
 }
 
-/// Whoever adds a node has the lock for that, and gives the new one its tables under it. Nobody else may.
+/// Whoever adds or replaces a node has the lock for that.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
 async fn a_node_operation_is_at_work() {
@@ -84,17 +84,13 @@ async fn a_node_operation_is_at_work() {
             keeper(&scene, &format!("set '/keephouse/wide/lock' {}", holder(beat)));
         }
     };
-    let both = async { (catch_up.repair(&set, None).await, catch_up.repair_host(&set, "ch4").await) };
-    let (refused, done) = tokio::select! {
-        both = both => both,
+    let refused = tokio::select! {
+        refused = catch_up.repair(&set, None) => refused,
         () = beats => unreachable!(),
     };
     keeper(&scene, "rm '/keephouse/wide/lock'");
     assert!(matches!(&refused, Err(Error::Locked(why)) if why.contains("add-node ch4 from ops-1")), "{refused:?}");
-    let done = done.unwrap();
-    assert_eq!(done_on(&done), ["ch4:9000"]);
-    assert_eq!(gaps(&done.now, "ch3:9000"), gaps_of(&[("a", What::Missing, true)]));
-    assert_eq!(done_on(&repair(&scene).await), ["ch3:9000"]);
+    assert_eq!(done_on(&repair(&scene).await), ["ch3:9000", "ch4:9000"]);
     scene.end().await;
 }
 

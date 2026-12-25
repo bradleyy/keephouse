@@ -1,18 +1,15 @@
-//! A real ClickHouse server in a container, and a [`NodeExec`] that runs scripts in it.
+//! A real ClickHouse server in a container.
 #![allow(dead_code, clippy::unwrap_used, reason = "shared by several test binaries")]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use keephouse_core::exec::{NodeExec, Output, Script};
 use keephouse_core::sql::{Query, Sql};
-use keephouse_core::{ClusterName, Error, Node, NodeId, NodeState, Phase, Result, Role};
+use keephouse_core::{Node, Result, Role};
 use keephouse_server::{Credentials, DirectSql, ExecSql};
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
+use keephouse_testkit::docker::{Cleanup, DockerExec, docker, docker_ok, put};
 
 /// The oldest supported version, the next one with long support, and the newest. ClickHouse's plain 26.12
 /// image has no shell.
@@ -97,88 +94,34 @@ const PATIENT: &str = r#"<clickhouse><auxiliary_zookeepers><second replace="1">
   <session_timeout_ms>900000</session_timeout_ms>
 </second></auxiliary_zookeepers></clickhouse>"#;
 
-pub async fn docker(args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let input = input.to_vec();
-    let write = tokio::spawn(async move {
-        // The command may end without reading everything.
-        let _ = stdin.write_all(&input).await;
-    });
-    let output = child.wait_with_output().await.unwrap();
-    write.await.unwrap();
-    Output {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        truncated: false,
-    }
-}
-
-async fn docker_ok(args: &[&str], input: &[u8]) -> String {
-    let output = docker(args, input).await;
-    assert!(output.success(), "docker {args:?}: {}", output.stderr);
-    output.stdout.trim().to_owned()
-}
-
 pub fn node(id: &str, host: &str) -> Node {
     Node {
-        id: NodeId::new(id),
-        cluster: ClusterName::new("test"),
-        name: "ch1".into(),
-        roles: BTreeSet::from([Role::Server]),
+        roles: [Role::Server].into(),
         shard: Some("01".into()),
         replica: Some("r1".into()),
-        keeper_id: None,
         host: host.into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
+        ..Node::new(id, "test", "ch1")
     }
 }
 
-/// Runs scripts in the container, and remembers them and what they printed, as SSM does.
+/// Remembers the scripts and what they printed, as SSM does.
 #[derive(Default)]
-pub struct DockerExec {
+pub struct History {
     pub scripts: Mutex<Vec<Script>>,
     pub outputs: Mutex<Vec<Output>>,
 }
 
 #[async_trait]
-impl NodeExec for DockerExec {
+impl NodeExec for History {
     async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
         self.scripts.lock().unwrap().push(script.clone());
-        let args = ["exec", "-i", node.id.as_str(), "bash"];
-        let output = tokio::time::timeout(script.timeout, docker(&args, script.body.as_bytes()))
-            .await
-            .map_err(|_| Error::Timeout { what: script.label.clone(), after: script.timeout })?;
+        let output = DockerExec.run(node, script).await?;
         self.outputs.lock().unwrap().push(output.clone());
         Ok(output)
     }
 
     async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
-        let write = format!(
-            "umask 077; cat > {path}.new && chmod {mode:o} {path}.new && chown {owner} {path}.new && mv {path}.new {path}"
-        );
-        let output = docker(&["exec", "-i", node.id.as_str(), "sh", "-c", &write], contents).await;
-        if output.success() {
-            return Ok(());
-        }
-        Err(Error::Exec { node: node.name.clone(), status: output.status.to_string(), stderr: output.stderr })
+        DockerExec.put_file(node, path, contents, mode, owner).await
     }
 }
 
@@ -188,13 +131,15 @@ pub struct Server {
     pub http_port: u16,
     pub https_port: u16,
     pub ca: Vec<u8>,
+    _cleanup: Cleanup,
 }
 
 impl Server {
     /// Start a server with a user `ops` that has [`PASSWORD`] and may do anything.
     pub async fn start(image: &'static str) -> Self {
         let name = format!("kh-test-server-{}", uuid::Uuid::new_v4().simple());
-        let mut server = Self { node: node(&name, "127.0.0.1"), image, http_port: 0, https_port: 0, ca: vec![] };
+        let (node, _cleanup) = (node(&name, "127.0.0.1"), Cleanup::of(&name));
+        let mut server = Self { node, image, http_port: 0, https_port: 0, ca: vec![], _cleanup };
         let create = [
             "create",
             "--name",
@@ -215,14 +160,10 @@ impl Server {
             "-c",
             START,
         ];
-        docker_ok(&create, b"").await;
-        let file = std::env::temp_dir().join(format!("{name}.xml"));
-        for (text, path) in [(CONFIG, "/etc/clickhouse-server/config.d/test.xml"), (KEEPER, "/etc/keeper.xml")] {
-            std::fs::write(&file, text).unwrap();
-            docker_ok(&["cp", file.to_str().unwrap(), &format!("{name}:{path}")], b"").await;
-        }
-        std::fs::remove_file(file).unwrap();
-        docker_ok(&["start", &name], b"").await;
+        docker_ok(&create).await;
+        put(&name, "/etc/clickhouse-server/config.d/test.xml", CONFIG).await;
+        put(&name, "/etc/keeper.xml", KEEPER).await;
+        docker_ok(&["start", &name]).await;
         server.wait("SELECT * FROM system.zookeeper WHERE path = '/'").await;
         server.ca = server.shell("cat /tls/ca.crt").await.into_bytes();
         let sql = server.default_user();
@@ -250,7 +191,7 @@ impl Server {
     }
 
     async fn restart(&mut self) {
-        docker_ok(&["restart", self.node.id.as_str()], b"").await;
+        docker_ok(&["restart", self.node.id.as_str()]).await;
         self.wait("SELECT 1").await;
     }
 
@@ -260,7 +201,7 @@ impl Server {
 
     async fn wait(&mut self, until: &str) {
         let port = async |inner: &str| -> u16 {
-            let text = docker_ok(&["port", self.node.id.as_str(), inner], b"").await;
+            let text = docker_ok(&["port", self.node.id.as_str(), inner]).await;
             text.rsplit(':').next().unwrap().parse().unwrap()
         };
         (self.http_port, self.https_port) = (port("8123").await, port("8443").await);
@@ -275,7 +216,7 @@ impl Server {
     }
 
     pub async fn shell(&self, script: &str) -> String {
-        docker_ok(&["exec", "-i", self.node.id.as_str(), "sh", "-c", script], b"").await
+        docker_ok(&["exec", "-i", self.node.id.as_str(), "sh", "-c", script]).await
     }
 
     pub fn default_user(&self) -> DirectSql {
@@ -291,7 +232,7 @@ impl Server {
         vec![
             ("http", Box::new(DirectSql::plain(self.http_port, login.clone()).unwrap())),
             ("https", Box::new(DirectSql::tls(self.https_port, Some(&self.ca), login.clone()).unwrap())),
-            ("exec", Box::new(ExecSql::new(Arc::new(DockerExec::default()), login.clone()))),
+            ("exec", Box::new(ExecSql::new(Arc::new(DockerExec), login.clone()))),
         ]
     }
 }
@@ -313,10 +254,4 @@ pub async fn soon<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     panic!("never saw {what}");
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", self.node.id.as_str()]).output();
-    }
 }

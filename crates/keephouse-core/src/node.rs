@@ -120,6 +120,31 @@ pub struct Node {
 }
 
 impl Node {
+    /// A running node of which nothing else is known. Its host is its name.
+    #[must_use]
+    pub fn new(id: &str, cluster: &str, name: &str) -> Self {
+        Self {
+            id: NodeId::new(id),
+            cluster: ClusterName::new(cluster),
+            name: name.to_owned(),
+            roles: BTreeSet::new(),
+            shard: None,
+            replica: None,
+            keeper_id: None,
+            host: name.to_owned(),
+            address: None,
+            phase: Phase::Active,
+            operation: None,
+            data_disks: None,
+            zone: None,
+            machine_type: None,
+            image: None,
+            state: NodeState::Running,
+            launched_at: None,
+            tags: BTreeMap::new(),
+        }
+    }
+
     #[must_use]
     pub fn has_role(&self, role: Role) -> bool {
         self.roles.contains(&role)

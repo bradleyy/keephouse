@@ -7,7 +7,7 @@ mod common;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use common::docker::{Container, Network, docker, server_image as image, turn, wait};
+use common::docker::{Container, Network, docker_ok, server_image as image, turn, wait};
 use common::{member, new_nodes, server, spec};
 use keephouse_bootstrap::{
     ADMIN_HTTP_PORT, Layout, NodeFile, NodeSpec, OLD_JOINS, ServerSpec, compatibility_pin, keeper_compatibility_pin,
@@ -222,7 +222,7 @@ fn ports(cluster: &Cluster) {
         assert_eq!(connects(stranger, "ch1", port), open, "port {port} of ch1 from another machine");
     }
     assert!(connects(stranger, "ch2", 9363), "metrics were asked for on ch2");
-    let ping = |port: u16| ch1.run(&format!("wget -qO- http://127.0.0.1:{port}/ping"), "").stdout == b"Ok.\n";
+    let ping = |port: u16| ch1.run(&format!("wget -qO- http://127.0.0.1:{port}/ping"), "").stdout == "Ok.\n";
 
     // A drained node: clients are out, keephouse is not.
     let drained = || !connects(stranger, "ch1", 8123) && !connects(stranger, "ch1", 9000);
@@ -311,7 +311,7 @@ fn secrets_stay_out_of_sight(cluster: &Cluster) {
         "grep -rlE 'interserver-.*-secret|cluster-.*-secret' /var/lib/clickhouse/preprocessed_configs /var/log/clickhouse-server",
         "",
     );
-    assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+    assert_eq!(found.stdout, "");
     let used = cluster.ch1.sh("ls /var/lib/clickhouse/preprocessed_configs");
     assert!(used.contains("config.xml"), "looked in the wrong place: {used}");
 }
@@ -337,7 +337,7 @@ fn pinned_keeper(cluster: &Cluster) {
     let [k1, k2] = &cluster.keepers;
     let pin = keeper_compatibility_pin();
     k1.put(&pin);
-    let restart = || docker(["restart", "-t", "30", &k1.name]);
+    let restart = || docker_ok(&["restart", "-t", "30", &k1.name]);
     if cluster.ask("SELECT version()").starts_with("26.3.") {
         // The version that needs others to have the pin does not start with it, as documented.
         restart();
@@ -383,11 +383,11 @@ fn no_complaints(cluster: &Cluster) {
 /// The price of users in Keeper, and the choice that avoids it. Both are documented, so both are tested.
 fn without_keeper(cluster: &Cluster, version: &str) {
     for keeper in &cluster.keepers {
-        docker(["stop", "-t", "5", &keeper.name]);
+        docker_ok(&["stop", "-t", "5", &keeper.name]);
     }
     assert_eq!(cluster.ask("SELECT count() FROM default.r"), "1000", "a running server carries on");
 
-    docker(["restart", "-t", "150", &cluster.ch1.name]);
+    docker_ok(&["restart", "-t", "150", &cluster.ch1.name]);
     wait("the server to give up without Keeper", START, || {
         assert!(cluster.ch1.sql("SELECT 1").is_err(), "it started without Keeper");
         !cluster.ch1.is_running()

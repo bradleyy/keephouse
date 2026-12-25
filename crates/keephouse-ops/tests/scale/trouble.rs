@@ -1,7 +1,7 @@
 //! What goes wrong around an operation: machines that are destroyed by hand, statements in the queue, and
 //! what somebody made on one server only.
 
-use std::process::Command;
+use keephouse_testkit::docker::blocking;
 
 use super::*;
 use crate::common::in_node;
@@ -372,8 +372,8 @@ impl EventSink for StartsAgain {
             ask() { curl -sS --fail-with-body http://127.0.0.1:8124/ --data-binary \"$1\"; }
             until ask 'SYSTEM STOP REPLICATED SENDS app.events' && ask \"INSERT INTO app.events VALUES (100, 'late')\"
             do sleep 0.3; done; echo written";
-        let done = Command::new("docker").args(in_node(self.0.as_str(), &["bash", "-c", script])).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&done.stdout).lines().last(), Some("written"), "{done:?}");
+        let done = blocking::docker(&in_node(self.0.as_str(), &["bash", "-c", script]), "");
+        assert_eq!(done.stdout.lines().last(), Some("written"), "{done:?}");
     }
 }
 

@@ -9,16 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use futures_util::future::join_all;
+use keephouse_core::Node;
 use keephouse_core::error::{Error, Result};
-use keephouse_core::exec::{NodeExec, Output, Script};
 use keephouse_core::keeper::{Keeper, Member, MemberRole, MemberStatus, Versioned};
 use keephouse_core::lease::{Holder, KeeperLease, Lease};
 use keephouse_core::plan::StopFlag;
-use keephouse_core::{Node, NodeId};
 use keephouse_keeper::{KeeperClient, KeeperError, caught_up, observe, wait_caught_up};
-use keephouse_testkit::{SimCluster, contract};
+use keephouse_testkit::contract;
+use keephouse_testkit::docker::{self, DockerExec, blocking, docker_fed, docker_ok};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -65,48 +64,6 @@ on_every_version! {
     the_script_runs_on_amazon_linux
 }
 
-async fn docker(args: &[&str], stdin: &str) -> std::process::Output {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
-    child.wait_with_output().await.unwrap()
-}
-
-async fn docker_ok(args: &[&str]) -> String {
-    let done = docker(args, "").await;
-    assert!(done.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&done.stderr));
-    String::from_utf8(done.stdout).unwrap()
-}
-
-/// Runs scripts in the container that a node's id names.
-struct DockerExec;
-
-#[async_trait]
-impl NodeExec for DockerExec {
-    async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
-        let args = ["exec", node.id.as_str(), "bash", "-c", &script.body];
-        let done = tokio::time::timeout(script.timeout, docker(&args, ""))
-            .await
-            .map_err(|_| Error::Timeout { what: script.label.clone(), after: script.timeout })?;
-        let stderr = String::from_utf8_lossy(&done.stderr).into_owned();
-        if stderr.contains("Error response from daemon") {
-            return Err(Error::Exec { node: node.name.clone(), status: "no container".into(), stderr });
-        }
-        let stdout = String::from_utf8(done.stdout).unwrap();
-        Ok(Output { status: done.status.code().unwrap(), stdout, stderr, truncated: false })
-    }
-
-    async fn put_file(&self, _: &Node, _: &str, _: &[u8], _: u32, _: &str) -> Result<()> {
-        unreachable!()
-    }
-}
-
 /// Containers on a network of their own. All of it goes at the end, also when the test fails.
 struct Lab {
     prefix: String,
@@ -128,14 +85,7 @@ impl Lab {
 
     fn node(&self, id: u32) -> Node {
         let name = format!("k{id}");
-        let sim = SimCluster::shape(1, 1).build();
-        Node {
-            id: NodeId::new(format!("{}{name}", self.prefix)),
-            keeper_id: Some(id),
-            host: name.clone(),
-            name,
-            ..sim.node("s1r1")
-        }
+        Node { keeper_id: Some(id), ..Node::new(&format!("{}{name}", self.prefix), "test", &name) }
     }
 
     /// Create a node with these files. It is not started.
@@ -183,8 +133,8 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         let run = |args: &[&str]| {
-            let done = std::process::Command::new("docker").args(args).output().unwrap();
-            format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr))
+            let done = blocking::docker(args, "");
+            done.stdout + &done.stderr
         };
         let names = run(&["ps", "-a", "--filter", &format!("name=^/{}", self.prefix), "--format", "{{.Names}}"]);
         let names: Vec<&str> = names.split_whitespace().collect();
@@ -198,10 +148,7 @@ impl Drop for Lab {
 }
 
 async fn put(node: &Node, path: &str, text: &str) {
-    let local = format!("{}/{}{}", env!("CARGO_TARGET_TMPDIR"), node.id, path.replace('/', "_"));
-    std::fs::write(&local, text).unwrap();
-    docker_ok(&["cp", "-q", &local, &format!("{}:{path}", node.id)]).await;
-    std::fs::remove_file(&local).unwrap();
+    docker::put(node.id.as_str(), path, text).await;
 }
 
 const CONFIG: &str = "/etc/clickhouse-keeper/keeper_config.xml";
@@ -510,8 +457,7 @@ const NODES: &str = "KH_TEST_LEASE_NODES";
 /// One `kh` run in a process of its own: take the lock, then keep it until the process is killed.
 async fn hold_the_lock(run: String) {
     let ids = std::env::var(NODES).unwrap();
-    let sim = SimCluster::shape(1, 1).build();
-    let nodes = ids.split(',').map(|id| Node { id: NodeId::new(id), name: id.into(), ..sim.node("s1r1") }).collect();
+    let nodes = ids.split(',').map(|id| Node::new(id, "test", id)).collect();
     let holder = Holder {
         run: run.clone(),
         operation: format!("run {run}"),
@@ -1301,8 +1247,7 @@ async fn the_script_runs_on_amazon_linux(version: &str) {
         "FROM amazonlinux:2023\nCOPY --from=clickhouse/clickhouse-server:{version} /usr/bin/clickhouse /usr/bin/\n\
          RUN mkdir -p /etc/clickhouse-keeper/keeper_config.d /var/lib/clickhouse\n"
     );
-    let built = docker(&["build", "-q", "-t", &image, "-"], &recipe).await;
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    docker_fed(&["build", "-q", "-t", &image, "-"], &recipe).await;
     let lab = Lab::new(&format!("amazon-{version}"), &image).await;
     let (keeper, node) = (&*lab.keeper, lab.node(1));
     let site = "<clickhouse><keeper_server><tcp_port>9333</tcp_port></keeper_server></clickhouse>";

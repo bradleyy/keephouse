@@ -4,7 +4,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::process::{Output as Finished, Stdio};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,10 +13,9 @@ use keephouse_core::lease::lock_path;
 use keephouse_core::sql::{Query, Rows, Sql};
 use keephouse_core::{Node, tags};
 use keephouse_server::system;
+use keephouse_testkit::docker::{Cleanup, docker, docker_ok, put};
 use keephouse_testkit::{SimCluster, VERSION, contract};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 /// Keeper is a process of its own in the same container, so that a test can stop it.
 const KEEPER: &str = r"<clickhouse>
@@ -45,52 +43,29 @@ const SERVER: &str = r#"<clickhouse>
     <max_server_memory_usage>1000000000</max_server_memory_usage>
 </clickhouse>"#;
 
-async fn docker(args: &[&str], stdin: &[u8]) -> Finished {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    // A command that does not read its input closes the pipe early. That is fine.
-    let feed = async {
-        let _ = pipe.write_all(stdin).await;
-        drop(pipe);
-    };
-    tokio::join!(feed, child.wait_with_output()).1.unwrap()
+/// One ClickHouse server.
+struct Container {
+    node: Node,
+    /// A call may take this long even when its own timeout is shorter: a busy Docker stalls now and then.
+    patience: Duration,
+    _cleanup: Cleanup,
 }
-
-async fn docker_ok(args: &[&str]) -> String {
-    let done = docker(args, b"").await;
-    assert!(done.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&done.stderr));
-    String::from_utf8(done.stdout).unwrap().trim().to_owned()
-}
-
-/// One ClickHouse server, removed at the end also when the test fails. A call may take the given time
-/// even when its own timeout is shorter: a busy Docker stalls now and then.
-struct Container(Node, Duration);
 
 impl Container {
     async fn start(what: &str) -> Self {
         let name = format!("kh-test-testkit-{what}-{}", std::process::id());
         let image = format!("clickhouse/clickhouse-server:{VERSION}");
+        let _cleanup = Cleanup::of(&name);
         docker_ok(&["create", "--name", &name, "--memory=1500m", "--cpus=2", &image]).await;
         let node = Node { name: "s1r1".into(), id: keephouse_core::NodeId::new(&name), ..sim().node("s1r1") };
-        let container = Self(node, Duration::from_secs(180));
-        for (config, path) in [(SERVER, "/etc/clickhouse-server/config.d/testkit.xml"), (KEEPER, "/etc/keeper.xml")] {
-            let local = format!("{}/{name}.xml", env!("CARGO_TARGET_TMPDIR"));
-            std::fs::write(&local, config).unwrap();
-            docker_ok(&["cp", "-q", &local, &format!("{name}:{path}")]).await;
-            std::fs::remove_file(&local).unwrap();
-        }
+        let container = Self { node, patience: Duration::from_secs(180), _cleanup };
+        put(&name, "/etc/clickhouse-server/config.d/testkit.xml", SERVER).await;
+        put(&name, "/etc/keeper.xml", KEEPER).await;
         docker_ok(&["start", &name]).await;
         docker_ok(&["exec", "-d", &name, "clickhouse-keeper", "--config-file=/etc/keeper.xml"]).await;
         let up = Query::new("SELECT count() FROM system.zookeeper WHERE path = '/'");
         for _ in 0..240 {
-            if container.query(&container.0, &up).await.is_ok() {
+            if container.query(&container.node, &up).await.is_ok() {
                 return container;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -112,14 +87,15 @@ impl Container {
             args.push("--readonly=2".into());
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let done = tokio::time::timeout(query.timeout.max(self.1), docker(&args, query.sql.as_bytes())).await.map_err(
-            |_| Error::Timeout {
-                what: if query.secret { "a secret statement".into() } else { query.sql.clone() },
-                after: query.timeout,
-            },
-        )?;
-        if !done.status.success() {
-            let mut message = String::from_utf8_lossy(&done.stderr).into_owned();
+        let done =
+            tokio::time::timeout(query.timeout.max(self.patience), docker(&args, &query.sql)).await.map_err(|_| {
+                Error::Timeout {
+                    what: if query.secret { "a secret statement".into() } else { query.sql.clone() },
+                    after: query.timeout,
+                }
+            })?;
+        if !done.success() {
+            let mut message = done.stderr;
             let code = message.split_once("Code: ").and_then(|(_, rest)| rest.split('.').next()?.parse().ok());
             if query.secret {
                 message = "the statement is secret".into();
@@ -129,15 +105,9 @@ impl Container {
         if done.stdout.is_empty() {
             return Ok(Rows::default());
         }
-        let mut body: Value = serde_json::from_slice(&done.stdout).unwrap();
+        let mut body: Value = serde_json::from_str(&done.stdout).unwrap();
         let columns = body["meta"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().into()).collect();
         Ok(Rows { columns, rows: serde_json::from_value(body["data"].take()).unwrap() })
-    }
-}
-
-impl Drop for Container {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", self.0.id.as_str()]).output();
     }
 }
 
@@ -170,8 +140,8 @@ fn sim() -> SimCluster {
 #[ignore = "needs Docker"]
 async fn a_real_server_keeps_the_sql_contract() {
     let mut real = Container::start("sql").await;
-    real.1 = Duration::ZERO;
-    contract::sql::all(&real, &real.0).await;
+    real.patience = Duration::ZERO;
+    contract::sql::all(&real, &real.node).await;
 }
 
 /// Sends the same statements to both, and collects where the answers differ.
@@ -201,26 +171,26 @@ impl Both {
 
     async fn query(&mut self, query: Query) {
         let sim = self.sim.query(&self.sim.node("s1r1"), &query).await;
-        let real = self.real.query(&self.real.0, &query).await;
+        let real = self.real.query(&self.real.node, &query).await;
         self.compare(&query.sql, sim, real);
     }
 
     async fn execute(&mut self, sql: &str) {
         let query = Query::new(sql);
         let sim = self.sim.execute(&self.sim.node("s1r1"), &query).await.map(|()| Rows::default());
-        let real = self.real.execute(&self.real.0, &query).await.map(|()| Rows::default());
+        let real = self.real.execute(&self.real.node, &query).await.map(|()| Rows::default());
         self.compare(sql, sim, real);
     }
 
     async fn only_real(&self, sql: &str) {
-        self.real.execute(&self.real.0, &Query::new(sql)).await.unwrap();
+        self.real.execute(&self.real.node, &Query::new(sql)).await.unwrap();
     }
 
     /// The project's own queries, read into its own structs.
     async fn compare_typed(&mut self) {
         self.sim.clear_journal();
         let mut seen = Vec::new();
-        for (sql, node) in [(&self.sim as &dyn Sql, self.sim.node("s1r1")), (&self.real, self.real.0.clone())] {
+        for (sql, node) in [(&self.sim as &dyn Sql, self.sim.node("s1r1")), (&self.real, self.real.node.clone())] {
             let mut replicas = system::replicas(sql, &node).await.unwrap();
             for replica in &mut replicas {
                 replica.last_queue_update_exception.clear();
@@ -251,7 +221,7 @@ impl Both {
         for call in self.sim.journal().0 {
             let query = Query::new(&call.text);
             let sim = self.sim.query(&self.sim.node("s1r1"), &query).await;
-            let real = self.real.query(&self.real.0, &query).await;
+            let real = self.real.query(&self.real.node, &query).await;
             let columns = |rows: Rows| Rows { rows: vec![], ..rows };
             self.compare(&call.text, sim.map(columns), real.map(columns));
         }
@@ -275,7 +245,7 @@ async fn the_lock_shows_like_on_a_real_server() {
 
     let lock = lock_path("sim");
     both.sim.create(&both.sim.node("s1r1"), &lock, "held").await.unwrap();
-    let name = both.real.0.id.to_string();
+    let name = both.real.node.id.to_string();
     for path in ["/keephouse", "/keephouse/sim", &lock] {
         let create = format!("create '{path}' 'held'");
         let client = ["clickhouse-keeper-client", "-h", "localhost", "-p", "9181", "-q", &create];
@@ -286,7 +256,7 @@ async fn the_lock_shows_like_on_a_real_server() {
     docker_ok(&["exec", &name, "pkill", "-9", "-f", "keeper.xml"]).await;
     both.sim.with(|s| s.machine_mut("s1r1").services.insert("clickhouse-keeper".into(), false));
     // Both take more than two minutes to say so. The usual timeout is over long before, so it must count here.
-    both.real.1 = Duration::ZERO;
+    both.real.patience = Duration::ZERO;
     both.query(read.clone()).await;
     both.query(read.with_timeout(Duration::from_secs(300))).await;
     both.assert_same();
