@@ -5,7 +5,6 @@
 //! replica set of their own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -14,7 +13,7 @@ use keephouse_core::sql::{Query, Sql, ident, literal};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Moment, Node, Result};
 use keephouse_server::system;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 use tokio::try_join;
 
@@ -34,8 +33,7 @@ type Name = (String, String);
 /// How many parts each table has lost for good, by `database.table`.
 pub type LostParts = BTreeMap<String, u64>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completeness {
     Complete,
     Incomplete {
@@ -47,18 +45,16 @@ pub enum Completeness {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableProof {
     /// `database.table`.
     pub table: String,
-    #[serde(flatten)]
     pub state: Completeness,
 }
 
 /// What a replica was found to have, table by table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proof {
-    pub node: String,
     /// Why the question could not be answered at all, or not for every table.
     pub unknown: Vec<String>,
     pub tables: Vec<TableProof>,
@@ -69,27 +65,6 @@ impl Proof {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.unknown.is_empty() && self.tables.iter().all(|table| table.state == Completeness::Complete)
-    }
-}
-
-impl fmt::Display for Proof {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_complete() {
-            return writeln!(f, "{} is complete: {} replicated tables checked.", self.node, self.tables.len());
-        }
-        writeln!(f, "{} is not known to be complete.", self.node)?;
-        for reason in &self.unknown {
-            writeln!(f, "Unknown: {reason}")?;
-        }
-        for table in &self.tables {
-            let (state, reasons) = match &table.state {
-                Completeness::Complete => continue,
-                Completeness::Incomplete { reasons } => ("Incomplete", reasons),
-                Completeness::Unknown { reasons } => ("Unknown", reasons),
-            };
-            writeln!(f, "{state}: {}: {}", table.table, reasons.join("; "))?;
-        }
-        Ok(())
     }
 }
 
@@ -148,7 +123,7 @@ pub async fn prove_complete(
     patience: Duration,
 ) -> Proof {
     let sql: &dyn Sql = &Ours(sql);
-    let mut proof = Proof { node: node.name.clone(), unknown: Vec::new(), tables: Vec::new() };
+    let mut proof = Proof { unknown: Vec::new(), tables: Vec::new() };
     let mut seen = Vec::new();
     for answer in join_all(std::iter::once(node).chain(peers).map(|node| Seen::read(sql, node))).await {
         match answer {
@@ -933,14 +908,14 @@ mod tests {
         let lost = LostParts::from([("db.t".to_owned(), 3)]);
         let prove = async |odd| prove_complete(&Two(odd), &here, &there, &lost, Duration::ZERO).await;
         let healthy = prove(None).await;
-        assert!(healthy.is_complete() && healthy.tables.len() == 1, "{healthy}");
+        assert!(healthy.is_complete() && healthy.tables.len() == 1, "{healthy:?}");
         let refused = json!([{"result": 0}]);
         for (odd, expected) in [
             (("ch1", "CHECK GRANT", refused.clone()), "may not see every table on ch1"),
             (("ch2", "CHECK GRANT", refused.clone()), "may not see every table on ch2"),
         ] {
             let proof = prove(Some(odd)).await;
-            assert!(!proof.is_complete() && proof.to_string().contains(expected), "{proof}");
+            assert!(!proof.is_complete() && format!("{proof:?}").contains(expected), "{proof:?}");
         }
 
         let look = async |odd| observe_removal(&Two(odd), &here, &there).await.unwrap();

@@ -11,7 +11,8 @@ use keephouse_core::guard::{MAX_LOG_BEHIND, RemovalObservation, RemovalPolicy, p
 use keephouse_core::sql::{Query, Sql as _};
 use keephouse_core::{ClusterName, Node};
 use keephouse_schema::{
-    Completeness, Inventory, LostParts, Removal, Secrets, TableProof, lost_parts, observe_removal, prove_complete,
+    Completeness, Inventory, LostParts, Proof, Removal, Secrets, TableProof, lost_parts, observe_removal,
+    prove_complete,
 };
 
 const CREATE: &str = "CREATE DATABASE db ON CLUSTER main;
@@ -65,7 +66,7 @@ async fn missing_data_is_found(images: [&'static str; 2]) {
         .await;
     cluster.until(&second, "SELECT max(length(parts_to_merge)) FROM system.replication_queue", "3").await;
     let proof = prove(Duration::ZERO).await;
-    assert!(proof.is_complete() && proof.tables.len() == 2, "{proof}");
+    assert!(proof.is_complete() && proof.tables.len() == 2, "{proof:?}");
     let seen = removal().await;
     assert_eq!((seen.parts_only_here, &seen.unreplicated_tables), (Some(0), &vec![]), "{seen:?}");
     assert_eq!(refusals(&first, seen), [""; 0]);
@@ -83,7 +84,7 @@ async fn missing_data_is_found(images: [&'static str; 2]) {
         )
         .map(|table| table.table.as_str())
         .collect();
-    assert_eq!(incomplete, ["db.t"], "{proof}");
+    assert_eq!(incomplete, ["db.t"], "{proof:?}");
     let seen = removal().await;
     assert_eq!(seen.parts_only_here, Some(1));
     assert!(refusals(&first, seen).contains(&"parts-only-here".to_owned()));
@@ -95,17 +96,17 @@ async fn missing_data_is_found(images: [&'static str; 2]) {
         cluster.run(&second, "SYSTEM START FETCHES db.t").await;
     };
     let (proof, ()) = tokio::join!(prove(Duration::from_secs(60)), arrive);
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
 
     // A mutation the second has not heard of. It has the same blocks, with the old rows in them.
     cluster.run(&second, "SYSTEM STOP PULLING REPLICATION LOG db.t").await;
     cluster.run(&first, "ALTER TABLE db.t DELETE WHERE id = 2 SETTINGS mutations_sync = 1").await;
     let proof = prove(Duration::ZERO).await;
-    assert!(!proof.is_complete(), "{proof}");
+    assert!(!proof.is_complete(), "{proof:?}");
     assert!(removal().await.parts_only_here > Some(0));
     cluster.run(&second, "SYSTEM START PULLING REPLICATION LOG db.t").await;
     let proof = prove(Duration::from_secs(60)).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
 
     // Rows that are nowhere else, in every place they can hide. Each replica detaches the parts that it has at
     // that moment, so both must have done their merges.
@@ -214,11 +215,11 @@ async fn missing_data_is_found(images: [&'static str; 2]) {
     let stopped = std::time::Instant::now();
     loop {
         let proof = prove(Duration::ZERO).await;
-        assert!(!proof.is_complete(), "{proof}");
+        assert!(!proof.is_complete(), "{proof:?}");
         if !proof.tables.is_empty() && proof.tables.iter().any(unknown) {
             break;
         }
-        assert!(stopped.elapsed() < Duration::from_secs(90), "{proof}");
+        assert!(stopped.elapsed() < Duration::from_secs(90), "{proof:?}");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let seen = observe_removal(&cluster, &first, from_ref(&second)).await;
@@ -295,7 +296,7 @@ async fn what_only_a_dead_replica_has_is_found(images: [&'static str; 2]) {
     };
     // A peer that cannot be asked leaves the answer open.
     let proof = prove(&[second.clone(), dead.clone()], &lost_before).await;
-    assert!(!proof.is_complete() && proof.unknown.len() == 1, "{proof}");
+    assert!(!proof.is_complete() && proof.unknown.len() == 1, "{proof:?}");
 
     // Once Keeper forgets the replica, its parts are lost, and the others look healthy again.
     cluster.run(&second, "SYSTEM DROP REPLICA 'r1' FROM DATABASE db").await;
@@ -317,10 +318,10 @@ async fn what_only_a_dead_replica_has_is_found(images: [&'static str; 2]) {
     }
     let proof = prove(from_ref(&second), &lost_before).await;
     let lost = Completeness::Incomplete { reasons: vec!["3 of its parts are lost for good".into()] };
-    assert!(proof.tables.iter().any(|table| table.table == "db.t" && table.state == lost), "{proof}");
+    assert!(proof.tables.iter().any(|table| table.table == "db.t" && table.state == lost), "{proof:?}");
     let lost_now = lost_parts(&cluster, &second).await.unwrap();
     let proof = prove(from_ref(&second), &lost_now).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
 }
 
 /// The delay of a replica that waits for a part nobody has any more grows for ever.
@@ -398,11 +399,11 @@ async fn a_node_that_is_starting_is_not_judged(images: [&'static str; 2]) {
         prove_complete(cluster, &second, from_ref(&first), &LostParts::new(), Duration::ZERO).await
     };
     let proof = ask(&cluster).await;
-    assert!(!proof.is_complete() && !proof.unknown.is_empty() && proof.tables.is_empty(), "{proof}");
+    assert!(!proof.is_complete() && !proof.unknown.is_empty() && proof.tables.is_empty(), "{proof:?}");
     cluster.restart(&second.name).await;
     cluster.execute(&second, &Query::new("SYSTEM SYNC REPLICA db.quiet")).await.unwrap();
     let proof = ask(&cluster).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
 }
 
 /// More tables than one query asks about, and more parts than one request can name.
@@ -429,19 +430,23 @@ async fn many_tables_and_many_parts_are_all_compared(images: [&'static str; 2]) 
     let prove = async |patience| prove_complete(&cluster, &second, from_ref(&first), &LostParts::new(), patience).await;
     let proof = prove(Duration::ZERO).await;
     let incomplete = |table: &TableProof| matches!(table.state, Completeness::Incomplete { .. });
-    assert_eq!(proof.tables.iter().filter(|table| incomplete(table)).count(), TABLES + 1, "{proof}");
-    assert!(proof.to_string().contains("db.parts: 70 parts that its peers have are not here yet"), "{proof}");
+    assert_eq!(proof.tables.iter().filter(|table| incomplete(table)).count(), TABLES + 1, "{proof:?}");
+    let lacks_parts = |proof: &Proof| {
+        let state = proof.tables.iter().find(|table| table.table == "db.parts").map(|table| &table.state);
+        matches!(state, Some(Completeness::Incomplete { reasons }) if reasons[0].starts_with("70 parts that its peers"))
+    };
+    assert!(lacks_parts(&proof), "{proof:?}");
     let removal = observe_removal(&cluster, &first, from_ref(&second)).await.unwrap();
     assert_eq!(removal.parts_only_here, Some(TABLES as u64 + 70));
     // While one table misses more parts than are listed by name, none of them is forgotten.
     let proof = prove(Duration::from_secs(3)).await;
-    assert!(proof.to_string().contains("db.parts: 70 parts that its peers have are not here yet"), "{proof}");
+    assert!(lacks_parts(&proof), "{proof:?}");
     let arrive = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         cluster.run(&second, "SYSTEM START FETCHES").await;
     };
     let (proof, ()) = tokio::join!(prove(Duration::from_secs(60)), arrive);
-    assert!(proof.is_complete() && proof.tables.len() == TABLES + 1, "{proof}");
+    assert!(proof.is_complete() && proof.tables.len() == TABLES + 1, "{proof:?}");
 
     // The names of these take 300 KB. The server accepts 128 KiB in one value.
     let folder = "SELECT data_paths[1] FROM system.tables WHERE database = 'db' AND name = 't00'";
@@ -487,7 +492,7 @@ async fn thousands_of_parts_take_little_memory(images: [&'static str; 2]) {
     cluster.run(&second, "SYSTEM START FETCHES db.t").await;
     let patience = Duration::from_secs(180);
     let proof = prove_complete(&frugal, &second, from_ref(&first), &LostParts::new(), patience).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
     let parts = "SELECT count() FROM system.parts WHERE database = 'db' AND table = 't' AND active";
     assert_eq!(cluster.value(&second, parts).await, PARTS.to_string());
     assert_eq!(removal().await.parts_only_here, Some(0));
@@ -524,7 +529,7 @@ async fn other_keepers_and_patch_parts_count_too(images: [&'static str; 2]) {
         .await;
     let prove = async |patience| prove_complete(&cluster, &second, from_ref(&first), &LostParts::new(), patience).await;
     let proof = prove(Duration::from_secs(30)).await;
-    assert!(proof.is_complete() && proof.tables.len() == 2, "{proof}");
+    assert!(proof.is_complete() && proof.tables.len() == 2, "{proof:?}");
 
     cluster.run(&second, "SYSTEM STOP FETCHES").await;
     cluster.run(&first, "INSERT INTO db.far VALUES (1)").await;
@@ -532,13 +537,13 @@ async fn other_keepers_and_patch_parts_count_too(images: [&'static str; 2]) {
     cluster.run(&first, update).await;
     let proof = prove(Duration::ZERO).await;
     let incomplete = |table: &TableProof| matches!(table.state, Completeness::Incomplete { .. });
-    assert!(proof.tables.len() == 2 && proof.tables.iter().all(incomplete), "{proof}");
+    assert!(proof.tables.len() == 2 && proof.tables.iter().all(incomplete), "{proof:?}");
     let removal = observe_removal(&cluster, &first, from_ref(&second)).await.unwrap();
     assert_eq!((removal.parts_only_here, removal.shard_replicated_tables), (Some(2), 2), "{removal:?}");
 
     cluster.run(&second, "SYSTEM START FETCHES").await;
     let proof = prove(Duration::from_secs(60)).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
     cluster.until(&second, "SELECT v FROM db.patched WHERE id = 1", "5").await;
 }
 
@@ -600,8 +605,8 @@ async fn a_partial_view_proves_nothing(images: [&'static str; 2]) {
     }
     let half = As(&cluster, "half", "pw");
     let proof = prove_complete(&half, &second, from_ref(&first), &LostParts::new(), Duration::ZERO).await;
-    assert!(proof.tables.iter().all(|table| table.state == Completeness::Complete), "{proof}");
-    assert!(!proof.is_complete() && proof.unknown.len() == 2, "{proof}");
+    assert!(proof.tables.iter().all(|table| table.state == Completeness::Complete), "{proof:?}");
+    assert!(!proof.is_complete() && proof.unknown.len() == 2, "{proof:?}");
     let removal = observe_removal(&half, &first, from_ref(&second)).await.unwrap();
     assert!(!removal.sees_every_table, "{removal:?}");
     assert!(!refusals(&first, removal).is_empty());
@@ -674,7 +679,7 @@ async fn a_detached_part_is_safe_only_when_a_peer_has_the_same_one(images: [&'st
     let drop = "ALTER TABLE db.t DROP DETACHED PARTITION ALL SETTINGS allow_drop_detached = 1";
     cluster.run(&second, drop).await;
     let proof = prove_complete(&cluster, &second, from_ref(&first), &LostParts::new(), Duration::from_secs(60)).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
     let seen = removal(&cluster).await;
     assert_eq!(seen.unreplicated_tables, ["db.t all_1_1_0 (detached part)", "db.torn all_0_0_0 (detached part)"]);
     // It is all there is of these rows.
@@ -724,7 +729,7 @@ async fn what_a_late_replica_sets_aside_counts_only_when_no_peer_has_it(images: 
     cluster.until(&first, aside, all).await;
     cluster.until(&first, "SELECT count() FROM db.t", "59").await;
     let proof = prove_complete(&cluster, &first, from_ref(&second), &LostParts::new(), Duration::from_secs(60)).await;
-    assert!(proof.is_complete(), "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
 
     let seen = observe_removal(&cluster, &first, from_ref(&second)).await.unwrap();
     let dropped = ["clone_3_0_0_0", "clone_3_1_1_0"].map(|part| format!("db.t {part} (detached part)"));
@@ -835,7 +840,7 @@ async fn a_node_that_could_not_load_a_table_is_not_taken_for_a_dead_one(images: 
     let unread = Inventory::read(&cluster, &first, Secrets::Avoid).await.unwrap_err().to_string();
     assert!(unread.contains("load table db.bad"), "{unread}");
     let proof = prove_complete(&cluster, &first, from_ref(&second), &LostParts::new(), Duration::ZERO).await;
-    assert!(!proof.is_complete() && proof.unknown.iter().any(|why| why.contains("load table db.bad")), "{proof}");
+    assert!(!proof.is_complete() && proof.unknown.iter().any(|why| why.contains("load table db.bad")), "{proof:?}");
     let seen = observe_removal(&cluster, &first, from_ref(&second)).await.unwrap();
     let [what] = &seen.unreplicated_tables[..] else { panic!("{seen:?}") };
     assert!(what.starts_with("whatever else s01r1 has") && what.contains("load table db.bad"), "{what}");
@@ -915,13 +920,13 @@ async fn the_profile_of_the_user_changes_no_answer(images: [&'static str; 2]) {
         let objects = Inventory::read(&sql, &first, Secrets::Send).await.unwrap().objects.len();
         let peer = &seen.peers[0];
         (
-            proof.to_string(),
+            (proof.is_complete(), format!("{proof:?}")),
             (seen.unreplicated_tables, seen.parts_only_here, seen.shard_replicated_tables, objects),
-            (peer.reachable, peer.queue_size, peer.replicated_tables, peer.max_log_entries_behind),
+            (peer.reachable, peer.replicated_tables, peer.max_log_entries_behind),
         )
     };
     let usual = ask("plain").await;
-    assert!(usual.0.contains("db.t: 1 parts that its peers have are not here yet"), "{usual:?}");
+    assert!(usual.0.1.contains("1 parts that its peers have are not here yet"), "{usual:?}");
     let alone = ["db.local", "db.quiet all_0_0_0 (detached part)"].map(String::from).to_vec();
     assert_eq!((&usual.1.0, usual.1.1, usual.1.2), (&alone, Some(1), 2));
     assert_eq!(ask("odd").await, usual);
@@ -930,7 +935,7 @@ async fn the_profile_of_the_user_changes_no_answer(images: [&'static str; 2]) {
     cluster.run(&second, "SYSTEM START FETCHES db.t").await;
     cluster.until(&second, "SELECT queue_size FROM system.replicas WHERE table = 't'", "0").await;
     let now = ask("plain").await;
-    assert!(now.0.contains("is complete") && now.1.1 == Some(0), "{now:?}");
+    assert!(now.0.0 && now.1.1 == Some(0), "{now:?}");
     assert_eq!(ask("odd").await, now);
 }
 

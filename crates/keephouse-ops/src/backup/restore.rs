@@ -12,7 +12,7 @@ use keephouse_core::exec::Script;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
 use keephouse_core::sql::{Query, ident, literal};
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Role, Topology};
-use keephouse_schema::{Inventory, Key, Kind, Secrets, copy_only, lost_parts};
+use keephouse_schema::{Inventory, Key, Kind, Secrets, lost_parts};
 use keephouse_server::system;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -699,10 +699,14 @@ impl Restore {
 
     /// `RESTORE TABLE` does not create the database, and it needs the same UUID on every replica.
     async fn create_databases(&self, cx: &OpCx, task: &Task<'_>) -> Result<()> {
-        let (sql, first) = (cx.sql.as_ref(), &task.part.on);
-        let there = Inventory::read(sql, first, Secrets::Avoid).await?;
-        let databases = there.objects.into_iter().filter(|o| o.key.kind == Kind::Database && !o.hides_secret);
-        copy_only(sql, first, task.on, Secrets::Avoid, &databases.map(|object| object.key).collect()).await?;
+        let read = |node| Inventory::read(cx.sql.as_ref(), node, Secrets::Avoid);
+        let (first, here) = tokio::try_join!(read(&task.part.on), read(task.on))?;
+        let databases = first.objects.iter().filter(|o| o.key.kind == Kind::Database && !o.hides_secret);
+        for database in databases.filter(|o| here.get(&o.key).is_none()) {
+            let create = Query::new(database.for_another_replica()).with_timeout(Duration::from_secs(180));
+            // Without the mark, the catch-up of migrations could take it for a change made by hand.
+            cx.sql.execute(task.on, &create.setting("log_comment", "keephouse:backup")).await?;
+        }
         Ok(())
     }
 

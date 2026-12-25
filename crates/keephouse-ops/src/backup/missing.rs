@@ -193,7 +193,7 @@ fn differences(mut inventories: Vec<Inventory>, shard: &str, maker: Option<&str>
     inventories.swap(0, at);
     let maker = inventories[0].node.clone();
     let (mut lacks, mut differ, mut apart) = (Vec::new(), Vec::new(), Vec::new());
-    for drift in diff(&inventories).drift {
+    for drift in diff(&inventories) {
         let is_table = (Kind::Database..=Kind::InnerTable).contains(&drift.key.kind);
         match drift.difference {
             Difference::Missing { present_on: on, .. } | Difference::Extra { on } => {

@@ -1,33 +1,19 @@
 //! How the schemas of several nodes differ.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-
-use serde::{Deserialize, Serialize};
 
 use crate::definition::without_uuids;
 use crate::inventory::{Inventory, Key, Kind, Object, Stored, grouped};
 
-/// What differs between nodes that should be the same.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Diff {
-    pub nodes: Vec<String>,
-    pub drift: Vec<Drift>,
-    /// What could not be compared, and what else to know when reading the result.
-    pub notes: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drift {
-    #[serde(flatten)]
     pub key: Key,
-    #[serde(flatten)]
     pub difference: Difference,
 }
 
 /// Lists of nodes are in the order the nodes were given.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "difference", rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Difference {
     /// At least half of the nodes have it.
     Missing {
@@ -64,22 +50,17 @@ pub enum Difference {
     Uuid {
         variants: Vec<Variant>,
     },
-    /// Rows written to one node stay there. Each node with its number of rows, where it is known.
-    NotReplicated {
-        engine: String,
-        rows: BTreeMap<String, Option<u64>>,
-    },
 }
 
 /// What some of the nodes have.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
     pub nodes: Vec<String>,
     /// The normalized definition, the place it is kept in, or the UUID.
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaSet {
     pub keeper: String,
     pub path: String,
@@ -92,7 +73,7 @@ type Present<'a> = Vec<(&'a Inventory, &'a Object)>;
 ///
 /// Nodes with the same `shard` macro are expected to replicate to each other, and others not to.
 #[must_use]
-pub fn diff(inventories: &[Inventory]) -> Diff {
+pub fn diff(inventories: &[Inventory]) -> Vec<Drift> {
     let keys: BTreeSet<&Key> = inventories.iter().flat_map(|i| i.objects.iter().map(|object| &object.key)).collect();
     let mut drift = Vec::new();
     for key in keys {
@@ -104,11 +85,10 @@ pub fn diff(inventories: &[Inventory]) -> Diff {
             replica_sets(&present),
             shared_across_shards(&present),
             uuids(&present),
-            not_replicated(&present),
         ];
         drift.extend(found.into_iter().flatten().map(|difference| Drift { key: key.clone(), difference }));
     }
-    Diff { nodes: inventories.iter().map(|i| i.node.clone()).collect(), drift, notes: notes(inventories) }
+    drift
 }
 
 fn nodes<'a>(inventories: impl IntoIterator<Item = &'a Inventory>) -> Vec<String> {
@@ -231,63 +211,6 @@ fn uuids(present: &Present<'_>) -> Option<Difference> {
     (variants.len() > 1).then_some(Difference::Uuid { variants })
 }
 
-fn not_replicated(present: &Present<'_>) -> Option<Difference> {
-    let rows: BTreeMap<_, _> = present
-        .iter()
-        .filter(|(_, object)| object.keeps_rows_to_itself())
-        .map(|(i, object)| (i.node.clone(), object.table.as_ref().and_then(|table| table.rows)))
-        .collect();
-    let engine = present.iter().find(|(_, object)| object.keeps_rows_to_itself())?.1.engine.clone()?;
-    Some(Difference::NotReplicated { engine, rows })
-}
-
-fn notes(inventories: &[Inventory]) -> Vec<String> {
-    let mut notes: Vec<String> = inventories.iter().flat_map(|i| i.notes.clone()).collect();
-    let versions: BTreeSet<&str> = inventories.iter().map(|i| i.version.as_str()).collect();
-    if versions.len() > 1 {
-        let list: Vec<String> = inventories.iter().map(|i| format!("{} runs {}", i.node, i.version)).collect();
-        notes.push(format!(
-            "The nodes run different versions, which may print the same definition differently: {}",
-            list.join(", ")
-        ));
-    }
-    for inventory in inventories {
-        notes.extend(inventory.detached.iter().map(|key| format!("{key} is detached on {}", inventory.node)));
-        let unknown = |object: &&Object| object.hides_secret && object.digest.is_none();
-        let unknown: Vec<String> = inventory.objects.iter().filter(unknown).map(|o| o.key.to_string()).collect();
-        if !unknown.is_empty() {
-            notes.push(format!(
-                "Passwords and other hidden values on {} were not compared: {}",
-                inventory.node,
-                unknown.join(", ")
-            ));
-        }
-    }
-    notes
-}
-
-impl Diff {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.drift.is_empty()
-    }
-}
-
-impl fmt::Display for Diff {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.drift.is_empty() {
-            writeln!(f, "No differences between {}.", self.nodes.join(", "))?;
-        }
-        for drift in &self.drift {
-            writeln!(f, "{drift}")?;
-        }
-        for note in &self.notes {
-            writeln!(f, "Note: {note}")?;
-        }
-        Ok(())
-    }
-}
-
 impl fmt::Display for Drift {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: ", self.key)?;
@@ -329,13 +252,6 @@ impl fmt::Display for Drift {
             Difference::Uuid { variants } => {
                 f.write_str("replicates, but has different UUIDs")?;
                 variants.iter().try_for_each(|v| write!(f, "\n    {}: {}", v.nodes.join(", "), v.value))
-            }
-            Difference::NotReplicated { engine, rows } => {
-                let rows = rows.iter().map(|(node, rows)| match rows {
-                    Some(rows) => format!("{node} has {rows} rows"),
-                    None => format!("{node} does not say how many rows it has"),
-                });
-                write!(f, "not replicated (engine {engine}): {}", rows.collect::<Vec<_>>().join(", "))
             }
         }
     }
@@ -387,9 +303,7 @@ mod tests {
     #[test]
     fn two_equal_nodes_do_not_differ() {
         let nodes = ["a", "b"].map(|name| node(name, vec![replicated("t", "/t"), grant("GRANT SELECT ON *.* TO u")]));
-        let found = diff(&nodes);
-        assert!(found.is_empty() && found.notes.is_empty(), "{found}");
-        assert_eq!(found.to_string(), "No differences between a, b.\n");
+        assert_eq!(diff(&nodes), []);
     }
 
     #[test]
@@ -442,8 +356,7 @@ mod tests {
             ),
         ];
         nodes[1].detached.push(Key::within(Kind::Table, "db", "gone"));
-        nodes[2].version = "26.12.1.1".into();
-        let found = diff(&nodes);
+        let found = diff(&nodes).iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
         insta::assert_snapshot!(found, @r"
         named collection nc: a hidden value in it, such as a password, differs
             a: one value
@@ -454,7 +367,6 @@ mod tests {
         GRANT SELECT ON *.* TO u: missing on b, exists on a, c
         table db.gone: missing on b, exists on a, c (detached on b)
         table db.local: exists only on b
-        table db.local: not replicated (engine MergeTree): b has 3 rows
         table db.moved: replicates, but has different UUIDs
             a, c: 1
             b: 2
@@ -464,12 +376,7 @@ mod tests {
         table db.wide: differs
             a, c: … UInt64, `column_39` UInt64, `last` UInt8) ENGINE = Null
             b: … UInt64, `column_39` UInt64, `last` UInt16) ENGINE = Null
-        Note: The nodes run different versions, which may print the same definition differently: a runs 26.3.1.1, b runs 26.3.1.1, c runs 26.12.1.1
-        Note: table db.gone is detached on b
-        Note: Passwords and other hidden values on c were not compared: named collection nc
         ");
-        let json = serde_json::to_string(&found).unwrap();
-        assert_eq!(serde_json::from_str::<Diff>(&json).unwrap(), found);
     }
 
     #[test]
@@ -477,8 +384,7 @@ mod tests {
         let mut empty = node("b", vec![]);
         empty.objects.clear();
         let found = diff(&[node("a", vec![replicated("t", "/t")]), empty]);
-        assert_eq!(found.drift.len(), 1, "{found}");
-        assert_eq!(found.drift[0].key, Key::new(Kind::Database, "db"));
+        assert_eq!(found.iter().map(|d| &d.key).collect::<Vec<_>>(), [&Key::new(Kind::Database, "db")]);
     }
 
     #[test]
@@ -487,11 +393,9 @@ mod tests {
             shard: Some(shard.into()),
             ..node(name, vec![replicated("t", path)])
         };
-        let found = diff(&[shard("a", "01", "/01/t"), shard("b", "02", "/02/t")]);
-        assert!(found.is_empty(), "{found}");
+        assert_eq!(diff(&[shard("a", "01", "/01/t"), shard("b", "02", "/02/t")]), []);
         // The same path is no better: then one shard gets the rows of the other.
         let found = diff(&[shard("a", "01", "/t"), shard("b", "02", "/t")]);
-        assert!(matches!(found.drift[0].difference, Difference::SharedAcrossShards { .. }), "{found}");
-        assert_eq!(found.drift.len(), 1, "{found}");
+        let [Drift { difference: Difference::SharedAcrossShards { .. }, .. }] = found[..] else { panic!("{found:?}") };
     }
 }
