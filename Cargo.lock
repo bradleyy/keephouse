@@ -1910,7 +1910,6 @@ dependencies = [
  "keephouse-testkit",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
 ]
 

@@ -7,7 +7,6 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-keephouse-core = { version = "0.1.0", path = "../../../../crates/keephouse-core" }
 keephouse-migrate = { version = "0.1.0", path = "../../../../crates/keephouse-migrate" }
 keephouse-server = { version = "0.1.0", path = "../../../../crates/keephouse-server" }
 serde = { version = "1.0.230", features = ["derive"] }

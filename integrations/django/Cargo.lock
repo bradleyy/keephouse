@@ -643,7 +643,6 @@ dependencies = [
 name = "judge"
 version = "0.0.0"
 dependencies = [
- "keephouse-core",
  "keephouse-migrate",
  "keephouse-server",
  "serde",
