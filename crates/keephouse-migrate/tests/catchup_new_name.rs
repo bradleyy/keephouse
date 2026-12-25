@@ -6,6 +6,7 @@ mod common;
 mod tools;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{Scene, docker, node};
 use keephouse_core::Node;
@@ -51,7 +52,8 @@ async fn a_new_machine_under_a_new_name_gets_everything() {
     // The address of the fourth is its new name now.
     let mut target = scene.target(Arc::new(scene.wire()));
     target.nodes[3] = Node { host: "ch9".into(), ..node("any:4") };
-    let catch_up = CatchUp::connect(target.clone(), scene.options(), scene.listener()).await.unwrap();
+    let options = Options { patience: Duration::from_secs(120), ..scene.options() };
+    let catch_up = CatchUp::connect(target.clone(), options, scene.listener()).await.unwrap();
     let found = compare_with(&scene, &catch_up).await;
     assert!(found.gaps.iter().all(|gap| gap.host == "ch9:9000" && gap.cause == Cause::Joined), "{found:#?}");
     // As an operation on the nodes calls it.

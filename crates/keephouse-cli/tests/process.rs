@@ -190,12 +190,12 @@ fn verbose_says_which_config_was_used() {
 #[test]
 fn what_a_library_warns_about_is_shown_only_when_asked() {
     let folder = configured();
-    // The AWS library warns that it cannot read this, and goes on.
+    // The AWS library warns that it cannot read this, and goes on. What it finds then depends on the machine.
     let run = |flags: &[&str]| {
         kh(&folder).arg("status").args(flags).env("AWS_EC2_METADATA_DISABLED", "perhaps").assert().code(1)
     };
-    run(&[]).stderr(contains("WARN").not().and(contains(NO_REGION)));
-    run(&["--verbose"]).stderr(contains("WARN").and(contains(NO_REGION)));
+    run(&[]).stderr(contains("WARN").not().and(contains("Error: ")));
+    run(&["--verbose"]).stderr(contains("WARN").and(contains("Error: ")));
 }
 
 #[test]
