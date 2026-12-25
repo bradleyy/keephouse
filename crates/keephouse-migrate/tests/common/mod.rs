@@ -323,7 +323,7 @@ impl Wire {
 
     fn passes(&self, node: &Node) -> Result<()> {
         if self.is_cut.load(Ordering::SeqCst) {
-            return Err(Error::Sql { node: node.name.clone(), code: None, message: "the connection broke".into() });
+            return Err(broken(node));
         }
         Ok(())
     }
@@ -369,7 +369,7 @@ impl Sql for Wire {
         let dropped =
             |(host, text): &mut (String, String)| node.name == *host && self::text(query).contains(text.as_str());
         if self.drop_request.lock().unwrap().take_if(dropped).is_some() {
-            return Err(Error::Sql { node: node.name.clone(), code: None, message: "the connection broke".into() });
+            return Err(broken(node));
         }
         if record.as_ref().is_some_and(|r| self.refused_event.is_some_and(|event| r["event"] == event)) {
             let message = "Not enough space".into();
@@ -400,16 +400,64 @@ impl Sql for Wire {
         }
         let lose = self.lose_reply_of.lock().unwrap().take_if(|lost| text(query).contains(lost.as_str())).is_some();
         if lose {
-            return Err(Error::Sql { node: node.name, code: None, message: "the connection broke".into() });
+            return Err(broken(&node));
         }
         answer
     }
+}
+
+pub fn broken(node: &Node) -> Error {
+    Error::Sql { node: node.name.clone(), code: None, message: "the connection broke".into() }
+}
+
+/// What becomes of a statement that changes something.
+pub enum Verdict {
+    Passes,
+    /// It goes to the server when this is done.
+    Waits(BoxFuture<'static, ()>),
+    /// The server never gets it.
+    FailsBefore(Error),
+    /// The server does it, and the program hears this instead.
+    FailsAfter(Error),
+}
+
+/// A way to the servers on which the test decides about each of these statements.
+struct Tap<F>(Arc<dyn Sql>, F);
+
+pub fn tap(sql: Arc<dyn Sql>, judge: impl Fn(&Node, &Query) -> Verdict + Send + Sync + 'static) -> Arc<dyn Sql> {
+    Arc::new(Tap(sql, judge))
+}
+
+#[async_trait]
+impl<F: Fn(&Node, &Query) -> Verdict + Send + Sync> Sql for Tap<F> {
+    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
+        self.0.query(node, query).await
+    }
+
+    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
+        match (self.1)(node, query) {
+            Verdict::Passes => {}
+            Verdict::Waits(until) => until.await,
+            Verdict::FailsBefore(error) => return Err(error),
+            Verdict::FailsAfter(error) => return self.0.execute(node, query).await.and(Err(error)),
+        }
+        self.0.execute(node, query).await
+    }
+}
+
+/// Whether this is one of the statements with this text, of which so many are left.
+pub fn is_one_of(query: &Query, sought: &str, left: &AtomicUsize) -> bool {
+    text(query).contains(sought) && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
 }
 
 pub enum Calm {
     Shared(RwLockReadGuard<'static, ()>),
     Alone(RwLockWriteGuard<'static, ()>),
 }
+
+/// A view of `t` that writes into a table.
+pub const VIEW: &str = "CREATE TABLE seen (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+                        CREATE MATERIALIZED VIEW reader TO seen AS SELECT id FROM t;";
 
 /// A database, a user that has it as its default, and a folder of migrations.
 pub struct Scene {
@@ -544,7 +592,7 @@ impl Scene {
         Wire { user: self.name.clone(), ..Wire::default() }
     }
 
-    pub fn target(&self, wire: Arc<Wire>) -> Target {
+    pub fn target(&self, wire: Arc<dyn Sql>) -> Target {
         let nodes = self.hosts.iter().map(|n| node(&format!("ch{n}"))).collect();
         Target { sql: wire, nodes, cluster: self.cluster.clone() }
     }

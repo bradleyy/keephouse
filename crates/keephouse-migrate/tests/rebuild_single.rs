@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{When, docker, put_file, version};
-use keephouse_core::sql::{Query, Sql as _};
+use keephouse_core::sql::{Query, Sql};
 use keephouse_core::{Node, Result};
 use keephouse_migrate::connect::by_address;
 use keephouse_migrate::{Engine, Options, Request, Set, Source};
 use keephouse_server::{Credentials, DirectSql};
 use keephouse_testkit::docker::Cleanup;
-use rebuild_meddler::{LIMITED, Meddler, rule};
+use rebuild_meddler::{LIMITED, meddled, rule};
 
 /// A Keeper inside the server, for tables that replicate to nobody, and a disk with little room.
 /// The limit of memory is above that of the container, because the server counts the pages of its own program.
@@ -69,19 +69,20 @@ impl Server {
     ) -> Option<Result<Vec<String>>> {
         let (node, sql) = self.sql();
         let does = does.iter().map(|sql| (node.clone(), (*sql).to_owned())).collect();
-        let meddler = Meddler::new(Arc::new(sql), at, does, dies);
-        let engine = self.engine_over(Said::default(), Some(meddler.clone())).await;
-        meddler.watch(engine.apply(set, &Request::default(), None)).await
+        meddled(Arc::new(sql), at, does, dies, async |sql| {
+            self.engine_over(Said::default(), Some(sql)).await.apply(set, &Request::default(), None).await
+        })
+        .await
     }
 
-    async fn engine_over(&self, said: Said, meddler: Option<Arc<Meddler>>) -> Engine {
+    async fn engine_over(&self, said: Said, sql: Option<Arc<dyn Sql>>) -> Engine {
         let address = format!("http://127.0.0.1:{}", self.port);
         let credentials = Credentials::new("default", None).unwrap();
         let start = Instant::now();
         loop {
             let mut target = by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap();
-            if let Some(meddler) = &meddler {
-                target.sql = meddler.clone();
+            if let Some(sql) = &sql {
+                target.sql = sql.clone();
             }
             let said = said.clone();
             let options = Options { lease: Duration::from_secs(15), ..Options::default() };

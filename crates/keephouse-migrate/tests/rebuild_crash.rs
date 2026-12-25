@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{Scene, When, Wire, node, record};
+use common::{Scene, VIEW, When, Wire, node, record};
 use keephouse_core::sql::{Query, Rows, Sql};
 use keephouse_core::{Error, Node, Result};
 use keephouse_migrate::Request;
@@ -149,9 +149,7 @@ impl Sql for Mortal {
 }
 
 async fn start(scene: &Scene) -> Arc<Written> {
-    let view = "CREATE TABLE seen (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
-                CREATE MATERIALIZED VIEW reader TO seen AS SELECT id FROM t;";
-    scene.file("0001_t.sql", &format!("{OLD}\n{view}"));
+    scene.file("0001_t.sql", &format!("{OLD}\n{VIEW}"));
     scene.apply().await.unwrap();
     let written = Arc::new(Written::default());
     for host in [1, 2, 1] {
@@ -178,9 +176,7 @@ async fn survives(when: When, part: (u64, u64)) -> BTreeSet<String> {
             written: written.clone(),
             crashed: tokio::sync::Notify::new(),
         });
-        let mut target = scene.target(Arc::new(scene.wire()));
-        target.sql = mortal.clone();
-        let engine = scene.engine_with(target, scene.options()).await;
+        let engine = scene.engine_with(scene.target(mortal.clone()), scene.options()).await;
         let set = scene.set();
         let request = Request::default();
         let done = tokio::select! {

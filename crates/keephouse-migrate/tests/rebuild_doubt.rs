@@ -8,17 +8,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use common::{Scene, When, Wire, docker, node, text};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{Error, Node, Result};
+use common::{Scene, VIEW, Verdict, When, broken, docker, is_one_of, node, tap};
+use keephouse_core::Error;
+use keephouse_core::sql::{Query, Sql};
 use keephouse_migrate::{Options, Request};
 use rebuild_meddler::{LIMITED, apply, apply_at_last, meddle, rule, said, table_like};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Parts that a merge has replaced are gone after a moment.
 const FORGETS: &str = "old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, \
                        max_cleanup_delay_period = 1";
+
+/// How many rows there are on each host, and how many different ones.
+async fn rows(scene: &Scene, table: &str) -> Vec<Value> {
+    scene.sync(table).await;
+    scene.ask(&format!("SELECT toJSONString((count(), uniqExact(id))) FROM {table}")).await
+}
 
 /// Wait until this is 1 on every host.
 async fn until(scene: &Scene, sql: &str) {
@@ -78,8 +83,7 @@ async fn rows_may_expire_while_others_are_attached() {
     scene.apply().await.unwrap();
     scene.run(1, HOURS).await;
     scene.file("0002_new.sql", &expires("PARTITION BY id % 4 ORDER BY (at, id)"));
-    let slow = Slow { wire: scene.wire(), time: Duration::from_secs(12), left: AtomicUsize::new(4), loses: None };
-    apply(&scene, Arc::new(slow)).await.unwrap();
+    apply(&scene, slow(&scene, 4, Duration::from_secs(12))).await.unwrap();
     assert_eq!(copies(&scene), 1, "{:?}", said(&scene));
     assert_eq!(young(&scene).await, ["[0,700]", "[0,700]"]);
     scene.end().await;
@@ -137,44 +141,20 @@ async fn attached_rows_that_were_merged_are_not_attached_twice() {
         } else {
             apply_at_last(&scene).await;
         }
-        scene.sync("t").await;
-        let rows = scene.ask("SELECT toJSONString((count(), uniqExact(id))) FROM t").await;
-        assert_eq!(rows, ["[1100,1100]", "[1100,1100]"], "the log was emptied: {forgotten}");
+        assert_eq!(rows(&scene, "t").await, ["[1100,1100]", "[1100,1100]"], "the log was emptied: {forgotten}");
         scene.end().await;
     }
 }
 
-/// Takes its time with each of the first statements that attach rows, and may lose the answers.
-struct Slow {
-    wire: Wire,
-    time: Duration,
-    left: AtomicUsize,
-    /// What the program hears of these statements: nothing, and maybe the server neither.
-    loses: Option<When>,
-}
-
-#[async_trait]
-impl Sql for Slow {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.wire.query(node, query).await
-    }
-
-    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
-        let less = |left: usize| left.checked_sub(1);
-        let slow = text(query).contains("ATTACH PARTITION")
-            && self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok();
-        if !slow {
-            return self.wire.execute(node, query).await;
+/// It takes this time until each of the first statements that attach rows is sent.
+fn slow(scene: &Scene, statements: usize, time: Duration) -> Arc<dyn Sql> {
+    let left = AtomicUsize::new(statements);
+    tap(Arc::new(scene.wire()), move |_, query| {
+        if is_one_of(query, "ATTACH PARTITION", &left) {
+            return Verdict::Waits(Box::pin(tokio::time::sleep(time)));
         }
-        tokio::time::sleep(self.time).await;
-        if self.loses != Some(When::Before) {
-            self.wire.execute(node, query).await?;
-        }
-        match self.loses {
-            None => Ok(()),
-            Some(_) => Err(Error::Sql { node: node.name.clone(), code: None, message: "the connection broke".into() }),
-        }
-    }
+        Verdict::Passes
+    })
 }
 
 const OLD: &str = "CREATE TABLE t (id UInt64, day Date) ENGINE = ReplicatedMergeTree ORDER BY id;";
@@ -192,9 +172,9 @@ async fn a_copy_into_many_partitions_arrives() {
     let rows = "INSERT INTO t SELECT number, toDate('2020-01-01') + number % 2500 FROM numbers(50000)";
     scene.run(1, rows).await;
     scene.file("0002_new.sql", NEW);
-    let slow = Slow { wire: scene.wire(), time: Duration::from_secs(8), left: AtomicUsize::new(8), loses: None };
     let start = Instant::now();
-    apply(&scene, Arc::new(slow)).await.unwrap_or_else(|e| panic!("after {:?}: {e}", start.elapsed()));
+    let answer = apply(&scene, slow(&scene, 8, Duration::from_secs(8))).await;
+    answer.unwrap_or_else(|e| panic!("after {:?}: {e}", start.elapsed()));
     scene.sync("t").await;
     let count = "SELECT toJSONString((count(), uniqExact(id), uniqExact(_partition_id))) FROM t";
     assert_eq!(scene.ask(count).await, ["[50000,50000,2500]", "[50000,50000,2500]"]);
@@ -222,43 +202,20 @@ async fn a_connection_that_breaks_loses_and_repeats_nothing() {
         scene.run(1, "INSERT INTO t SELECT number, toDate('2026-01-01') + number % 4 FROM numbers(1000)").await;
         scene.file("0002_new.sql", NEW);
         let left = AtomicUsize::new(times);
-        let slow = Slow { wire: scene.wire(), time: Duration::ZERO, left, loses: Some(loses) };
-        let answer = apply(&scene, Arc::new(slow)).await;
+        let breaks = tap(Arc::new(scene.wire()), move |node, query| match loses {
+            _ if !is_one_of(query, "ATTACH PARTITION", &left) => Verdict::Passes,
+            When::Before => Verdict::FailsBefore(broken(node)),
+            _ => Verdict::FailsAfter(broken(node)),
+        });
+        let answer = apply(&scene, breaks).await;
         if works {
             answer.unwrap();
         } else {
             assert_eq!(rule(answer), "outcome-unknown");
             scene.apply().await.unwrap();
         }
-        scene.sync("t").await;
-        let rows = scene.ask("SELECT toJSONString((count(), uniqExact(id))) FROM t").await;
-        assert_eq!(rows, ["[1000,1000]", "[1000,1000]"], "{loses:?} {times}");
+        assert_eq!(rows(&scene, "t").await, ["[1000,1000]", "[1000,1000]"], "{loses:?} {times}");
         scene.end().await;
-    }
-}
-
-/// Refuses the first EXCHANGE on some hosts, as a server without its Keeper does.
-struct Refuses {
-    wire: Wire,
-    on: Mutex<Vec<&'static str>>,
-}
-
-#[async_trait]
-impl Sql for Refuses {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.wire.query(node, query).await
-    }
-
-    async fn execute(&self, to: &Node, query: &Query) -> Result<()> {
-        let refuses = query.sql.starts_with("EXCHANGE") && {
-            let mut on = self.on.lock().unwrap();
-            on.iter().position(|name| *name == to.name).map(|index| on.remove(index)).is_some()
-        };
-        if refuses {
-            let message = "Coordination error: Connection loss".into();
-            return Err(Error::Sql { node: to.name.clone(), code: Some(999), message });
-        }
-        self.wire.execute(to, query).await
     }
 }
 
@@ -268,14 +225,22 @@ impl Sql for Refuses {
 async fn an_exchange_that_a_host_refuses_is_finished_later() {
     for (number, on) in [vec!["ch2"], vec!["ch1"], vec!["ch1", "ch2"]].into_iter().enumerate() {
         let scene = Scene::new(&format!("doubt_refused{number}")).await;
-        let view = "CREATE TABLE seen (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
-                    CREATE MATERIALIZED VIEW reader TO seen AS SELECT id FROM t;";
-        scene.file("0001_t.sql", &format!("{OLD}\n{view}"));
+        scene.file("0001_t.sql", &format!("{OLD}\n{VIEW}"));
         scene.apply().await.unwrap();
         scene.run(1, "INSERT INTO t SELECT number, toDate('2026-01-01') + number % 4 FROM numbers(1000)").await;
         scene.file("0002_new.sql", NEW);
-        let refuses = Refuses { wire: scene.wire(), on: Mutex::new(on.clone()) };
-        assert!(apply(&scene, Arc::new(refuses)).await.is_err(), "{on:?}");
+        // As a server without its Keeper does, once on each of these hosts.
+        let left = Mutex::new(on.clone());
+        let refuses = tap(Arc::new(scene.wire()), move |to, query| {
+            let mut left = left.lock().unwrap();
+            let Some(index) = left.iter().position(|host| query.sql.starts_with("EXCHANGE") && *host == to.name) else {
+                return Verdict::Passes;
+            };
+            left.remove(index);
+            let message = "Coordination error: Connection loss".into();
+            Verdict::FailsBefore(Error::Sql { node: to.name.clone(), code: Some(999), message })
+        });
+        assert!(apply(&scene, refuses).await.is_err(), "{on:?}");
         let new = "SELECT toUInt8(sorting_key = 'day, id') FROM system.tables WHERE database = currentDatabase() \
                    AND name = 't'";
         let has_new = |host: &str| u8::from(!on.contains(&host));
@@ -290,43 +255,36 @@ async fn an_exchange_that_a_host_refuses_is_finished_later() {
         apply_at_last(&scene).await;
         assert_eq!(scene.ask(new).await, [1, 1]);
         for table in ["t", "seen"] {
-            scene.sync(table).await;
-            let rows = scene.ask(&format!("SELECT toJSONString((count(), uniqExact(id))) FROM {table}")).await;
-            assert_eq!(rows, ["[1010,1010]", "[1010,1010]"], "{on:?}: {table}");
+            assert_eq!(rows(&scene, table).await, ["[1010,1010]", "[1010,1010]"], "{on:?}: {table}");
         }
         scene.end().await;
     }
 }
 
-/// Stops a container in the middle of what it does, right before a statement with this text is sent.
-struct Freezer {
-    wire: Wire,
+/// Stops a container in the middle of what it does, right before the first statement with this text is sent. It goes on
+/// after this time. The number is 0 when that has happened.
+fn freezer(
+    scene: &Scene,
     text: &'static str,
     container: String,
-    /// It goes on after this time.
     time: Option<Duration>,
-    frozen: Arc<AtomicBool>,
-}
-
-#[async_trait]
-impl Sql for Freezer {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.wire.query(node, query).await
-    }
-
-    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
-        if text(query).contains(self.text) && !self.frozen.swap(true, Ordering::SeqCst) {
-            docker(&["pause", &self.container]);
-            if let Some(time) = self.time {
-                let container = self.container.clone();
+) -> (Arc<dyn Sql>, Arc<AtomicUsize>) {
+    let left = Arc::new(AtomicUsize::new(1));
+    let mine = left.clone();
+    let sql = tap(Arc::new(scene.wire()), move |_, query| {
+        if is_one_of(query, text, &mine) {
+            docker(&["pause", &container]);
+            if let Some(time) = time {
+                let container = container.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(time).await;
                     docker(&["unpause", &container]);
                 });
             }
         }
-        self.wire.execute(node, query).await
-    }
+        Verdict::Passes
+    });
+    (sql, left)
 }
 
 /// Insert row after row through one host, each with a number of its own. The numbers that it took, and the
@@ -370,30 +328,24 @@ async fn a_host_that_hangs_does_not_stop_inserts_into_the_other() {
     .enumerate()
     {
         let scene = Scene::alone(&format!("doubt_hang{number}")).await;
-        let view = "CREATE TABLE seen (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
-                    CREATE MATERIALIZED VIEW reader TO seen AS SELECT id FROM t;";
-        scene.file("0001_t.sql", &format!("{OLD}\n{view}"));
+        scene.file("0001_t.sql", &format!("{OLD}\n{VIEW}"));
         scene.apply().await.unwrap();
         scene.run(1, "INSERT INTO t SELECT number, toDate('2026-01-01') + number % 4 FROM numbers(1000)").await;
         scene.file("0002_new.sql", NEW);
         let stop = Arc::new(AtomicBool::new(false));
         let writer = write_rows(&scene, 1, stop.clone());
-        let frozen = Arc::new(AtomicBool::new(false));
         let container = scene.servers().container(2);
-        let freezer =
-            Freezer { wire: scene.wire(), text, container: container.clone(), time: None, frozen: frozen.clone() };
+        let (freezes, left) = freezer(&scene, text, container.clone(), None);
         // The program has half a minute, and then somebody kills it.
         let limit = async {
-            while !frozen.load(Ordering::SeqCst) {
+            while left.load(Ordering::SeqCst) > 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             tokio::time::sleep(Duration::from_secs(40)).await;
         };
         // As long as the lock of a real run.
         let options = Options { lease: Duration::from_secs(60), ..scene.options() };
-        let mut target = scene.target(Arc::new(scene.wire()));
-        target.sql = Arc::new(freezer);
-        let engine = scene.engine_with(target, options).await;
+        let engine = scene.engine_with(scene.target(freezes), options).await;
         let (set, latest) = (scene.set(), Request::default());
         let freezes = engine.apply(&set, &latest, None);
         let answer = tokio::select! {
@@ -413,9 +365,7 @@ async fn a_host_that_hangs_does_not_stop_inserts_into_the_other() {
         );
         let expected = json!(format!("[{0},{0}]", 1000 + taken.len()));
         for table in ["t", "seen"] {
-            scene.sync(table).await;
-            let rows = scene.ask(&format!("SELECT toJSONString((count(), uniqExact(id))) FROM {table}")).await;
-            assert_eq!(rows, [expected.clone(), expected.clone()], "{text}: {table}");
+            assert_eq!(rows(&scene, table).await, [expected.clone(), expected.clone()], "{text}: {table}");
         }
         scene.end().await;
     }
@@ -439,16 +389,13 @@ async fn keeper_may_go_away_for_a_while() {
         scene.file("0002_new.sql", NEW);
         let container = scene.servers().container(1).replace("-ch1", "-k");
         // Longer than a session lasts.
-        let time = Some(Duration::from_secs(20));
-        let freezer = Freezer { wire: scene.wire(), text, container, time, frozen: Arc::default() };
-        let answer = apply(&scene, Arc::new(freezer)).await;
+        let (freezes, _) = freezer(&scene, text, container, Some(Duration::from_secs(20)));
+        let answer = apply(&scene, freezes).await;
         assert!(!matches!(answer, Err(Error::Other(_))), "{text}: {answer:?}");
         // The container goes on by itself before that.
         tokio::time::sleep(Duration::from_secs(20)).await;
         apply_at_last(&scene).await;
-        scene.sync("t").await;
-        let rows = scene.ask("SELECT toJSONString((count(), uniqExact(id))) FROM t").await;
-        assert_eq!(rows, ["[2000,1000]", "[2000,1000]"], "{text}: {answer:?}");
+        assert_eq!(rows(&scene, "t").await, ["[2000,1000]", "[2000,1000]"], "{text}: {answer:?}");
         assert_eq!(scene.ask(LIMITED).await, [0, 0]);
         let old = table_like(&scene, "t__before_").await;
         assert_eq!(scene.ask(&format!("SELECT toUInt32(count()) FROM {old}")).await, [2000, 2000], "{text}");

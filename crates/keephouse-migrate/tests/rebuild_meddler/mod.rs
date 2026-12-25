@@ -1,15 +1,17 @@
 //! Somebody who gets in the way of a rebuild at a chosen moment.
 #![allow(dead_code, clippy::unwrap_used, reason = "shared by several test binaries")]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_trait::async_trait;
-use keephouse_core::sql::{Query, Rows, Sql};
+use keephouse_core::sql::{Query, Sql};
 use keephouse_core::{Error, Node, Result};
 use keephouse_migrate::Request;
 use keephouse_migrate::report::Event;
 
-use crate::common::{Scene, When, node, record, text};
+use tokio::sync::Notify;
+
+use crate::common::{Scene, Verdict, When, node, record, tap, text};
 
 /// The point before the tables change places at which everything is copied.
 pub const COPIED: &str = "MODIFY SETTING max_bytes_to_merge_at_max_space_in_pool = 1";
@@ -20,70 +22,45 @@ pub const SWAPPING: &str = r#""note":"swapping""#;
 /// Tables whose merges a rebuild holds back.
 pub const LIMITED: &str = "SELECT count() FROM system.tables WHERE database = currentDatabase() AND match(engine_full, '_to_merge|merges_with_ttl|max_parts')";
 
-/// Somebody who does something right before a statement or an entry of the ledger with this text is sent for
-/// the nth time.
-pub struct Meddler {
+/// What comes of the work on this way to the servers, while somebody does something right before a statement or an entry
+/// of the ledger with this text is sent for the nth time. `None` if the program died there.
+pub async fn meddled<T>(
     sql: Arc<dyn Sql>,
-    at: Mutex<Option<(&'static str, usize)>>,
+    at: (&'static str, usize),
     does: Vec<(Node, String)>,
-    /// The program dies there too.
     dies: Option<When>,
-    died: tokio::sync::Notify,
-}
-
-impl Meddler {
-    pub fn new(
-        sql: Arc<dyn Sql>,
-        at: (&'static str, usize),
-        does: Vec<(Node, String)>,
-        dies: Option<When>,
-    ) -> Arc<Self> {
-        Arc::new(Self { sql, at: Mutex::new(Some(at)), does, dies, died: tokio::sync::Notify::new() })
-    }
-
-    /// What comes of this work. `None` if the program died there.
-    pub async fn watch<T>(&self, work: impl Future<Output = T>) -> Option<T> {
-        let done = tokio::select! {
-            done = work => Some(done),
-            () = self.died.notified() => None,
-        };
-        assert_eq!(*self.at.lock().unwrap(), None, "it never came to this");
-        done
-    }
-}
-
-#[async_trait]
-impl Sql for Meddler {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.sql.query(node, query).await
-    }
-
-    async fn execute(&self, to: &Node, query: &Query) -> Result<()> {
-        let now = {
-            let mut at = self.at.lock().unwrap();
-            let detail = record(query).and_then(|r| r["detail"].as_str().map(str::to_owned)).unwrap_or_default();
-            if let Some((sought, left)) = at.as_mut()
-                && (text(query).contains(*sought) || detail.contains(*sought))
-            {
-                *left -= 1;
-            }
-            at.take_if(|(_, left)| *left == 0).is_some()
-        };
-        if now {
-            for (node, sql) in &self.does {
+    work: impl AsyncFnOnce(Arc<dyn Sql>) -> T,
+) -> Option<T> {
+    let (sought, times) = at;
+    let (seen, died) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+    let (count, dead, way) = (seen.clone(), died.clone(), sql.clone());
+    let tapped = tap(sql, move |to, query| {
+        let detail = record(query).and_then(|r| r["detail"].as_str().map(str::to_owned)).unwrap_or_default();
+        let is_it = text(query).contains(sought) || detail.contains(sought);
+        if !is_it || count.fetch_add(1, Ordering::SeqCst) + 1 != times {
+            return Verdict::Passes;
+        }
+        let (way, dead, does, to, query) = (way.clone(), dead.clone(), does.clone(), to.clone(), query.clone());
+        Verdict::Waits(Box::pin(async move {
+            for (node, sql) in &does {
                 let query = Query::new(sql).setting("alter_sync", 2).setting("mutations_sync", 0);
-                self.sql.execute(node, &query).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                way.execute(node, &query).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             }
-            if let Some(when) = self.dies {
+            if let Some(when) = dies {
                 if when == When::After {
-                    self.sql.execute(to, query).await.unwrap();
+                    way.execute(&to, &query).await.unwrap();
                 }
-                self.died.notify_one();
+                dead.notify_one();
                 std::future::pending::<()>().await;
             }
-        }
-        self.sql.execute(to, query).await
-    }
+        }))
+    });
+    let done = tokio::select! {
+        done = work(tapped) => Some(done),
+        () = died.notified() => None,
+    };
+    assert!(seen.load(Ordering::SeqCst) >= times, "it never came to this");
+    done
 }
 
 /// Apply everything while somebody meddles on hosts of the cluster. `None` if the program died there.
@@ -94,15 +71,12 @@ pub async fn meddle(
     dies: Option<When>,
 ) -> Option<Result<Vec<String>>> {
     let does = does.iter().map(|(host, sql)| (node(&format!("ch{host}")), (*sql).to_owned())).collect();
-    let meddler = Meddler::new(Arc::new(scene.wire()), at, does, dies);
-    meddler.watch(apply(scene, meddler.clone())).await
+    meddled(Arc::new(scene.wire()), at, does, dies, async |sql| apply(scene, sql).await).await
 }
 
 /// Apply everything over this way to the servers.
 pub async fn apply(scene: &Scene, sql: Arc<dyn Sql>) -> Result<Vec<String>> {
-    let mut target = scene.target(Arc::new(scene.wire()));
-    target.sql = sql;
-    scene.engine_with(target, scene.options()).await.apply(&scene.set(), &Request::default(), None).await
+    scene.engine_with(scene.target(sql), scene.options()).await.apply(&scene.set(), &Request::default(), None).await
 }
 
 /// Apply until it works. The ledger gives up on a host that was away only after a while.

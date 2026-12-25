@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Scene, docker, node};
-use keephouse_core::event::{Event, EventSink};
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::{Query, Sql};
 use keephouse_migrate::Options;
@@ -18,12 +17,6 @@ use keephouse_migrate::catchup::report::{Cause, Remedy, What};
 use keephouse_testkit::SimCluster;
 use serde_json::json;
 use tools::{START, assert_same, catch_up, compare, connect, gaps, gaps_of, keeper, repair, replace, tell, user};
-
-struct Quiet;
-
-impl EventSink for Quiet {
-    fn emit(&self, _event: Event) {}
-}
 
 /// Rows arrive all the time, so each replica is always a little behind.
 #[tokio::test(flavor = "multi_thread")]
@@ -65,7 +58,7 @@ async fn while_rows_arrive() {
     let start = Instant::now();
     let operation = catch_up.clone().operation(set.clone(), &shown);
     let sim = SimCluster::shape(1, 1).build();
-    let cx = OpCx { lease: operation.lease.clone(), events: Arc::new(Quiet), ..sim.op_cx() };
+    let cx = OpCx { lease: operation.lease.clone(), ..sim.op_cx() };
     let result = operation.plan.execute(&cx).await;
     operation.lease.release().await.unwrap();
     let took = start.elapsed();

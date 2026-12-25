@@ -6,10 +6,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use common::docker;
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{Error, Node, Result};
+use common::{Verdict, broken, docker, tap};
+use keephouse_core::sql::Query;
 use keephouse_migrate::cluster::Target;
 use keephouse_migrate::connect::by_address;
 use keephouse_migrate::{Engine, Goal, Options, Request, Route, Set, Source};
@@ -94,30 +92,6 @@ async fn an_old_server_is_not_changed() {
     assert_eq!(engine.status(&set).await.unwrap().migrations.len(), 1);
 }
 
-/// The connection breaks at once, and a proxy hands the INSERT to the server a little later.
-struct Late {
-    sql: Arc<dyn Sql>,
-    late: Arc<Mutex<Option<Duration>>>,
-}
-
-#[async_trait]
-impl Sql for Late {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.sql.query(node, query).await
-    }
-
-    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
-        let late = if query.sql.starts_with("INSERT INTO t") { self.late.lock().unwrap().take() } else { None };
-        let Some(late) = late else { return self.sql.execute(node, query).await };
-        let (sql, to, query) = (self.sql.clone(), node.clone(), query.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(late).await;
-            let _ = sql.execute(&to, &query).await;
-        });
-        Err(Error::Sql { node: node.name.clone(), code: None, message: "the connection broke".into() })
-    }
-}
-
 /// Nothing drops the second copy of an INSERT into a table without replication.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
@@ -130,10 +104,22 @@ async fn a_statement_that_arrives_late_is_not_sent_twice() {
     drop(connect(plain).await);
     plain().sql.execute(&node, &Query::new("CREATE DATABASE app")).await.unwrap();
     let credentials = credentials.clone().in_database("app").unwrap();
+    // The connection breaks at once, and a proxy hands the INSERT to the server this much later.
     let late = Arc::new(Mutex::new(None));
     let engine = connect(|| {
         let target = by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap();
-        Target { sql: Arc::new(Late { sql: target.sql.clone(), late: late.clone() }), ..target }
+        let (proxy, late) = (target.sql.clone(), late.clone());
+        let sql = tap(target.sql.clone(), move |node, query| {
+            let late = if query.sql.starts_with("INSERT INTO t") { late.lock().unwrap().take() } else { None };
+            let Some(late) = late else { return Verdict::Passes };
+            let (proxy, to, query) = (proxy.clone(), node.clone(), query.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(late).await;
+                let _ = proxy.execute(&to, &query).await;
+            });
+            Verdict::FailsBefore(broken(node))
+        });
+        Target { sql, ..target }
     })
     .await;
     assert_eq!(engine.cluster().database(), "app");
