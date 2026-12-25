@@ -2,33 +2,17 @@
 
 pub mod docker;
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use keephouse_bootstrap::{Disk, Layout, NodeSpec, ServerSpec};
 use keephouse_core::config::{NewNodes, SqlObjects};
 use keephouse_core::keeper::Member;
-use keephouse_core::{ClusterName, Node, NodeId, NodeState, Phase, Role};
+use keephouse_core::{ClusterName, Node, Role};
 
 pub fn server(host: &str, shard: &str) -> Node {
     Node {
-        id: NodeId::new(format!("i-{host}")),
-        cluster: ClusterName::new("prod"),
-        name: host.into(),
-        roles: BTreeSet::from([Role::Server]),
+        roles: [Role::Server].into(),
         shard: Some(shard.into()),
         replica: Some(host.into()),
-        keeper_id: None,
-        host: host.into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
+        ..Node::new(&format!("i-{host}"), "prod", host)
     }
 }
 

@@ -1053,8 +1053,6 @@ pub(crate) fn grouped<V: Ord>(pairs: impl IntoIterator<Item = (String, V)>) -> B
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use keephouse_core::{ClusterName, NodeId, NodeState, Phase};
-
     use super::*;
 
     pub fn object(key: Key, definition: &str) -> Object {
@@ -1086,26 +1084,7 @@ pub(crate) mod fixtures {
     }
 
     pub fn machine() -> Node {
-        Node {
-            id: NodeId::new("i-1"),
-            cluster: ClusterName::new("test"),
-            name: "ch1".into(),
-            roles: [].into(),
-            shard: None,
-            replica: None,
-            keeper_id: None,
-            host: "ch1".into(),
-            address: None,
-            phase: Phase::default(),
-            operation: None,
-            data_disks: None,
-            zone: None,
-            machine_type: None,
-            image: None,
-            state: NodeState::Running,
-            launched_at: None,
-            tags: [].into(),
-        }
+        Node::new("i-1", "test", "ch1")
     }
 
     /// A node of shard 01 with a database `db`.

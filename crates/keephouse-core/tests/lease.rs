@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use keephouse_core::error::{Error, Result};
 use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
 use keephouse_core::lease::{FREE, Holder, KeeperLease, LEASE_TTL, Lease, Lock, lock_path};
 use keephouse_core::plan::StopFlag;
-use keephouse_core::{ClusterName, Node, NodeId, NodeState, Phase, Role};
+use keephouse_core::{Node, Role};
 
 #[derive(Default)]
 struct FakeKeeper {
@@ -101,26 +101,7 @@ impl Keeper for FakeKeeper {
 }
 
 fn node(id: &str) -> Node {
-    Node {
-        id: NodeId::new(id),
-        cluster: ClusterName::new("c"),
-        name: "k1".into(),
-        roles: BTreeSet::from([Role::Keeper]),
-        shard: None,
-        replica: None,
-        keeper_id: Some(1),
-        host: "k1".into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
-    }
+    Node { roles: [Role::Keeper].into(), keeper_id: Some(1), ..Node::new(id, "c", "k1") }
 }
 
 async fn take(keeper: &Arc<FakeKeeper>, run: &str) -> Result<KeeperLease> {
