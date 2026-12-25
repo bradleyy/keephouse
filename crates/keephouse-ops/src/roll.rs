@@ -70,7 +70,7 @@ use keephouse_core::{Error, Node, NodeState, Refusal, Result, Role, Topology};
 use keephouse_server::system;
 use tokio::time::{Instant, sleep};
 
-use self::empty::{BeforeStop, HowItStopped, LastLook, Patient};
+use self::empty::{BeforeStop, Patient};
 use self::permit::permit;
 use self::survey::{Survey, survey};
 use self::tables::HasTables;
@@ -327,21 +327,12 @@ struct Turn {
 
 fn server_turn(operation: &OperationId, topology: &Topology, node: &Node, turn: Turn) -> Vec<Box<dyn Step>> {
     let target = &Target::of(node);
-    let has_peers = !shard_peers(topology, node).is_empty();
     // Without its only server nobody can tell about the cluster, so that one has to be fit itself. Once it
     // has the mark, it is left out as well.
     let is_lone = topology.with_role(Role::Server).count() == 1;
     let fit = || if is_lone { CheckFit::all(operation) } else { CheckFit::without(operation, target) };
-    let flush = || Flush::new(target.clone(), operation);
-    let hand_over = || HandOver::before_restart(target.clone(), operation);
-    let quiet = || WaitQuiet::new(target.clone(), operation, QUERIES);
-    let close = || CloseListeners::new(target.clone(), operation);
 
-    let mut again = vec![boxed(close()), boxed(quiet()), boxed(flush())];
     let mut steps = Vec::new();
-    if !is_lone {
-        again.insert(0, boxed(fit()));
-    }
     if !is_lone || !operation.owns(node) {
         steps.push(BeforeStop::check(target, Service::Server, operation, fit()));
     }
@@ -350,21 +341,16 @@ fn server_turn(operation: &OperationId, topology: &Topology, node: &Node, turn: 
     steps.extend([
         Patient::boxed(boxed(Mark::working(target.clone(), operation))),
         BeforeStop::drain(target, operation, LeaveTraffic::new(target.clone(), operation)),
-        BeforeStop::drain(target, operation, close()),
+        BeforeStop::drain(target, operation, CloseListeners::new(target.clone(), operation)),
         BeforeStop::drain(target, operation, PauseViews::new(target, operation)),
-        BeforeStop::drain(target, operation, quiet()),
-        BeforeStop::drain(target, operation, flush()),
+        BeforeStop::drain(target, operation, WaitQuiet::new(target.clone(), operation, QUERIES)),
+        BeforeStop::drain(target, operation, Flush::new(target.clone(), operation)),
     ]);
-    if has_peers {
-        again.push(boxed(HasTables::new(target)));
-        again.push(boxed(hand_over()));
-        steps.push(BeforeStop::drain(target, operation, hand_over()));
+    if !shard_peers(topology, node).is_empty() {
+        steps.push(BeforeStop::drain(target, operation, HandOver::before_restart(target.clone(), operation)));
     }
-    let last_look = LastLook { id: format!("last-look:{}", target.name()), target: target.clone(), steps: again };
-    steps.push(BeforeStop::drain(target, operation, last_look));
     steps.push(BeforeStop::stop(target, operation, (!is_lone).then(fit)));
-    let mut way_back = vec![boxed(HowItStopped::new(target, operation))];
-    way_back.extend(turn.while_stopped);
+    let mut way_back = turn.while_stopped;
     way_back.push(boxed(StartService::new(target.clone(), Service::Server)));
     way_back.extend(turn.after_start);
     let ready = WaitReady::new(target.clone(), READY);

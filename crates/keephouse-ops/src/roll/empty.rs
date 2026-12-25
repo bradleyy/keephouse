@@ -1,13 +1,9 @@
-//! Taking a server out of service and giving it back when that does not work out.
-//!
-//! The shared steps do the work. Two things are added here: a server whose drain fails gets its clients back, and
-//! what came in while a long step ran is looked for once more right before the stop.
+//! Taking a server out of service, and giving it its clients back when that does not work out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use keephouse_core::event::Event;
 use keephouse_core::exec::Script;
 use keephouse_core::plan::{Danger, OpCx, Step, StepState};
 use keephouse_core::text::brief;
@@ -135,8 +131,8 @@ pub(super) struct BeforeStop {
     gives_back: bool,
     /// The stop itself. It has to leave its note, so only it can say whether it is done.
     is_stop: bool,
-    /// `run` has seen that the step is done. The next look may see new work again, and that is for
-    /// [`LastLook`].
+    /// `run` has seen that the step is done. The next look may see new work again, and that is for the last look of
+    /// [`StopService`].
     is_done: AtomicBool,
 }
 
@@ -297,6 +293,8 @@ pub(super) async fn give_back(cx: &OpCx, step: &str, target: &Target, operation:
     Mark::finished(target.clone()).run(cx).await
 }
 
+pub(super) const NOTE_LABEL: &str = "look which operation was here";
+
 /// Notes are in memory, so they are gone after a reboot.
 pub(super) async fn has_note(cx: &OpCx, node: &Node, path: &str, note: &str) -> Result<bool> {
     let look = Script::new(NOTE_LABEL, format!("cat {path} 2>/dev/null\nexit 0\n"));
@@ -305,119 +303,4 @@ pub(super) async fn has_note(cx: &OpCx, node: &Node, path: &str, note: &str) -> 
 
 pub(super) async fn write_note(cx: &OpCx, node: &Node, path: &str, note: &str) -> Result<()> {
     cx.exec.put_file(node, path, note.as_bytes(), 0o644, "root:root").await
-}
-
-/// Goes through the preparation once more, for [`BeforeStop`] to repeat until nothing is left to do.
-///
-/// Each step alone can take long. Meanwhile a configuration change opens the ports, a table sends on
-/// rows, or another replica breaks.
-pub(super) struct LastLook {
-    pub id: String,
-    pub target: Target,
-    pub steps: Vec<Box<dyn Step>>,
-}
-
-#[async_trait]
-impl Step for LastLook {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn title(&self) -> String {
-        format!("Look once more whether {} can stop", self.target.name())
-    }
-
-    fn danger(&self) -> Danger {
-        Danger::Reversible
-    }
-
-    fn timeout(&self) -> Duration {
-        self.steps.iter().map(|step| step.timeout()).sum()
-    }
-
-    async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        for step in &self.steps {
-            match step.state(cx).await? {
-                StepState::Done => {}
-                other => return Ok(other),
-            }
-        }
-        Ok(StepState::Done)
-    }
-
-    async fn run(&self, cx: &OpCx) -> Result<()> {
-        for step in &self.steps {
-            if step.state(cx).await? == StepState::Ready {
-                step.run(cx).await?;
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) const NOTE_LABEL: &str = "look which operation was here";
-pub(super) const LAST_LOG_LABEL: &str = "look how ClickHouse stopped";
-/// The marker line comes from a stop that has written everything out. A start before it means that the
-/// stop was cut short. The log may leave out both.
-const LAST_LOG: &str = "log=$(clickhouse extract-from-config --config-file /etc/clickhouse-server/config.xml --key logger.log --try)\n\
-     tac \"$log\" \"$log.0\" 2>/dev/null | grep -m 1 -oE 'Application: (shutting down|Starting ClickHouse)'\nexit 0\n";
-
-/// Tells the operator when ClickHouse did not stop in an orderly way. The stop itself does not say.
-pub(super) struct HowItStopped {
-    id: String,
-    target: Target,
-    operation: OperationId,
-}
-
-/// Which operation has looked.
-const LOOKED: &str = "/run/keephouse/clickhouse-server.stop-checked-by";
-
-impl HowItStopped {
-    pub fn new(target: &Target, operation: &OperationId) -> Self {
-        Self { id: format!("check-stop:{}", target.name()), target: target.clone(), operation: operation.clone() }
-    }
-}
-
-#[async_trait]
-impl Step for HowItStopped {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn title(&self) -> String {
-        format!("Check that ClickHouse on {} stopped in an orderly way", self.target.name())
-    }
-
-    fn danger(&self) -> Danger {
-        Danger::None
-    }
-
-    async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        let node = self.target.get(cx).await?;
-        // Once it runs again, the log is about the new start.
-        if service_state(cx.exec.as_ref(), &node, Service::Server).await?.activity != Activity::Stopped {
-            return Ok(StepState::Done);
-        }
-        Ok(if has_note(cx, &node, LOOKED, self.operation.as_str()).await? { StepState::Done } else { StepState::Ready })
-    }
-
-    async fn run(&self, cx: &OpCx) -> Result<()> {
-        let node = self.target.get(cx).await?;
-        let log = said(cx, &node, &Script::new(LAST_LOG_LABEL, LAST_LOG)).await?;
-        let name = &node.name;
-        let warning = match log.trim() {
-            "Application: shutting down" => None,
-            "" => Some(format!(
-                "the log of {name} does not tell whether ClickHouse stopped in an orderly way. It needs the level \
-                 `information` for that"
-            )),
-            _ => Some(format!(
-                "ClickHouse on {name} was cut off while it stopped. Rows that reached it at the very end may be lost"
-            )),
-        };
-        if let Some(message) = warning {
-            cx.events.emit(Event::Warning { message });
-        }
-        write_note(cx, &node, LOOKED, self.operation.as_str()).await
-    }
 }

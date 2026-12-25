@@ -16,7 +16,7 @@ use keephouse_testkit::{Ask, Call, CrashPoint, Fault, Kind, On, Outcome, SimClus
 use serde_json::json;
 
 use super::blockers::jumped_over;
-use super::empty::{LAST_LOG_LABEL, NOTE_LABEL};
+use super::empty::NOTE_LABEL;
 use super::pin::PIN_PATH as PIN;
 use super::views::VIEWS;
 use super::*;
@@ -226,10 +226,9 @@ fn learn(sim: SimCluster) -> SimCluster {
         let file = ask.machine().files.get(path);
         says(file.map(|file| String::from_utf8(file.contents.clone()).unwrap()).unwrap_or_default())
     });
-    sim.on_script(LAST_LOG_LABEL, |ask, _| {
+    sim.on_script(crate::steps::LEFT_LABEL, |ask, _| {
         watch(ask);
-        let log = fact(ask.machine(), "log");
-        says(if log.is_empty() { "Application: shutting down\n".to_owned() } else { log })
+        says("orderly\nend\n")
     });
     sim.on_script(keeper::SNAPSHOT_LABEL, |ask, _| {
         let pinned = ask.machine().files.contains_key(KEEPER_PIN);
@@ -1383,7 +1382,7 @@ async fn what_comes_back_while_a_server_drains_is_dealt_with_again() {
     everybody_serves(&sim);
 }
 
-/// The other replica of the shard is read-only for that long, from the last look at `s1r1` on.
+/// The other replica of the shard is read-only for that long, from the hand-over of `s1r1` on.
 async fn restart_while_the_peer_is_broken_for(broken: Duration) -> (SimCluster, Vec<String>) {
     let sim = apart(NEW);
     let mut cx = sim.op_cx();
@@ -1443,24 +1442,6 @@ async fn a_keeper_that_still_runs_the_old_version_stops_the_upgrade() {
     let sim = with(keepers_left(), "k1", "ignores-packages", "yes");
     halts(&sim, Command::upgrade(Service::Keeper, NEW), "wrong-version").await;
     assert_eq!((version(&sim, "k2"), version(&sim, "k3")), (OLD.to_owned(), OLD.to_owned()));
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unorderly_stop_is_told() {
-    for (log, part) in [("\n", "does not tell"), ("Application: Starting ClickHouse\n", "was cut off")] {
-        let sim = with(small(NEW), "s1r1", "log", log);
-        let told = Arc::new(Mutex::new(String::new()));
-        let mut cx = sim.op_cx();
-        let warnings = told.clone();
-        cx.events = Arc::new(Watcher(move |event| {
-            if let Event::Warning { message } = event {
-                *warnings.lock().unwrap() += &message;
-            }
-        }));
-        Command::restart(Service::Server, Some("s1r1")).run_in(cx).await.unwrap();
-        let told = told.lock().unwrap().clone();
-        assert!(told.contains(part), "{told}");
-    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -133,7 +133,6 @@ pub fn learn(sim: SimCluster) -> SimCluster {
         says("")
     });
     sim.on_script("look which operation was here", |ask, script| says(named(ask, script)));
-    sim.on_script("look how ClickHouse stopped", |_, _| says("Application: shutting down\n"));
     sim.on_script("look at the Keeper snapshots", |ask, _| {
         says(format!("format 6\n{}", fact(ask.machine(), "snapshot")))
     });
