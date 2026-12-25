@@ -9,7 +9,7 @@ use keephouse_bootstrap::{OLD_JOINS, compatibility_pin};
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::exec::Output;
 use keephouse_core::plan::{Danger, StepState};
-use keephouse_core::sql::{Rows, Sql};
+use keephouse_core::sql::Rows;
 use keephouse_core::{Role, tags};
 use keephouse_testkit::state::{File, Machine};
 use keephouse_testkit::{Ask, Call, CrashPoint, Fault, Kind, On, Outcome, SimCluster, crash_everywhere};
@@ -20,8 +20,8 @@ use super::empty::NOTE_LABEL;
 use super::pin::PIN_PATH as PIN;
 use super::views::VIEWS;
 use super::*;
-use crate::begin::{MigrationLock, begin};
-use crate::testing::{closed, get, rules, set, teach};
+use crate::begin::begin;
+use crate::testing::{Idle, closed, get, rules, set, teach};
 
 mod guards;
 mod interrupted;
@@ -324,15 +324,6 @@ fn shared(version: &str) -> SimCluster {
     learn(teach(SimCluster::shape(2, 2).table("app.events", 5).version(version)))
 }
 
-struct NoMigration;
-
-#[async_trait]
-impl MigrationLock for NoMigration {
-    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
-
 #[derive(Clone)]
 enum Command {
     Restart(Restart),
@@ -377,7 +368,7 @@ impl Command {
     /// As `kh` does it.
     async fn run_in(&self, cx: OpCx) -> Result<Vec<String>> {
         let (kind, subject) = self.kind_and_subject();
-        let begun = begin(cx, kind, &subject, "test", &NoMigration).await?;
+        let begun = begin(cx, kind, &subject, "test", &Idle).await?;
         let plan = match self.plan(&begun.cx, &begun.operation).await {
             Ok(plan) => plan,
             Err(error) => {

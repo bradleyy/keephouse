@@ -5,27 +5,16 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bucket::{Held, JOB, add_proxy, add_table, restart, servers, until_runs, with_bucket, world};
 use keephouse_core::lease::Lock;
 use keephouse_core::plan::{Danger, StopFlag};
-use keephouse_core::sql::Sql;
-use keephouse_core::{ClusterName, Error, Node, Refusal};
+use keephouse_core::{ClusterName, Error, Refusal};
 use keephouse_testkit::state::{Login, State};
 use keephouse_testkit::{Fault, Kind as Call, On, SimCluster, crash_everywhere};
 
 use super::*;
-use crate::begin::{MigrationLock, begin};
-use crate::testing::{get, rules, set};
-
-struct NoMigrations;
-
-#[async_trait]
-impl MigrationLock for NoMigrations {
-    async fn holder(&self, _sql: &dyn Sql, _servers: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
+use crate::begin::begin;
+use crate::testing::{Idle, get, rules, set};
 
 fn place() -> Place {
     Place::new("s3://bucket/x", Some("eu-west-1"), &ClusterName::new("sim")).unwrap()
@@ -34,7 +23,7 @@ fn place() -> Place {
 /// `kh backup create`, from the first call to the last.
 async fn back_up(sim: SimCluster, kind: Kind) -> Result<()> {
     let name = next_name(&sim.op_cx(), &place(), kind).await?;
-    let begun = begin(sim.op_cx(), CREATE, &name, "test", &NoMigrations).await?;
+    let begun = begin(sim.op_cx(), CREATE, &name, "test", &Idle).await?;
     match create(&begun.cx, &place(), &name).await {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {
@@ -49,7 +38,7 @@ async fn full(sim: SimCluster) -> Result<()> {
 }
 
 async fn put_back(sim: SimCluster, name: String, wanted: Wanted) -> Result<()> {
-    let begun = begin(sim.op_cx(), RESTORE, &wanted.subject(&name), "test", &NoMigrations).await?;
+    let begun = begin(sim.op_cx(), RESTORE, &wanted.subject(&name), "test", &Idle).await?;
     let plan = restore(&begun.cx, &begun.topology, &begun.operation, &place(), &name, &wanted).await;
     match plan {
         Ok(plan) => begun.execute(&plan).await,
@@ -61,7 +50,7 @@ async fn put_back(sim: SimCluster, name: String, wanted: Wanted) -> Result<()> {
 }
 
 async fn clean(sim: SimCluster, keep: u32) -> Result<()> {
-    let begun = begin(sim.op_cx(), PRUNE, "sim", "test", &NoMigrations).await?;
+    let begun = begin(sim.op_cx(), PRUNE, "sim", "test", &Idle).await?;
     match prune(&begun.cx, &place(), NonZeroU32::new(keep).unwrap()).await {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {

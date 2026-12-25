@@ -7,30 +7,17 @@ mod version;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use keephouse_core::config::{NewNodes, SqlObjects};
 use keephouse_core::plan::{Danger, StepState};
-use keephouse_core::sql::{Rows, Sql};
+use keephouse_core::sql::Rows;
 use keephouse_core::{ClusterName, DataDisk, DiskKind};
-use keephouse_testkit::{CrashPoint, Fault, Kind, On, SimCluster, crash_everywhere};
+use keephouse_testkit::{CrashPoint, Fault, Kind, On, SimCluster};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::begin::{MigrationLock, begin};
+use crate::begin::begin;
 use crate::nodes::{OLD_NAMES, OTHER_LISTS};
-use crate::testing::{get, op, rules, set, teach};
-
-/// No migration is running.
-struct Idle;
-
-#[async_trait]
-impl MigrationLock for Idle {
-    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
-
-const LISTS_FILE: &str = "/etc/clickhouse-server/config.d/zz-keephouse-cluster.xml";
+use crate::testing::{Idle, LISTS_FILE, get, lists, live, op, rules, set, teach, torture};
 
 fn table(column: &'static str, values: impl IntoIterator<Item = Value>) -> Rows {
     Rows { columns: vec![column.into()], rows: values.into_iter().map(|value| vec![value]).collect() }
@@ -131,55 +118,11 @@ async fn removed(sim: SimCluster, node: &str, policy: RemovalPolicy) -> Result<(
     }
 }
 
-/// Kill the command at every call, and then lose every single reply. In the end `check` must hold.
-async fn torture<Fut: Future<Output = Result<()>>>(
-    build: impl Fn() -> SimCluster,
-    command: impl Fn(SimCluster) -> Fut,
-    check: impl Fn(&SimCluster),
-) {
-    let crashes = crash_everywhere(&build, &command, &check).await;
-    assert!(crashes > 200, "only {crashes} crashes were tried, so the command did next to nothing");
-
-    let sim = build();
-    command(sim.clone()).await.unwrap();
-    let mut before = BTreeMap::new();
-    for call in sim.journal().0 {
-        let skip: &mut u32 = before.entry(call.kind.as_str()).or_default();
-        let sim = build();
-        sim.inject(On::next(call.kind).after(*skip), Fault::ReplyLost);
-        *skip += 1;
-        let mut result = command(sim.clone()).await;
-        if result.is_err() {
-            result = command(sim.clone()).await;
-        }
-        if let Err(error) = result {
-            panic!("the reply to `{call}` was lost, and running it again failed: {error}\n{}", sim.journal());
-        }
-        sim.journal().assert_all_answered();
-        check(&sim);
-    }
-}
-
-fn live(sim: &SimCluster) -> Vec<String> {
-    let mut live: Vec<_> =
-        sim.with(|state| state.machines.iter().filter(|m| m.is_live()).map(|m| m.name().to_owned()).collect());
-    live.sort();
-    live
-}
-
 fn members(sim: &SimCluster) -> Vec<u32> {
     sim.with(|state| {
         assert!(state.has_quorum());
         state.keeper.members.keys().copied().collect()
     })
-}
-
-/// The hosts that a server lists, first the servers and then the Keeper nodes.
-fn lists(sim: &SimCluster, server: &str) -> (Vec<String>, Vec<String>) {
-    let file = sim.with(|state| String::from_utf8(state.machine(server).files[LISTS_FILE].contents.clone()).unwrap());
-    let (servers, keepers) = file.split_once("</remote_servers>").unwrap();
-    let hosts = |text: &str| text.split("<host>").skip(1).map(|h| h.split('<').next().unwrap().to_owned()).collect();
-    (hosts(servers), hosts(keepers))
 }
 
 fn is_in_service(sim: &SimCluster, node: &str) {
@@ -212,8 +155,8 @@ fn came_in_order(sim: &SimCluster, new: &str) {
     assert!(created < compared && compared < listed && listed < serves, "{journal}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_new_replica_is_complete_before_anybody_uses_it() {
+#[test]
+fn a_new_replica_is_complete_before_anybody_uses_it() {
     let build = || {
         let sim = shard_of(2);
         // Keeper remembers a replica that was removed by hand.
@@ -235,12 +178,11 @@ async fn a_new_replica_is_complete_before_anybody_uses_it() {
             assert_eq!(sim.node("s1r4").replica.as_deref(), Some("s1r4"));
             destroyed_nothing(sim);
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_new_keeper_node_gets_an_id_that_nobody_had() {
+#[test]
+fn a_new_keeper_node_gets_an_id_that_nobody_had() {
     torture(
         || shard_of(1),
         |sim| added(sim, NewRoles::Keeper),
@@ -253,12 +195,11 @@ async fn a_new_keeper_node_gets_an_id_that_nobody_had() {
             assert_eq!(lists(sim, "s1r1").1, ["k1.sim", "k2.sim", "k3.sim", "k4.sim"]);
             destroyed_nothing(sim);
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_node_can_come_with_both_roles() {
+#[test]
+fn a_node_can_come_with_both_roles() {
     let roles = NewRoles::Both { shard: "1".into() };
     torture(
         || ready(SimCluster::shape(1, 3)),
@@ -274,8 +215,7 @@ async fn a_node_can_come_with_both_roles() {
                 assert_eq!(lists(sim, server), (all.clone(), all), "{server}");
             }
         },
-    )
-    .await;
+    );
 }
 
 /// The second run finds the operation of the first by itself.
@@ -323,8 +263,8 @@ fn went_in_order(sim: &SimCluster, node: &str) {
     sim.with(|state| assert!(state.keeper.replicas.values().all(|names| !names.contains(node))));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_replica_leaves_when_nothing_is_on_its_way_to_it() {
+#[test]
+fn a_replica_leaves_when_nothing_is_on_its_way_to_it() {
     let build = || {
         let sim = shard_of(3);
         set(&sim, "s1r1", "pending", "async .\nbuffer app.b\ndistributed app.d");
@@ -352,12 +292,11 @@ async fn a_replica_leaves_when_nothing_is_on_its_way_to_it() {
             assert_eq!(get(sim, "s1r3", "pending").unwrap(), "distributed app.to_all");
             assert_eq!(members(sim), [1, 2, 3]);
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_node_with_both_roles_leaves_keeper_too() {
+#[test]
+fn a_node_with_both_roles_leaves_keeper_too() {
     let build = || {
         let sim = ready(SimCluster::shape(1, 4).colocated_keepers(4));
         sim.with(|state| state.set_leader(1));
@@ -377,12 +316,11 @@ async fn a_node_with_both_roles_leaves_keeper_too() {
                 assert_eq!(lists(sim, server), (left.clone(), left), "{server}");
             }
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_keeper_node_leaves() {
+#[test]
+fn a_keeper_node_leaves() {
     let build = || {
         let sim = ready(SimCluster::shape(1, 1).separate_keepers(4));
         sim.with(|state| state.set_leader(4));
@@ -399,8 +337,7 @@ async fn a_keeper_node_leaves() {
             sim.journal().assert_order(&["keeper_remove", "k4 terminate"]);
             assert_eq!(sim.journal().count("detach_traffic"), 0);
         },
-    )
-    .await;
+    );
 }
 
 async fn planned_add(sim: &SimCluster, roles: &NewRoles) -> Result<Plan> {

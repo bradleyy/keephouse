@@ -291,7 +291,8 @@ fn a_silent_replica_is_given_up_and_built_again() {
         go_silent(&sim);
         sim
     };
-    torture_with(accept_unknown(), build, "s1r1", |sim| {
+    let command = |sim| same_operation(sim, "s1r1", accept_unknown());
+    crate::testing::torture(build, command, |sim| {
         assert_new_name(sim);
         sim.journal().assert_order(&[
             "launch",
