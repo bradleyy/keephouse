@@ -1,48 +1,13 @@
 //! `kh restart` and `kh upgrade`: one node at a time, so that the cluster goes on serving.
 //!
-//! [`restart`], [`upgrade`] and [`finish_upgrade`] look at the live cluster, refuse what is not safe, and
-//! return the plan for what is left to do. Nodes that are done already are not in it, so the same command
-//! goes on after an interruption. Call them with the lock held, on the context that
-//! [`crate::begin::begin`] returns, and give `begin` the constant and the subject that belong to the
-//! request:
+//! [`restart`], [`upgrade`] and [`finish_upgrade`] return the plan for what is left to do. Call them with
+//! the lock held. A run that was killed can leave a node down or without clients, and the next one brings
+//! that node back in any case. When something speaks against going on with the others, the first
+//! `will_not` line says so and the last step stops with the reasons.
 //!
-//! ```no_run
-//! # use keephouse_core::plan::OpCx;
-//! # use keephouse_core::Result;
-//! # use keephouse_ops::begin::{MigrationLock, begin};
-//! # use keephouse_ops::observe::Service;
-//! # use keephouse_ops::roll::{UPGRADE, Upgrade, resolve, upgrade};
-//! # async fn example(cx: OpCx, migrations: &'static dyn MigrationLock) -> Result<()> {
-//! // Once: the plan and every later run have to mean the same version.
-//! let version = resolve(&cx, Service::Server, "26.8").await?;
-//! let request = Upgrade { service: Service::Server, version, downgrade: false, accept_outage: false };
-//! let begun = begin(cx, UPGRADE, &request.subject(), "host 1", migrations).await?;
-//! match upgrade(&begun.cx, &begun.operation, &request).await {
-//!     Ok(plan) => begun.execute(&plan).await,
-//!     Err(refused) => {
-//!         begun.release().await;
-//!         Err(refused)
-//!     }
-//! }
-//! # }
-//! ```
-//!
-//! ## After an interruption
-//!
-//! A run that was killed can leave a node down or without clients. The next run brings that node back in
-//! any case. When something speaks against going on with the others, the plan says so in its first
-//! `will_not` line, and its last step stops with the reasons. Otherwise the reasons are an error at once.
-//!
-//! ## An upgrade has two halves
-//!
-//! While servers of two versions share tables, the new ones must not write what the old ones cannot
-//! read. So [`upgrade`] first puts a file with ClickHouse's `compatibility` setting on every server, and
-//! leaves it there. Until it goes, the old version can be installed again. [`finish_upgrade`] removes it
-//! and restarts the servers once more; after that there is no way back.
-//!
-//! Keeper is upgraded by a run of its own, after the servers. On a machine that has both, the packages of
-//! the server bring the new Keeper along, and it starts to run with the next start of
-//! `clickhouse-keeper`.
+//! While servers of two versions share tables, the new ones must not write what the old ones cannot read.
+//! So [`upgrade`] leaves a file with the `compatibility` setting on every server, and until
+//! [`finish_upgrade`] removes it the old version can be installed again.
 
 mod blockers;
 mod empty;

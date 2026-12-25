@@ -1,37 +1,8 @@
 //! Add a node to the cluster, or remove one.
 //!
-//! [`add`] and [`remove`] look at the cluster, change nothing, and give back a plan or the reasons why
-//! there is none. Planned again after a crash, with the same [`OperationId`], they give the same plan,
-//! and what is done already is skipped.
-//!
 //! A new replica gets its tables and all their data first. Only then do the other servers list it, and
 //! last come the clients. A node that leaves goes the other way: first no server and no client sends it
 //! anything, then it hands over what only it has, and only then is it destroyed.
-//!
-//! [`begin_removal`] takes the lock for [`remove`]. It also takes over a node that an unfinished [`add`] or
-//! [replacement](crate::replace) has launched, so one that cannot be finished is given up by removing its node.
-//!
-//! To show a plan before anybody takes the lock, make it from [`preview`](crate::begin::preview) or
-//! [`preview_removal`].
-//!
-//! ```no_run
-//! # use keephouse_core::{Result, plan::OpCx};
-//! # use keephouse_ops::begin::{MigrationLock, begin};
-//! # use keephouse_ops::replace::Setup;
-//! # use keephouse_ops::scale::{self, NewRoles};
-//! # async fn example(cx: OpCx, setup: Setup<'_>, migrations: &'static dyn MigrationLock) -> Result<()> {
-//! let roles = NewRoles::Server { shard: "1".into() };
-//! let begun = begin(cx, scale::ADD, &roles.subject(), "host 1", migrations).await?;
-//! let plan = scale::add(&begun.cx, &begun.topology, &begun.operation, &roles, &setup).await;
-//! match plan {
-//!     Ok(plan) => begun.execute(&plan).await,
-//!     Err(error) => {
-//!         begun.release().await;
-//!         Err(error)
-//!     }
-//! }
-//! # }
-//! ```
 
 mod find;
 mod names;

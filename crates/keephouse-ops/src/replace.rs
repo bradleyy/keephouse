@@ -1,63 +1,19 @@
-//! Replace a node: `kh node replace`.
+//! Replace a node: `kh node replace`. What is true in the cluster decides how:
 //!
-//! What is true in the cluster decides how, and the plan says it:
-//!
-//! 1. **The data disk can move.** The node goes on under its name on a new machine with the same disk. The
-//!    new machine is installed first. Then the old one is emptied, stopped and switched off. A machine that
-//!    does not answer is switched off without that: what it had is on the disk.
+//! 1. **The data disk can move.** The node goes on under its name on a new machine with the same disk.
 //! 2. **The disk is part of the machine, and ClickHouse on it answers.** A new replica under a new name
-//!    gets everything from the others while the old one still serves. Then the old one is emptied and
-//!    stopped, the gate proves that the new one has every part, and only then the old one is destroyed.
-//! 3. **The data is lost with the machine.** Every other node is identified, and what only the lost one had
-//!    is counted: giving it up takes the operator's word. Keeper forgets the lost replica, and a new one
-//!    under a new name gets everything from the others. Should the lost server show a sign of life before its
-//!    machine is destroyed, the command stops. The next run then goes the second way.
+//!    gets everything from the others while the old one still serves. The old one is destroyed when the
+//!    gate has proved that the new one has every part.
+//! 3. **The data is lost with the machine.** What only the lost one had is counted, and giving it up takes
+//!    the operator's word. Should it show a sign of life, the command stops.
 //!
-//! A node that runs only Keeper is replaced by a new member.
+//! A live Keeper member goes only after the new one has joined, a dead one before. When the disk moves,
+//! the new machine has the host name of the old one, and Keeper takes no two members on one host: there
+//! the old one goes first, and only while the others are a majority of what remains.
 //!
-//! ## Keeper on the same machine
-//!
-//! A live member goes only after the new one has joined, a dead one before. When the disk moves, the new
-//! machine has the host name of the old one, and Keeper takes no two members on one host. So there the old
-//! one goes first, and it does so only while the others are a majority of what remains. The new member
-//! always gets an id that was never used.
-//!
-//! ## The version
-//!
-//! A new replica runs what its shard runs now, and the older version when an upgrade is under way there. A disk that
-//! moves needs the version that wrote it, or a newer one. The machine is compared with that before it gets any data, and
-//! the server again before the old machine goes. When an upgrade is not finished, the new server gets the same
-//! compatibility pin as the others.
-//!
-//! ## Running it again
-//!
-//! [`plan`] looks at the cluster every time and leaves out nothing that matters: steps that are done show
-//! as done. Tags on the machines carry what a later run cannot find out any more, such as the id of a disk
-//! that is between two machines, or that the new server has everything.
-//!
-//! A new machine that dies is replaced by another one. What it left in Keeper goes, and a disk that it had
-//! already moves on.
-//!
-//! When the old server cannot be emptied or stopped, or the gate stays shut, it goes back into service. The gate
-//! also stays shut when the log does not show that ClickHouse wrote everything out before it ended. After the
-//! gate the command only goes forward. A run that is killed in between leaves the server closed until the next
-//! run, and that one gets to the gate or brings the server back before it waits for anything else.
-//!
-//! ```no_run
-//! # use keephouse_core::{Result, guard::RemovalPolicy, plan::OpCx};
-//! # use keephouse_ops::begin::{MigrationLock, begin};
-//! # use keephouse_ops::replace::{self, Setup};
-//! # async fn example(cx: OpCx, setup: Setup<'_>, migrations: &'static dyn MigrationLock) -> Result<()> {
-//! let begun = begin(cx, replace::KIND, "s1r1", "host 1", migrations).await?;
-//! match replace::plan(&begun, RemovalPolicy::default(), &setup).await {
-//!     Ok(ready) => begun.execute(&ready.plan).await,
-//!     Err(error) => {
-//!         begun.release().await;
-//!         Err(error)
-//!     }
-//! }
-//! # }
-//! ```
+//! Tags on the machines carry what a later run cannot find out any more, such as the id of a disk that is
+//! between two machines. When the old server cannot be emptied or stopped, or the gate stays shut, it goes
+//! back into service. After the gate the command only goes forward.
 
 mod facts;
 mod lost;
