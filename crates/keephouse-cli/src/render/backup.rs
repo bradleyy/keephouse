@@ -83,5 +83,6 @@ pub fn report(report: &Report, look: Look) -> String {
     if report.is_sound() {
         page.line(Tone::Plain, NO_PROOF);
     }
+    list(&mut page, Tone::Caution, "What is not in it:", &report.backup.notes);
     page.finish()
 }

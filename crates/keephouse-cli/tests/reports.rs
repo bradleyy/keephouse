@@ -504,7 +504,7 @@ async fn a_check_of_a_backup_says_what_is_broken() {
     let mut all = String::new();
     for (problems, code) in [(vec![], ExitCode::Ok), (vec!["shard 2: data/x.bin is missing"], ExitCode::Findings)] {
         let problems: Vec<String> = problems.into_iter().map(Into::into).collect();
-        let report = backup::Report { backup: saved("20261223T020000Z-full", None, &[]), problems };
+        let report = backup::Report { backup: saved("20261223T020000Z-full", None, &["rows of app.lone"]), problems };
         let backend = FakeBackend { verified: Some(report.clone()), ..FakeBackend::default() };
         let line = "backup verify 20261223T020000Z-full --location s3://b/x";
         let ran = on_a_screen(&backend, line).await;
