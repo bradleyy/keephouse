@@ -183,7 +183,7 @@ async fn nobody_asks_for_a_name_that_is_not_set_yet() {
     sim.on_script(RESOLVE_LABEL, |ask, script| {
         let is_set = ask.state.names.contains_key("s1r9.sim");
         assert!(is_set, "asked too early: {}", script.body);
-        Ok(says(&format!("{} STREAM s1r9.sim\n", ask.state.machine("s1r2").address)))
+        Ok(says(format!("{} STREAM s1r9.sim\n", ask.state.machine("s1r2").address)))
     });
     run(&sim, vec![Box::new(MoveName::new("s1r9.sim", to))]).await.unwrap();
 }
