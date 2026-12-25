@@ -124,7 +124,15 @@ impl Lab {
         docker_ok(&["build", "-q", "-t", &image, "--build-arg", &format!("BASE={base}"), "-"], DOCKERFILE).await;
         let unique = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() % 1_000_000;
         let lab = Self { id: format!("{PREFIX}-{name}-{}-{unique}", version.replace('.', "")), version };
-        let mut args = vec!["create", "--name", &lab.id, "--memory=1500m", "--cpus=2", "--cgroupns=private"];
+        let mut args = vec![
+            "create",
+            "--name",
+            &lab.id,
+            "--memory=1500m",
+            "--ulimit=nofile=1048576:1048576",
+            "--cpus=2",
+            "--cgroupns=private",
+        ];
         args.extend([own_cgroups().await, "--tmpfs=/run", "--tmpfs=/run/lock", "--cap-add=SYS_PTRACE"]);
         args.extend(options.data.unwrap_or(&["--tmpfs=/var/lib/clickhouse:size=1g"]));
         args.extend(options.docker);

@@ -204,6 +204,8 @@ async fn create(new: &NewContainer<'_>, name: &str, host: Option<&str>, slot: &s
     args.extend(["--cap-add", "SYS_PTRACE"]);
     // Docker's own filter refuses `unshare` even to `docker exec --privileged`, and the trial of a new version needs it.
     args.extend(["--security-opt", "seccomp=unconfined"]);
+    // What the package of ClickHouse asks systemd for. Docker's own limit can be far lower.
+    args.extend(["--ulimit", "nofile=1048576:1048576"]);
     // Room for a clean shutdown before Docker pulls the plug.
     args.extend(["--stop-timeout", "120", "--publish", "127.0.0.1::8123", "--publish", "127.0.0.1::9000"]);
     for mount in &mounts {
