@@ -270,11 +270,8 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
     }
     let targets: Vec<Name> = found.targets.iter().map(plain).collect();
     for target in &targets {
-        let database = target.database.as_deref().unwrap_or(&target.name);
-        if [OWN_DATABASE, "system", "information_schema"].iter().any(|d| database.eq_ignore_ascii_case(d))
-            && (target.database.is_some() || works_on_a_database(found.kind))
-        {
-            return Err(format!("the database `{database}` is not for migrations to change"));
+        if target.database.is_some() || works_on_a_database(found.kind) {
+            may_change(target.database.as_ref().unwrap_or(&target.name))?;
         }
     }
     // Settings of a new table are another matter.
@@ -363,11 +360,10 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
             destroys: found.deduplicate,
         }),
         Kind::System => {
-            // Each command names its tables in its own way.
+            // Each command names its tables in its own way, also as `'database.name'`.
             let words = Tokens::of(statement.text);
-            let word = |at| words.name(at).or_else(|| words.string(at)).unwrap_or_default();
-            if (0..words.len()).any(|at| word(at).split('.').next() == Some(OWN_DATABASE)) {
-                return Err(format!("the database `{OWN_DATABASE}` is not for migrations to change"));
+            for name in (1..words.len()).filter_map(|at| words.name(at).or_else(|| words.string(at))) {
+                may_change(name.split('.').next().unwrap_or_default())?;
             }
             quiet(run(None, Reach::Host, true))
         }
@@ -439,6 +435,13 @@ fn thing(object: Object) -> Option<Thing> {
         Object::Function => Some(Thing::Function),
         _ => None,
     }
+}
+
+fn may_change(database: &str) -> Result<(), String> {
+    if [OWN_DATABASE, "system", "information_schema"].iter().any(|kept| database.eq_ignore_ascii_case(kept)) {
+        return Err(format!("the database `{database}` is not for migrations to change"));
+    }
+    Ok(())
 }
 
 fn works_on_a_database(kind: Kind) -> bool {
@@ -792,6 +795,7 @@ mod tests {
             ("DROP DATABASE keephouse", "not for migrations"),
             ("SYSTEM STOP FETCHES keephouse.migrations", "not for migrations"),
             ("SYSTEM DROP REPLICA 'r1' FROM DATABASE keephouse", "not for migrations"),
+            ("SYSTEM STOP MERGES system.query_log", "not for migrations"),
             ("TRUNCATE ALL TABLES FROM db", "one table"),
             ("INSERT INTO t SELECT 1 SETTINGS max_threads = 1, distributed_foreground_insert = 0", "keephouse sets it"),
             ("INSERT INTO t SETTINGS insert_deduplication_token = 'x' SELECT 1", "keephouse sets it"),
