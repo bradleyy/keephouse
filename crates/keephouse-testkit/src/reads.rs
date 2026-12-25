@@ -1,72 +1,81 @@
-//! Answers for the queries of `keephouse_server::system`, where the model holds the facts.
+//! The statements that the simulator answers from its state without a responder, those that change nothing.
 //!
-//! Each pattern fixes the tables, filters and order of a query and leaves out the expressions, whose
-//! results are computed here. `tests/docker.rs` runs the real functions over the simulator and over a
-//! real server, and compares. The other queries there (disks, mutations, processes and so on) are
-//! about things that the model does not have; a test answers them with `SimCluster::on_sql`.
+//! Most are the queries of `keephouse_server::system`. The others there are about things that the model does not have,
+//! such as disks and mutations; a test answers them with `SimCluster::on_sql`. `tests/docker.rs` compares the answers
+//! with those of a real server.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use keephouse_core::error::Result;
-use keephouse_core::sql::Rows;
+use keephouse_core::sql::{Rows, ident};
 use serde_json::{Value, json};
 
-use crate::builtin::{cluster_members, replicas_seen, replicated};
 use crate::respond::{Ask, matches};
-use crate::state::{Replica, Table};
+use crate::state::{Machine, Replica, State, Table};
 
-const SERVER: &str = "SELECT hostName() AS host_name, version() AS version, toString(serverUUID()) AS uuid, \
-    uptime() AS uptime_secs";
-const GRANT: &str = "CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*, SELECT ON system.*";
+/// How long a server tries before it says that `system.zookeeper` cannot be read.
+const LOST_KEEPER: Duration = Duration::from_secs(140);
+
 /// Stands before one `SELECT 1 FROM system.x` for each table. The plan shows what the server hides from this user.
 const PLAN: &str = "EXPLAIN PLAN json = 1, optimize = 0, description = 0 ";
 const UNION: &str = " UNION ALL ";
 
-/// Each query with the table it reads. The first two read none and stand for themselves.
-const QUERIES: [(&str, &str); 8] = [
-    (SERVER, SERVER),
-    (GRANT, GRANT),
-    ("system.asynchronous_loader", "SELECT countIf(...) AS waiting, ... FROM system.asynchronous_loader AS l"),
-    ("system.replicas", "SELECT r.database AS database, ... FROM system.replicas AS r ORDER BY database, table"),
+type Answer = fn(&mut Ask, &str) -> Result<Rows>;
+
+/// A pattern fixes the tables, filters and order of a query and leaves out the expressions, whose results are
+/// computed here.
+const READS: [(&str, Answer); 15] = [
+    ("SELECT 1", |_, _| Ok(rows(["1"], [[json!(1)]]))),
+    ("SELECT version()", |ask, _| Ok(rows(["version()"], [[json!(ask.machine().clickhouse.version)]]))),
+    ("SELECT hostName()", |ask, _| Ok(rows(["hostName()"], [[json!(ask.machine().name())]]))),
+    ("SELECT macro, substitution FROM system.macros", |ask, _| {
+        let macros = ask.machine().clickhouse.macros.iter();
+        Ok(rows(["macro", "substitution"], macros.map(|(name, value)| [json!(name), json!(value)])))
+    }),
+    ("SELECT name FROM system.zookeeper WHERE path = '...' AND name = '...'", key),
+    // Only the names: the model does not know what a user may do.
+    ("SHOW ACCESS", |ask, _| {
+        let users = ask.machine().clickhouse.users.keys();
+        Ok(rows(["ACCESS"], users.map(|name| [json!(format!("CREATE USER {}", ident(name)))])))
+    }),
+    // A dropped table is gone at once.
+    ("SELECT database, table, uuid FROM system.dropped_tables", |_, _| Ok(Rows::default())),
+    ("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*, SELECT ON system.*", |_, _| Ok(rows(["result"], [[json!(1)]]))),
     (
-        "system.replication_queue",
+        "SELECT hostName() AS host_name, version() AS version, toString(serverUUID()) AS uuid, uptime() AS uptime_secs",
+        server,
+    ),
+    // A server answers here only when it has loaded its tables.
+    ("SELECT countIf(...) AS waiting, ... FROM system.asynchronous_loader AS l", |_, _| {
+        Ok(rows(["waiting", "failed", "failures"], [[json!(0), json!(0), json!([])]]))
+    }),
+    ("SELECT r.database AS database, ... FROM system.replicas AS r ORDER BY database, table", replicas),
+    (
         "SELECT database, table, type AS kind, count() AS entries, ... FROM system.replication_queue AS q \
          GROUP BY database, table, kind ORDER BY database, table, kind",
+        queue,
     ),
     (
-        "system.tables",
         "SELECT database, name, toString(t.uuid) AS uuid, ... FROM system.tables AS t WHERE NOT is_temporary \
          AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY database, name",
+        tables,
     ),
     (
-        "system.clusters",
         "SELECT cluster, shard_num, replica_num, ... FROM system.clusters AS c ORDER BY cluster, shard_num, replica_num",
+        clusters,
     ),
-    ("system.zookeeper_connection", "SELECT name, host, port, ... FROM system.zookeeper_connection AS z ORDER BY name"),
+    ("SELECT name, host, port, ... FROM system.zookeeper_connection AS z ORDER BY name", keeper),
 ];
 
-/// The table that this query reads. `None` when it is another statement.
-pub(crate) fn table_of(sql: &str) -> Option<&'static str> {
+/// `None` when it is another statement.
+pub(crate) fn answer(ask: &mut Ask, sql: &str) -> Option<Result<Rows>> {
     if let Some(reads) = sql.strip_prefix(PLAN) {
         let name = |text: &str| text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         let whole = |read: &str| read.strip_prefix("SELECT 1 FROM system.").is_some_and(name);
-        return reads.split(UNION).all(whole).then_some(PLAN);
+        return reads.split(UNION).all(whole).then(|| Ok(plan(reads)));
     }
-    QUERIES.into_iter().find(|(_, pattern)| matches(pattern, sql)).map(|(table, _)| table)
-}
-
-/// Answer the query that reads `table`.
-pub(crate) fn answer(ask: &Ask, table: &str, sql: &str) -> Result<Rows> {
-    Ok(match table {
-        // A server answers here only when it has loaded its tables.
-        "system.asynchronous_loader" => rows(["waiting", "failed", "failures"], [[json!(0), json!(0), json!([])]]),
-        "system.replicas" => replicas(ask),
-        "system.replication_queue" => queue(ask),
-        "system.tables" => tables(ask),
-        "system.clusters" => clusters(ask),
-        "system.zookeeper_connection" => keeper(ask)?,
-        GRANT => rows(["result"], [[json!(1)]]),
-        PLAN => plan(sql),
-        _ => server(ask),
-    })
+    READS.into_iter().find(|(pattern, _)| matches(pattern, sql)).map(|(_, answer)| answer(ask, sql))
 }
 
 fn rows<const N: usize>(columns: [&str; N], rows: impl IntoIterator<Item = [Value; N]>) -> Rows {
@@ -74,25 +83,37 @@ fn rows<const N: usize>(columns: [&str; N], rows: impl IntoIterator<Item = [Valu
 }
 
 /// The model has no row policies, so nothing stands between the user and the tables.
-fn plan(sql: &str) -> Rows {
-    let reads: Vec<_> = sql.split(UNION).map(|_| json!({"Node Type": "ReadFromSystemTables"})).collect();
+fn plan(reads: &str) -> Rows {
+    let reads: Vec<_> = reads.split(UNION).map(|_| json!({"Node Type": "ReadFromSystemTables"})).collect();
     let plan = json!([{"Plan": {"Node Type": "Union", "Plans": reads}}]);
     rows(["explain"], [[json!(plan.to_string())]])
+}
+
+/// One key of Keeper, by its folder and its name.
+fn key(ask: &mut Ask, sql: &str) -> Result<Rows> {
+    if !ask.state.has_quorum() {
+        ask.takes = LOST_KEEPER;
+        return Err(ask.sql_error(999, "Coordination::Exception: Connection loss"));
+    }
+    let mut quoted = sql.split('\'').skip(1).step_by(2);
+    let (folder, name) = (quoted.next().unwrap_or_default(), quoted.next().unwrap_or_default());
+    let there = ask.state.keeper.keys.contains_key(&format!("{folder}/{name}"));
+    Ok(rows(["name"], there.then(|| [json!(name)])))
 }
 
 fn uptime(ask: &Ask) -> u64 {
     ask.now.duration_since(ask.machine().server_started_at).as_secs()
 }
 
-fn server(ask: &Ask) -> Rows {
+fn server(ask: &mut Ask, _: &str) -> Result<Rows> {
     let machine = ask.machine();
     let columns = ["host_name", "version", "uuid", "uptime_secs"];
     let clickhouse = &machine.clickhouse;
     let row = [json!(machine.name()), json!(clickhouse.version), json!(clickhouse.server_uuid), json!(uptime(ask))];
-    rows(columns, [row])
+    Ok(rows(columns, [row]))
 }
 
-fn keeper(ask: &Ask) -> Result<Rows> {
+fn keeper(ask: &mut Ask, _: &str) -> Result<Rows> {
     let Some(member) = ask.state.leader().and_then(|id| ask.state.keeper.members.get(&id)) else {
         return Err(ask.sql_error(999, "Keeper has no quorum"));
     };
@@ -100,7 +121,7 @@ fn keeper(ask: &Ask) -> Result<Rows> {
     Ok(rows(columns, [[json!("default"), json!(member.host), json!(9181), json!(false), json!(uptime(ask))]]))
 }
 
-fn clusters(ask: &Ask) -> Rows {
+fn clusters(ask: &mut Ask, _: &str) -> Result<Rows> {
     let columns = [
         "cluster",
         "shard_num",
@@ -112,24 +133,37 @@ fn clusters(ask: &Ask) -> Rows {
         "internal_replication",
         "of_database",
     ];
-    let cluster = ask.state.cluster.as_str();
-    let row = |(shard, replica, host, local): (usize, usize, &str, bool)| {
-        [
-            json!(cluster),
-            json!(shard),
-            json!(replica),
-            json!(host),
-            json!(ask.state.resolve(host).map_or("", |m| &m.address)),
-            json!(9000),
-            json!(local),
-            json!(true),
-            json!(false),
-        ]
-    };
-    rows(columns, cluster_members(ask.state, ask.machine()).map(row))
+    let mut lines = Vec::new();
+    for (shard, hosts) in ask.machine().clickhouse.remote_servers.iter().enumerate() {
+        for (replica, host) in hosts.iter().enumerate() {
+            let machine = ask.state.resolve(host);
+            lines.push([
+                json!(ask.state.cluster.as_str()),
+                json!(shard + 1),
+                json!(replica + 1),
+                json!(host),
+                json!(machine.map_or("", |m| &m.address)),
+                json!(9000),
+                json!(machine.is_some_and(|m| m.id == ask.machine().id)),
+                json!(true),
+                json!(false),
+            ]);
+        }
+    }
+    Ok(rows(columns, lines))
 }
 
-fn replicas(ask: &Ask) -> Rows {
+fn replicated(machine: &Machine) -> impl Iterator<Item = (&str, &str, &Table, &Replica)> {
+    machine.clickhouse.tables().filter_map(|(d, n, t)| t.replica.as_ref().map(|r| (d, n, t, r)))
+}
+
+/// The replicas that a server knows of. Without Keeper or without the keys of its table it knows none.
+fn replicas_seen(state: &State, r: &Replica) -> BTreeMap<String, bool> {
+    let sees = state.has_quorum() && state.keeper.knows(r);
+    if sees { state.replicas_of(&r.path) } else { BTreeMap::new() }
+}
+
+fn replicas(ask: &mut Ask, _: &str) -> Result<Rows> {
     let row = |(database, table, _, r): (&str, &str, _, &Replica)| {
         let (readonly, expired) = (ask.machine().is_readonly(r), ask.machine().session_expired());
         let (seen, exception) = (replicas_seen(ask.state, r), ask.machine().keeper_exception(r));
@@ -184,10 +218,10 @@ fn replicas(ask: &Ask) -> Rows {
         "last_queue_update_exception",
         "zookeeper_exception",
     ];
-    rows(columns, replicated(ask.machine()).map(row))
+    Ok(rows(columns, replicated(ask.machine()).map(row)))
 }
 
-fn queue(ask: &Ask) -> Rows {
+fn queue(ask: &mut Ask, _: &str) -> Result<Rows> {
     let row = |(database, table, _, r): (&str, &str, _, &Replica)| {
         let oldest = (ask.now - r.backlog.as_ref()?.since).as_secs();
         let (none, nothing) = (json!(0), json!(""));
@@ -216,10 +250,10 @@ fn queue(ask: &Ask) -> Rows {
         "last_exception",
         "last_postpone_reason",
     ];
-    rows(columns, replicated(ask.machine()).filter_map(row))
+    Ok(rows(columns, replicated(ask.machine()).filter_map(row)))
 }
 
-fn tables(ask: &Ask) -> Rows {
+fn tables(ask: &mut Ask, _: &str) -> Result<Rows> {
     let tables = ask.machine().clickhouse.tables().filter(|(database, _, _)| *database != "system");
     let row = |(database, name, t): (&str, &str, &Table)| {
         let own = t.has_own_data();
@@ -235,5 +269,6 @@ fn tables(ask: &Ask) -> Rows {
             json!(if own { "default" } else { "" }),
         ]
     };
-    rows(["database", "name", "uuid", "engine", "rows", "bytes", "has_own_data", "storage_policy"], tables.map(row))
+    let columns = ["database", "name", "uuid", "engine", "rows", "bytes", "has_own_data", "storage_policy"];
+    Ok(rows(columns, tables.map(row)))
 }

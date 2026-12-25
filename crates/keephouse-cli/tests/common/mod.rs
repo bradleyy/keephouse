@@ -14,114 +14,12 @@ use keephouse_cli::backend::{
     Backend, BackupPlace, Change, Details, Live, Made, Migrations, Prepared, Target, Verdict, Wish, backup, doctor,
     local, migrate,
 };
-use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
 use keephouse_core::event::Event;
-use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::guard::RemovalPermit;
-use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
-use keephouse_core::lease::{Lease, NoLease};
+use keephouse_core::lease::Lease;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState, StopFlag};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{ClusterName, Error, Moment, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology};
+use keephouse_core::{ClusterName, Error, Moment, Node, NodeId, NodeState, Phase, Refusal, Result, Role};
 use keephouse_testkit::SimCluster;
 use tokio::sync::mpsc::UnboundedSender;
-
-/// The shell must never reach a provider itself.
-struct Untouchable;
-
-#[async_trait]
-impl Cloud for Untouchable {
-    async fn topology(&self, _: &ClusterName) -> Result<Topology> {
-        unreachable!()
-    }
-    async fn mirror_blockers(&self, _: &NodeId) -> Result<Vec<Refusal>> {
-        unreachable!()
-    }
-    async fn launch(&self, _: &LaunchRequest) -> Result<Node> {
-        unreachable!()
-    }
-    async fn wait_ready(&self, _: &NodeId, _: Duration) -> Result<Node> {
-        unreachable!()
-    }
-    async fn set_tags(&self, _: &NodeId, _: &BTreeMap<String, String>) -> Result<()> {
-        unreachable!()
-    }
-    async fn traffic(&self, _: &NodeId) -> Result<Traffic> {
-        unreachable!()
-    }
-    async fn detach_traffic(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn attach_traffic(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn point_name(&self, _: &str, _: &NodeId) -> Result<NameUpdate> {
-        unreachable!()
-    }
-    async fn stop(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn detach_disk(&self, _: &NodeId, _: &str, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn attach_disk(&self, _: &NodeId, _: &str, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn terminate(&self, _: RemovalPermit) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl Keeper for Untouchable {
-    async fn members(&self, _: &Node) -> Result<Vec<Member>> {
-        unreachable!()
-    }
-    async fn status(&self, _: &Node) -> Result<MemberStatus> {
-        unreachable!()
-    }
-    async fn request_add(&self, _: &Node, _: &Member, _: &Node) -> Result<()> {
-        unreachable!()
-    }
-    async fn request_remove(&self, _: &Node, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    async fn request_leadership(&self, _: &Node) -> Result<()> {
-        unreachable!()
-    }
-    async fn get(&self, _: &Node, _: &str) -> Result<Option<Versioned>> {
-        unreachable!()
-    }
-    async fn create(&self, _: &Node, _: &str, _: &str) -> Result<bool> {
-        unreachable!()
-    }
-    async fn set(&self, _: &Node, _: &str, _: &str, _: i64) -> Result<bool> {
-        unreachable!()
-    }
-    async fn remove(&self, _: &Node, _: &str, _: i64) -> Result<bool> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl NodeExec for Untouchable {
-    async fn run(&self, _: &Node, _: &Script) -> Result<Output> {
-        unreachable!()
-    }
-    async fn put_file(&self, _: &Node, _: &str, _: &[u8], _: u32, _: &str) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl Sql for Untouchable {
-    async fn query(&self, _: &Node, _: &Query) -> Result<Rows> {
-        unreachable!()
-    }
-    async fn execute(&self, _: &Node, _: &Query) -> Result<()> {
-        unreachable!()
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub enum Does {
@@ -300,9 +198,25 @@ impl Lease for SlowEnd {
     }
 }
 
+/// The shell must never reach a provider itself.
+pub struct Untouched(SimCluster);
+
+impl Default for Untouched {
+    fn default() -> Self {
+        Self(SimCluster::shape(1, 1).build())
+    }
+}
+
+impl Drop for Untouched {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking() || self.0.journal().0.is_empty(), "{}", self.0.journal());
+    }
+}
+
 /// Answers from prepared values. What is not prepared is an error.
 #[derive(Default)]
 pub struct FakeBackend {
+    pub providers: Untouched,
     pub cluster: Arc<Cluster>,
     pub steps: Vec<FakeStep>,
     pub will_not: Vec<String>,
@@ -405,13 +319,9 @@ impl Backend for FakeBackend {
             cx: OpCx {
                 cluster: target.cluster.clone(),
                 clickhouse_cluster: target.config.clickhouse_cluster.clone(),
-                cloud: Arc::new(Untouchable),
-                exec: Arc::new(Untouchable),
-                sql: Arc::new(Untouchable),
-                keeper: Arc::new(Untouchable),
-                lease: Arc::new(NoLease),
                 events: live.events,
                 stop: live.stop,
+                ..self.providers.0.op_cx()
             },
             node: self.node.clone(),
             resumed: self.resumed,

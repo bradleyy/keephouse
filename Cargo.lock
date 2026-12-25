@@ -1866,6 +1866,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "jiff",
+ "keephouse-testkit",
  "serde",
  "serde_json",
  "thiserror",

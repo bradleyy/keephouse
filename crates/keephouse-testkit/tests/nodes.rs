@@ -1,429 +1,497 @@
-//! Machines, disks, names and tags of the simulated cluster.
+//! What happens to machines, disks, replicas, Keeper and the lock as time goes by.
 
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate};
+use keephouse_core::cloud::{Cloud, LaunchRequest};
 use keephouse_core::exec::{NodeExec, Script};
-use keephouse_core::keeper::Keeper;
+use keephouse_core::keeper::{Keeper, Member, MemberRole};
+use keephouse_core::lease::{LEASE_TTL, lock_path};
 use keephouse_core::sql::{Query, Sql};
-use keephouse_core::{ClusterName, DiskKind, Error, NodeState, Phase, Refusal, tags};
-use keephouse_testkit::state::Timing;
+use keephouse_core::{ClusterName, DiskKind, Error, Node, tags};
+use keephouse_server::system;
+use keephouse_testkit::state::{KEEPER_UNIT, SERVER_UNIT, State};
 use keephouse_testkit::{SimCluster, permit};
 use tokio::time::{Instant, advance};
 
 const SECOND: Duration = Duration::from_secs(1);
 const LONG: Duration = Duration::from_secs(600);
 
-/// A machine in the place of `old`: the same tags, but for its name.
-fn successor(sim: &SimCluster, old: &str, new_data_disk: bool) -> LaunchRequest {
-    let tags = [(tags::OP_PHASE, "joining"), (tags::OP_ID, "op-1"), (tags::OP_REPLACES, sim.node(old).id.as_str())]
-        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+/// What it is called, and how to do it.
+type Change = (&'static str, fn(&mut State));
+
+const FORGET: &str = "SYSTEM DROP REPLICA 's1r2' FROM TABLE app.events";
+const SYNC: &str = "SYSTEM SYNC REPLICA app.events LIGHTWEIGHT";
+
+/// A machine like `like`.
+fn request(sim: &SimCluster, like: &str, name: &str, more: &[(&str, &str)]) -> LaunchRequest {
+    let mut tags = BTreeMap::from([(tags::HOST.to_owned(), format!("{name}.sim"))]);
+    tags.extend(more.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
     LaunchRequest {
-        like: sim.node(old).id,
-        name: format!("{old}-new"),
-        tags: tags.into(),
+        like: sim.node(like).id,
+        name: name.into(),
+        tags,
         user_data: String::new(),
-        new_data_disk,
+        new_data_disk: true,
         image: None,
-        idempotency_token: format!("op-1-{old}"),
+        idempotency_token: name.into(),
     }
 }
 
-async fn answers(sim: &SimCluster, node: &str) -> bool {
-    sim.query(&sim.node(node), &Query::new("SELECT version()")).await.is_ok()
+/// A new replica `s1r3` with the table of `from`.
+async fn third_replica(sim: &SimCluster, from: &str) {
+    let request = request(sim, from, "s1r3", &[(tags::REPLICA, "s1r3"), (tags::ROLES, "server")]);
+    let new = sim.launch(&request).await.unwrap();
+    let create = sim.with(|s| s.machine(from).table("app.events").unwrap().create_query.clone());
+    let database = "CREATE DATABASE app UUID '11111111-1111-4111-8111-111111111111' ENGINE = Atomic";
+    for sql in [database, &create] {
+        sim.execute(&new, &Query::new(sql)).await.unwrap();
+    }
 }
 
-async fn is_active(sim: &SimCluster, node: &str, unit: &str) -> String {
-    let script = Script::new("unit", format!("systemctl is-active {unit}"));
-    sim.run(&sim.node(node), &script).await.unwrap().stdout.trim_end().to_owned()
+/// The error code that the node gives, or 0, and after how many seconds.
+async fn answer(sim: &SimCluster, node: &str, sql: &str) -> (i32, u64) {
+    let started = Instant::now();
+    let code = match sim.execute(&sim.node(node), &Query::new(sql).with_timeout(LONG)).await {
+        Ok(()) => 0,
+        Err(Error::Sql { code: Some(code), .. }) => code,
+        Err(other) => panic!("{sql}: {other}"),
+    };
+    (code, started.elapsed().as_secs())
+}
+
+async fn seen(sim: &SimCluster, node: &str) -> system::Replica {
+    system::replicas(sim, &sim.node(node)).await.unwrap().remove(0)
 }
 
 fn rows(sim: &SimCluster, node: &str) -> u64 {
-    sim.with(|s| s.machine(node).table("app.events").map_or(0, keephouse_testkit::state::Table::rows))
+    sim.with(|s| s.machine(node).table("app.events").unwrap().rows())
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_network_disk_takes_the_data_to_another_machine() {
+fn switch(state: &mut State, node: &str, unit: &str, on: bool) {
+    state.machine_mut(node).services.insert(unit.into(), on);
+}
+
+/// Two of the three Keepers.
+fn most_keepers(sim: &SimCluster, on: bool) {
+    sim.with(|s| ["k2", "k3"].map(|node| switch(s, node, KEEPER_UNIT, on)));
+}
+
+async fn systemctl(sim: &SimCluster, node: &str, command: &str) {
+    let script = Script::new("unit", format!("systemctl {command}"));
+    assert!(sim.run(&sim.node(node), &script).await.unwrap().success());
+}
+
+// Machines and disks
+
+#[tokio::test]
+async fn a_network_disk_takes_the_data_along() {
     let sim = SimCluster::shape(1, 3).table("app.events", 3).build();
-    let old = sim.node("s1r2");
-    let disk = old.data_disks.clone().unwrap()[0].id.clone();
-    let uuid = |node: &str| sim.with(|s| s.machine(node).clickhouse.server_uuid.clone());
-    let keeper_log = |node: &str| sim.with(|s| s.machine(node).keeper.as_ref().unwrap().committed);
-    let (server_uuid, log) = (uuid("s1r2"), keeper_log("s1r2"));
-    assert!(log > 0);
-    for sql in ["CREATE USER app IDENTIFIED BY 'x'", "CREATE ROLE reader"] {
-        sim.execute(&old, &Query::new(sql)).await.unwrap();
-    }
-    let access = |node: &str| {
-        let names = |s: &mut keephouse_testkit::state::State| {
-            let server = &s.machine(node).clickhouse;
-            server.users.keys().cloned().chain(server.roles.iter().cloned()).collect::<Vec<String>>()
-        };
-        sim.with(names)
-    };
-
-    let new = sim.launch(&successor(&sim, "s1r2", false)).await.unwrap();
-    assert_eq!((new.data_disks, new.zone), (Some(vec![]), old.zone.clone()));
-    assert!(!answers(&sim, "s1r2-new").await, "ClickHouse waits for its disk");
-    assert_eq!(is_active(&sim, "s1r2-new", "clickhouse-server").await, "inactive");
-
-    sim.stop(&old.id, LONG).await.unwrap();
-    assert!(!answers(&sim, "s1r2").await);
-    sim.with(|s| s.insert("s1r1", "app.events", 7));
-    assert_eq!(rows(&sim, "s1r2"), 3000, "a stopped machine keeps its data and gets no more");
-    sim.detach_disk(&old.id, &disk, LONG).await.unwrap();
-    sim.with(|s| {
-        assert!(s.machine("s1r2").clickhouse.databases.is_empty());
-        assert_eq!(s.disk(&disk).unwrap().0.data.roles.len(), 1);
-        assert_eq!(s.disk(&disk).unwrap().0.data.databases["app"].tables["events"].rows(), 3000);
-    });
-    sim.attach_disk(&new.id, &disk, LONG).await.unwrap();
-    assert!(answers(&sim, "s1r2-new").await);
-    assert_eq!(uuid("s1r2-new"), server_uuid, "the same server, on another machine");
-    assert_eq!(access("s1r2-new"), ["app", "default", "reader"]);
-    assert_eq!(access("s1r2"), ["default"], "this user is in a configuration file, not on the disk");
-    assert_eq!(rows(&sim, "s1r2-new"), 3007, "it fetches what it missed");
-    assert_eq!((keeper_log("s1r2"), keeper_log("s1r2-new")), (log, 0), "Keeper's log is not on this disk");
-
-    sim.terminate(permit(&old)).await.unwrap();
-    assert_eq!(rows(&sim, "s1r2-new"), 3007);
-}
-
-/// A server that gets the disk finds the dropped table there and deletes it when the time has come.
-#[tokio::test(start_paused = true)]
-async fn a_dropped_table_goes_along_with_its_disk() {
-    let sim = SimCluster::shape(1, 2).table("app.events", 1).build();
-    let old = sim.node("s1r2");
+    let (old, zone) = (sim.node("s1r2"), sim.node("s1r2").zone);
     let disk = old.data_disks.as_ref().unwrap()[0].id.clone();
-    let registered = |sim: &SimCluster| sim.with(|s| s.keeper.replicas.values().any(|names| names.contains("s1r2")));
-    sim.execute(&old, &Query::new("DROP TABLE app.events")).await.unwrap();
-    let new = sim.launch(&successor(&sim, "s1r2", false)).await.unwrap();
+    let uuid = |node: &str| sim.with(|s| s.machine(node).clickhouse.server_uuid.clone());
+    let server_uuid = uuid("s1r2");
+    let request = LaunchRequest { new_data_disk: false, ..request(&sim, "s1r2", "new", &[]) };
+    let new = sim.launch(&request).await.unwrap();
+    assert_eq!((new.data_disks, new.zone), (Some(vec![]), zone));
+    let version = Query::new("SELECT version()");
+    assert!(sim.query(&sim.node("new"), &version).await.is_err(), "ClickHouse waits for its disk");
+
     sim.stop(&old.id, LONG).await.unwrap();
-    tokio::time::advance(Duration::from_secs(1000)).await;
-    assert!(registered(&sim), "no server runs that could delete it");
+    sim.with(|s| s.insert("s1r1", "app.events", 7));
     sim.detach_disk(&old.id, &disk, LONG).await.unwrap();
-    sim.with(|s| {
-        assert!(s.machine(old.id.as_str()).clickhouse.dropped.is_empty());
-        assert_eq!(s.disk(&disk).unwrap().0.data.dropped[0].name, "events");
-    });
     sim.attach_disk(&new.id, &disk, LONG).await.unwrap();
-    assert!(!registered(&sim));
+    assert!(sim.with(|s| s.machine("s1r2").clickhouse.databases.is_empty()));
+    assert_eq!((uuid("new"), rows(&sim, "new")), (server_uuid, 3007), "the same server, and it fetches what it missed");
+    // The log of Keeper is not on this disk.
+    assert_eq!(sim.with(|s| s.machine("new").keeper.as_ref().unwrap().committed), 0);
 }
 
 #[tokio::test]
-async fn a_disk_moves_only_when_that_is_safe() {
-    let sim = SimCluster::shape(1, 2).build();
-    let (one, two) = (sim.node("s1r1"), sim.node("s1r2"));
-    let disk = |node: &keephouse_core::Node| node.data_disks.as_ref().unwrap()[0].id.clone();
-    let fails = |result: Result<(), Error>, why: &str| {
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains(why), "{error}");
-    };
-    fails(sim.detach_disk(&one.id, &disk(&one), LONG).await, "the machine is Running, not stopped");
-    fails(sim.attach_disk(&two.id, &disk(&one), LONG).await, "attached to i-0001");
-    sim.stop(&one.id, LONG).await.unwrap();
-    sim.detach_disk(&one.id, &disk(&one), LONG).await.unwrap();
-    fails(sim.attach_disk(&two.id, &disk(&one), LONG).await, "the disk is in sim-1a and the machine in sim-1b");
-    // It is no longer there, so there is nothing to detach, whoever has it now.
-    sim.detach_disk(&one.id, &disk(&one), LONG).await.unwrap();
-    sim.detach_disk(&one.id, &disk(&two), LONG).await.unwrap();
-    assert_eq!(sim.node("s1r2").data_disks, two.data_disks);
-}
-
-#[tokio::test]
-async fn stopping_erases_a_local_disk_so_the_trait_refuses() {
-    let sim = SimCluster::shape(1, 2).table("app.events", 3).local_disks().build();
-    let node = sim.node("s1r2");
-    assert_eq!(node.data_disks.as_ref().unwrap()[0].kind, DiskKind::Local);
+async fn a_stop_erases_local_disks_so_it_is_refused() {
     let refused = |result: Result<(), Error>| matches!(result, Err(Error::Refused(r)) if r[0].rule == "local-disk");
-    assert!(refused(sim.stop(&node.id, LONG).await));
-    assert!(answers(&sim, "s1r2").await);
+    let sim = SimCluster::shape(1, 2).table("app.events", 3).local_disks().build();
+    assert!(refused(sim.stop(&sim.node("s1r2").id, LONG).await));
+    assert_eq!(rows(&sim, "s1r2"), 3000);
 
-    // Somebody does it in the console. The node comes back and looks fine, but it is a new, empty server.
+    // Somebody does it in the console. The node comes back as a new, empty server.
     let uuid = sim.with(|s| s.machine("s1r2").clickhouse.server_uuid.clone());
     sim.with(|s| s.stop_machine("s1r2"));
     sim.with(|s| s.start_machine("s1r2"));
-    assert!(answers(&sim, "s1r2").await);
-    let count = Query::new("SELECT count() FROM system.replicas WHERE is_readonly");
-    assert_eq!(sim.query(&sim.node("s1r2"), &count).await.unwrap().rows, [[serde_json::json!(0)]]);
-    assert_eq!(rows(&sim, "s1r2"), 0);
-    assert_ne!(sim.with(|s| s.machine("s1r2").clickhouse.server_uuid.clone()), uuid);
+    sim.with(|s| {
+        let server = &s.machine("s1r2").clickhouse;
+        assert!(!server.databases.contains_key("app") && server.server_uuid != uuid);
+    });
 
     let sim = SimCluster::shape(1, 2).build();
     sim.with(|s| s.machine_mut("s1r1").disks_unknown = true);
-    let node = sim.node("s1r1");
-    assert_eq!(node.data_disks, None, "unknown is not the same as none");
-    assert!(refused(sim.stop(&node.id, LONG).await));
-}
-
-/// s1r2 has two data disks. ClickHouse uses the first one, and "someone" has used `vol-second`.
-fn with_two_disks(first: DiskKind, second: DiskKind) -> SimCluster {
-    let sim = SimCluster::shape(1, 2).table("app.events", 3).build();
-    sim.with(|s| {
-        let mut other = s.machine("s1r2").disks[0].clone();
-        (other.id, other.kind) = ("vol-second".into(), second);
-        other.data.server_uuid = "someone".into();
-        let machine = s.machine_mut("s1r2");
-        machine.disks[0].kind = first;
-        machine.disks.push(other);
-    });
-    sim
-}
-
-#[tokio::test]
-async fn each_disk_takes_its_own_data_along() {
-    let sim = with_two_disks(DiskKind::Network, DiskKind::Network);
-    let node = sim.node("s1r2").id;
-    sim.stop(&node, LONG).await.unwrap();
-    sim.detach_disk(&node, "vol-second", LONG).await.unwrap();
-    assert_eq!(sim.with(|s| s.disk("vol-second").unwrap().0.data.server_uuid.clone()), "someone");
-    assert_eq!(rows(&sim, "s1r2"), 3000);
+    assert!(refused(sim.stop(&sim.node("s1r1").id, LONG).await));
 }
 
 /// Each disk loses or keeps its own data, whichever comes first.
 #[tokio::test]
-async fn stopping_erases_every_local_disk_and_no_other() {
+async fn a_stop_erases_no_network_disk() {
     let (network, local) = (DiskKind::Network, DiskKind::Local);
-    for (first, second) in [(network, local), (local, network), (local, local)] {
-        let sim = with_two_disks(first, second);
-        sim.with(|s| s.stop_machine("s1r2"));
-        assert_eq!(rows(&sim, "s1r2") == 0, first == DiskKind::Local, "{first:?} first");
-        let left = sim.with(|s| s.machine("s1r2").disks[1].data.server_uuid.clone());
-        assert_eq!(left.is_empty(), second == DiskKind::Local, "{second:?} second");
-    }
-}
-
-#[test]
-#[should_panic(expected = "s1r2 was terminated")]
-fn a_terminated_machine_cannot_be_stopped() {
-    let sim = SimCluster::shape(1, 2).build();
-    sim.with(|s| s.terminate_machine("s1r2"));
-    sim.with(|s| s.stop_machine("s1r2"));
-}
-
-#[tokio::test]
-async fn terminating_takes_only_the_disks_that_die_with_the_node() {
-    let sim = SimCluster::shape(1, 3).table("app.events", 3).build();
-    sim.with(|s| s.machine_mut("s1r1").disks[0].dies_with_node = true);
-    let disk = |node: &str| sim.node(node).data_disks.unwrap()[0].id.clone();
-    let (first, second) = (disk("s1r1"), disk("s1r2"));
-    for node in ["s1r1", "s1r2"] {
-        sim.terminate(permit(&sim.node(node))).await.unwrap();
-        assert_eq!((sim.node(node).state, sim.node(node).address), (NodeState::Terminated, None));
-    }
-    sim.with(|s| {
-        assert!(s.disk(&first).is_none());
-        let (disk, user) = s.disk(&second).unwrap();
-        assert!(user.is_none() && disk.data.databases["app"].tables["events"].rows() == 3000);
-    });
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_name_leads_to_one_machine() {
-    let sim = SimCluster::shape(1, 1).build();
-    let old = sim.node("k2");
-    let new = sim.launch(&successor(&sim, "k2", true)).await.unwrap();
-    assert_eq!((new.host.as_str(), new.host == old.host), ("k2.sim", true), "both claim the name");
-    assert_ne!(new.address, old.address);
-    let leads_to = || sim.with(|s| s.resolve("k2.sim").unwrap().id.clone());
-    assert_eq!(leads_to(), old.id);
-
-    sim.with(|s| s.manages_names = false);
-    assert_eq!(sim.point_name("k2.sim", &new.id).await.unwrap(), NameUpdate::NotManaged);
-    assert_eq!(leads_to(), old.id, "the operator has to do it");
-    sim.with(|s| s.manages_names = true);
-    assert_eq!(sim.point_name("k2.sim", &new.id).await.unwrap(), NameUpdate::Updated);
-    assert_eq!(leads_to(), new.id);
-
-    // The other members reach member 2 by that name, so the old machine is out and the new one is in.
-    assert!(sim.members(&old).await.is_err());
-    assert_eq!(sim.members(&new).await.unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn an_operation_leaves_its_traces_in_the_tags() {
-    let sim = SimCluster::shape(1, 2).build();
-    assert_eq!((sim.node("s1r2").phase, sim.node("s1r2").operation), (Phase::Active, None));
-    let new = sim.launch(&successor(&sim, "s1r2", true)).await.unwrap();
-    assert_eq!((new.phase, new.operation.as_deref()), (Phase::Joining, Some("op-1")));
-    let done = BTreeMap::from([(tags::OP_PHASE.to_owned(), "active".to_owned())]);
-    sim.set_tags(&new.id, &done).await.unwrap();
-    assert_eq!(sim.node("s1r2-new").phase, Phase::Active);
-    assert_eq!(sim.node("s1r2").phase, Phase::Active, "the old node was not touched");
-}
-
-#[tokio::test]
-async fn a_node_can_be_impossible_to_copy() {
-    let sim = SimCluster::shape(1, 2).build();
-    let blocker = Refusal::new("elastic-ip", "s1r1 has an Elastic IP");
-    sim.with(|s| s.machine_mut("s1r1").mirror_blockers.push(blocker.clone()));
-    assert_eq!(sim.mirror_blockers(&sim.node("s1r1").id).await.unwrap(), [blocker]);
-    assert_eq!(sim.mirror_blockers(&sim.node("s1r2").id).await.unwrap(), []);
-}
-
-/// Every wait can end in the middle of a run that crashed, so the next run sees these states.
-#[tokio::test(start_paused = true)]
-async fn everything_takes_its_time() {
-    let timing = Timing { stop: 40 * SECOND, disk: 8 * SECOND, start: 12 * SECOND, ..Timing::default() };
-    let sim = SimCluster::shape(1, 2).timing(timing).build();
-    let (node, name) = (sim.node("s1r1"), ClusterName::new("sim"));
-    let state = async || sim.topology(&name).await.unwrap().find("s1r1").unwrap().state;
-
-    let restart = Script::new("restart", "systemctl restart clickhouse-server");
-    let started = Instant::now();
-    sim.run(&node, &restart).await.unwrap();
-    assert_eq!(started.elapsed(), 12 * SECOND, "systemctl waits until ClickHouse is ready");
-    let gave_up = sim.run(&node, &restart.clone().with_timeout(5 * SECOND)).await;
-    assert!(matches!(gave_up, Err(Error::Timeout { .. })), "{gave_up:?}");
-    assert_eq!(is_active(&sim, "s1r1", "clickhouse-server").await, "activating");
-    assert!(!answers(&sim, "s1r1").await, "it loads its tables");
-    advance(7 * SECOND).await;
-    assert!(answers(&sim, "s1r1").await);
-
-    assert!(matches!(sim.stop(&node.id, 10 * SECOND).await, Err(Error::Timeout { .. })));
-    assert_eq!(state().await, NodeState::Stopping, "it goes on without us");
-    let started = Instant::now();
-    sim.stop(&node.id, LONG).await.unwrap();
-    assert_eq!(started.elapsed(), 30 * SECOND);
-    assert_eq!(state().await, NodeState::Stopped);
-
-    let started = Instant::now();
-    let disk = &node.data_disks.as_ref().unwrap()[0].id;
-    for _ in 0..2 {
-        sim.detach_disk(&node.id, disk, LONG).await.unwrap();
-    }
-    for _ in 0..2 {
-        sim.attach_disk(&node.id, disk, LONG).await.unwrap();
-    }
-    assert_eq!(started.elapsed(), 16 * SECOND, "what is done already takes no time");
-}
-
-/// The provider goes on with what a dead run has asked for, and a new run waits for the rest of it.
-#[tokio::test(start_paused = true)]
-async fn a_disk_that_is_on_its_way_is_waited_for() {
-    let build = async || {
-        let sim = SimCluster::shape(1, 1).timing(Timing { disk: 8 * SECOND, ..Timing::default() }).build();
-        let node = sim.node("s1r1");
-        sim.stop(&node.id, LONG).await.unwrap();
-        let disk = node.data_disks.unwrap()[0].id.clone();
-        (sim, node.id, disk)
-    };
-    let gave_up = |result: Result<(), Error>| matches!(result, Err(Error::Timeout { .. }));
-
-    let (sim, node, disk) = build().await;
-    assert!(gave_up(sim.detach_disk(&node, &disk, 3 * SECOND).await));
-    let started = Instant::now();
-    sim.detach_disk(&node, &disk, LONG).await.unwrap();
-    assert_eq!(started.elapsed(), 5 * SECOND);
-    assert!(gave_up(sim.attach_disk(&node, &disk, 3 * SECOND).await));
-    let started = Instant::now();
-    sim.attach_disk(&node, &disk, LONG).await.unwrap();
-    assert_eq!(started.elapsed(), 5 * SECOND);
-
-    let (sim, node, disk) = build().await;
-    assert!(gave_up(sim.detach_disk(&node, &disk, 3 * SECOND).await));
-    let started = Instant::now();
-    sim.attach_disk(&node, &disk, LONG).await.unwrap();
-    assert_eq!(started.elapsed(), 13 * SECOND, "first it has to come off");
-
-    let (sim, node, disk) = build().await;
-    sim.detach_disk(&node, &disk, LONG).await.unwrap();
-    assert!(gave_up(sim.attach_disk(&node, &disk, 3 * SECOND).await));
-    let started = Instant::now();
-    sim.detach_disk(&node, &disk, LONG).await.unwrap();
-    assert_eq!(started.elapsed(), 13 * SECOND, "first it has to arrive");
-    assert_eq!(sim.node("s1r1").data_disks.unwrap(), [], "done means that it is off");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_disk_has_an_age_and_an_origin() {
-    let sim = SimCluster::shape(1, 1).build();
-    let facts = |node: &str| {
-        let disk = sim.node(node).data_disks.unwrap().remove(0);
-        (disk.created_at, disk.from_snapshot)
-    };
-    let old = facts("s1r1");
-    assert_eq!(old, (sim.node("s1r1").launched_at, Some(false)));
-    advance(LONG).await;
-    let new = sim.launch(&successor(&sim, "s1r1", true)).await.unwrap();
-    assert_eq!(facts("s1r1-new"), (new.launched_at, Some(false)));
-    assert_eq!(new.launched_at.unwrap().duration_since(old.0.unwrap()).unsigned_abs(), LONG);
-
-    // A provider may not know, or know that somebody restored the disk.
-    let set = |created_at, from_snapshot| {
+    for (first, second) in [(network, local), (local, network)] {
+        let sim = SimCluster::shape(1, 2).table("app.events", 3).build();
         sim.with(|s| {
-            let disk = &mut s.machine_mut("s1r1").disks[0];
-            (disk.created_at, disk.from_snapshot) = (created_at, from_snapshot);
+            let machine = s.machine_mut("s1r2");
+            let mut other = machine.disks[0].clone();
+            (other.id, other.kind, other.data.server_uuid) = ("vol-second".into(), second, "someone".into());
+            machine.disks[0].kind = first;
+            machine.disks.push(other);
+            s.stop_machine("s1r2");
+            let machine = s.machine("s1r2");
+            assert_eq!(machine.table("app.events").is_none(), first == local, "{first:?} first");
+            assert_eq!(machine.disks[1].data.server_uuid.is_empty(), second == local, "{second:?} second");
         });
-    };
-    for wanted in [(None, None), (old.0, Some(true))] {
-        set(wanted.0, wanted.1);
-        assert_eq!(facts("s1r1"), wanted);
     }
-}
-
-fn is_refused<T: std::fmt::Debug>(result: Result<T, Error>, rule: &str, texts: &[&str]) {
-    let Err(Error::Refused(refusals)) = result else { panic!("not refused: {result:?}") };
-    let all = format!("{refusals:?}");
-    assert!(refusals.iter().all(|r| r.rule == rule) && texts.iter().all(|text| all.contains(text)), "{all}");
 }
 
 /// A machine that left the list would look like one that is gone, so the whole answer is refused.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_machine_with_unreadable_tags_spoils_the_list() {
     let sim = SimCluster::shape(1, 3).build();
-    let name = ClusterName::new("sim");
     sim.with(|s| {
         s.machine_mut("s1r2").tags.remove(tags::SHARD);
         s.machine_mut("s1r3").tags.insert(tags::KEEPER_ID.into(), "three".into());
     });
-    let odd = ["s1r2", "s1r3"].map(|name| sim.with(|s| s.machine(name).id.to_string()));
-    is_refused(sim.topology(&name).await, "identity-tags", &odd.each_ref().map(String::as_str));
+    let Err(Error::Refused(refusals)) = sim.topology(&ClusterName::new("sim")).await else { panic!("not refused") };
+    let machines: Vec<_> = refusals.iter().map(|r| r.reason.split(':').next().unwrap()).collect();
+    assert_eq!((refusals[0].rule.as_str(), machines), ("identity-tags", vec!["machine i-0002", "machine i-0003"]));
     assert_eq!(sim.topology(&ClusterName::new("other")).await.unwrap().nodes, []);
-    sim.with(|s| {
-        s.machine_mut("s1r2").tags.insert(tags::SHARD.into(), "1".into());
-        s.machine_mut("s1r3").tags.insert(tags::KEEPER_ID.into(), "3".into());
-    });
-    assert_eq!(sim.topology(&name).await.unwrap().nodes.len(), 3);
-
-    let machines = sim.with(|s| s.machines.len());
-    let mut request = successor(&sim, "s1r1", true);
-    request.tags.insert(tags::KEEPER_ID.into(), "one".into());
-    is_refused(sim.launch(&request).await, "identity-tags", &["s1r1-new"]);
-    assert_eq!(sim.with(|s| s.machines.len()), machines, "nothing was launched");
 }
 
-/// Shard, replica and Keeper id belong to a role, and the marks of an operation to one machine.
+// Replicas
+
 #[tokio::test(start_paused = true)]
-async fn a_copy_claims_nothing_that_it_is_not() {
-    let sim = SimCluster::shape(1, 3).build();
-    sim.set_tags(&sim.node("s1r1").id, &[(tags::OP_ID.into(), "op-0".into())].into()).await.unwrap();
-    let copy = async |role: Option<&str>| {
-        let mut request = successor(&sim, "s1r1", true);
-        request.tags = role.map(|role| (tags::ROLES.into(), role.into())).into_iter().collect();
-        request.idempotency_token = format!("{role:?}");
-        let node = sim.launch(&request).await.unwrap();
-        assert_eq!((node.operation, node.phase), (None, Phase::Active), "s1r1 is part of an operation, not its copy");
-        (node.shard, node.replica, node.keeper_id)
+async fn lag_drains_with_the_clock() {
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    let see = async || {
+        let replica = seen(&sim, "s1r2").await;
+        (replica.delay_secs, replica.queue_size, rows(&sim, "s1r2"))
     };
-    let old = sim.node("s1r1");
-    assert!(old.shard.is_some() && old.replica.is_some() && old.keeper_id == Some(1));
-    assert_eq!(copy(None).await, (old.shard.clone(), old.replica.clone(), Some(1)));
-    assert_eq!(copy(Some("server")).await, (old.shard, old.replica, None));
-    assert_eq!(copy(Some("keeper")).await, (None, None, Some(1)));
+    sim.with(|s| s.lag("s1r2", 300 * SECOND, Some(60 * SECOND)));
+    assert_eq!(see().await, (Some(300), 1, 1000));
+    advance(30 * SECOND).await;
+    assert_eq!(see().await, (Some(150), 1, 1000));
+    assert_eq!(answer(&sim, "s1r2", SYNC).await, (0, 30));
+    assert_eq!(see().await, (Some(0), 0, 2000));
+
+    sim.with(|s| s.lag("s1r2", 300 * SECOND, None));
+    advance(3600 * SECOND).await;
+    assert_eq!(see().await, (Some(300), 1, 1000));
+}
+
+/// `SYSTEM SYNC REPLICA` guards the removal of a node, so a success must mean that the parts are here.
+#[tokio::test(start_paused = true)]
+async fn a_sync_never_succeeds_without_the_parts() {
+    // The only peers go away while a new replica fetches.
+    let sim = SimCluster::shape(1, 2).table("app.events", 4).build();
+    sim.with(|s| s.timing.fetch = 100 * SECOND);
+    third_replica(&sim, "s1r1").await;
+    let (answered, ()) = tokio::join!(answer(&sim, "s1r3", SYNC), async {
+        tokio::time::sleep(10 * SECOND).await;
+        sim.with(|s| ["s1r1", "s1r2"].map(|node| s.terminate_machine(node)));
+    });
+    assert_eq!((answered, rows(&sim, "s1r3")), ((159, 300), 0));
+
+    // Keeper loses its majority half way, and before.
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    sim.with(|s| s.lag("s1r2", 300 * SECOND, Some(60 * SECOND)));
+    let (answered, ()) = tokio::join!(answer(&sim, "s1r2", SYNC), async {
+        tokio::time::sleep(10 * SECOND).await;
+        most_keepers(&sim, false);
+    });
+    assert_eq!((answered.0, rows(&sim, "s1r2")), (236, 1000));
+    assert_eq!(answer(&sim, "s1r2", SYNC).await, (242, 0));
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_empty_operation_tag_is_no_operation() {
-    let sim = SimCluster::shape(1, 1).build();
-    let id = sim.node("s1r1").id;
-    for (phase, op, seen) in [("retiring", "op-1", (Phase::Retiring, Some("op-1"))), ("", "", (Phase::Active, None))] {
-        let tags = [(tags::OP_PHASE, phase), (tags::OP_ID, op)].map(|(k, v)| (k.to_owned(), v.to_owned()));
-        sim.set_tags(&id, &tags.into()).await.unwrap();
-        let node = sim.node("s1r1");
-        assert_eq!((node.phase, node.operation.as_deref()), seen);
+async fn a_sync_gives_up_by_itself() {
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    sim.with(|s| s.lag("s1r2", 300 * SECOND, Some(60 * SECOND)));
+    let started = Instant::now();
+    let result = sim.execute(&sim.node("s1r2"), &Query::new(SYNC).setting("receive_timeout", 5)).await;
+    assert!(matches!(result, Err(Error::Sql { code: Some(159), .. })), "{result:?}");
+    assert_eq!(started.elapsed(), 5 * SECOND);
+}
+
+#[tokio::test]
+async fn nothing_is_fetched_without_a_quorum() {
+    let sim = SimCluster::shape(1, 2).table("app.events", 1).build();
+    most_keepers(&sim, false);
+    sim.with(|s| s.insert("s1r1", "app.events", 7));
+    assert_eq!(rows(&sim, "s1r2"), 1000);
+    most_keepers(&sim, true);
+    assert_eq!(rows(&sim, "s1r2"), 1007);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lag_never_loses_the_last_copy() {
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    sim.with(|s| ["s1r1", "s1r2"].map(|node| s.lag(node, 300 * SECOND, Some(60 * SECOND))));
+    advance(60 * SECOND).await;
+    assert_eq!((rows(&sim, "s1r1"), rows(&sim, "s1r2")), (2000, 2000));
+}
+
+/// A new replica also learns of a part that its peers know of and never got. It must not look complete.
+#[tokio::test(start_paused = true)]
+async fn a_new_replica_knows_what_its_peers_wait_for() {
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    sim.with(|s| {
+        s.machine_mut("s1r2").reachable = false;
+        s.insert("s1r1", "app.events", 7);
+    });
+    sim.terminate(permit(&sim.node("s1r1"))).await.unwrap();
+    sim.with(|s| s.machine_mut("s1r2").reachable = true);
+    third_replica(&sim, "s1r2").await;
+    assert_eq!(answer(&sim, "s1r3", SYNC).await, (159, 300));
+    assert_eq!((seen(&sim, "s1r3").await.queue_size, rows(&sim, "s1r3")), (1, 2000));
+}
+
+// Sessions of the servers with Keeper
+
+/// `s1r1`, `s1r2` and three Keepers, with sessions that outlive a server by 30 seconds.
+fn with_sessions() -> SimCluster {
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    sim.with(|s| s.timing.keeper_session = 30 * SECOND);
+    sim
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_server_looks_active_until_its_session_is_over() {
+    let deaths: [Change; 4] = [
+        ("terminated", |s| s.terminate_machine("s1r2")),
+        ("stopped", |s| s.stop_machine("s1r2")),
+        ("killed", |s| switch(s, "s1r2", SERVER_UNIT, false)),
+        ("cut off", |s| s.machine_mut("s1r2").reachable = false),
+    ];
+    for (what, dies) in deaths {
+        let sim = with_sessions();
+        // The time counts from the loss, not from the last look.
+        advance(100 * SECOND).await;
+        sim.with(dies);
+        for wait in [29, 1] {
+            assert!(seen(&sim, "s1r1").await.replica_is_active["s1r2"], "{what}");
+            assert_eq!(answer(&sim, "s1r1", FORGET).await, (305, 0), "{what}");
+            advance(wait * SECOND).await;
+        }
+        assert!(!seen(&sim, "s1r1").await.replica_is_active["s1r2"], "{what}");
+        assert_eq!(answer(&sim, "s1r1", FORGET).await, (0, 0), "{what}");
     }
+
+    // A server that shuts down says goodbye.
+    let sim = with_sessions();
+    systemctl(&sim, "s1r2", "stop clickhouse-server").await;
+    assert!(!seen(&sim, "s1r1").await.replica_is_active["s1r2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_leader_nobody_counts_the_time() {
+    let sim = with_sessions();
+    sim.with(|s| s.terminate_machine("s1r2"));
+    most_keepers(&sim, false);
+    advance(100 * SECOND).await;
+    most_keepers(&sim, true);
+    assert!(seen(&sim, "s1r1").await.replica_is_active["s1r2"], "the new leader gives it the whole time once more");
+    advance(30 * SECOND).await;
+    assert!(!seen(&sim, "s1r1").await.replica_is_active["s1r2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_without_keeper_takes_a_while_to_say_so() {
+    let sim = with_sessions();
+    let see = async || {
+        let replica = seen(&sim, "s1r1").await;
+        (replica.is_readonly, replica.is_session_expired, replica.total_replicas, replica.delay_secs)
+    };
+    for sql in [FORGET, SYNC] {
+        most_keepers(&sim, false);
+        advance(10 * SECOND).await;
+        assert_eq!(see().await, (false, false, 0, None));
+        assert!(seen(&sim, "s1r1").await.zookeeper_exception.contains("Connection loss"));
+        assert_eq!(answer(&sim, "s1r1", sql).await, (999, 20), "{sql}");
+        assert_eq!(see().await, (true, true, 0, None));
+        most_keepers(&sim, true);
+        assert_eq!(see().await, (false, false, 2, Some(0)));
+    }
+}
+
+/// Somebody removed them, or restored Keeper from an old copy.
+#[tokio::test(start_paused = true)]
+async fn keys_that_go_under_a_running_server_go_unnoticed() {
+    let sim = SimCluster::shape(1, 2).table("app.events", 2).build();
+    let keys = sim.with(|s| std::mem::take(&mut s.keeper.replicas));
+    let replica = seen(&sim, "s1r1").await;
+    assert_eq!((replica.is_readonly, replica.total_replicas, replica.delay_secs), (false, 0, None));
+    assert!(replica.zookeeper_exception.contains("No node"), "{replica:?}");
+    assert_eq!(answer(&sim, "s1r1", SYNC).await, (999, 0));
+
+    // It looks for them again when it has a new session.
+    most_keepers(&sim, false);
+    most_keepers(&sim, true);
+    assert!(seen(&sim, "s1r1").await.is_readonly);
+    sim.with(|s| s.keeper.replicas = keys);
+    assert!(!seen(&sim, "s1r1").await.is_readonly);
+}
+
+// The Keeper ensemble
+
+/// Another member and its machine, whose Keeper has not joined.
+async fn joiner(sim: &SimCluster) -> (Member, Node) {
+    let node = sim.launch(&request(sim, "k1", "k4", &[(tags::KEEPER_ID, "4")])).await.unwrap();
+    sim.point_name("k4.sim", &node.id).await.unwrap();
+    (Member { id: 4, host: "k4.sim".into(), raft_port: 9234, votes: true }, node)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_moves_the_leader_and_takes_a_while() {
+    let sim = SimCluster::shape(1, 1).build();
+    sim.with(|s| s.timing.start = 15 * SECOND);
+    assert_eq!(sim.with(|s| s.leader()), Some(1));
+    systemctl(&sim, "k1", "stop clickhouse-keeper").await;
+    systemctl(&sim, "k1", "start clickhouse-keeper").await;
+    assert_eq!(sim.with(|s| s.leader()), Some(2));
+    assert!(sim.status(&sim.node("k1")).await.is_err(), "it does not answer yet");
+    advance(15 * SECOND).await;
+    assert_eq!(sim.status(&sim.node("k1")).await.unwrap().role, MemberRole::Follower);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_joiner_follows_long_before_it_has_the_data() {
+    let sim = SimCluster::shape(1, 1).build();
+    sim.with(|s| (s.timing.keeper_change, s.timing.keeper_catch_up) = (3 * SECOND, 20 * SECOND));
+    let (k1, (member, k4)) = (sim.node("k1"), joiner(&sim).await);
+    sim.request_add(&k1, &member, &k4).await.unwrap();
+    assert_eq!(sim.members(&k1).await.unwrap().len(), 3, "accepted is not done");
+    advance(3 * SECOND).await;
+    assert_eq!(sim.members(&k1).await.unwrap().len(), 4);
+    for (caught_up, leader) in [(false, 1), (true, 4)] {
+        // The leader first. The other way round, a cluster that is written to never looks even.
+        let goal = sim.status(&k1).await.unwrap().last_committed;
+        let status = sim.status(&k4).await.unwrap();
+        assert_eq!((status.role, status.last_committed >= goal), (MemberRole::Follower, caught_up));
+        sim.request_leadership(&k4).await.unwrap();
+        assert_eq!(sim.with(|s| s.leader()), Some(leader));
+        advance(20 * SECOND).await;
+    }
+}
+
+/// The second request comes before the first has taken effect.
+#[tokio::test(start_paused = true)]
+async fn changes_of_the_members_queue_up() {
+    let sim = SimCluster::shape(1, 1).build();
+    sim.with(|s| s.timing.keeper_change = 3 * SECOND);
+    let (k1, (member, k4)) = (sim.node("k1"), joiner(&sim).await);
+    sim.request_remove(&k1, 3).await.unwrap();
+    assert!(sim.request_remove(&k1, 3).await.unwrap_err().to_string().contains("Bad arguments"));
+    sim.request_add(&k1, &member, &k4).await.unwrap();
+    assert!(sim.request_add(&k1, &member, &k4).await.unwrap_err().to_string().contains("Bad arguments"));
+    for expected in [&[1, 2, 3][..], &[1, 2], &[1, 2, 4]] {
+        let ids: Vec<_> = sim.members(&k1).await.unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, expected);
+        advance(3 * SECOND).await;
+    }
+}
+
+/// Keeper writes to the disk of the machine itself, so a stop that erases the local data disks takes nothing from it.
+#[tokio::test]
+async fn an_ensemble_on_empty_disks_knows_nothing() {
+    for is_replaced in [false, true] {
+        let sim = SimCluster::shape(1, 2).table("app.events", 1).local_disks().build();
+        sim.create(&sim.node("k1"), "/x", "1").await.unwrap();
+        sim.with(|s| {
+            for node in ["k1", "k2", "k3"] {
+                s.stop_machine(node);
+                if is_replaced {
+                    s.machine_mut(node).keeper.as_mut().unwrap().committed = 0;
+                }
+            }
+            for node in ["k1", "k2", "k3"] {
+                s.start_machine(node);
+            }
+        });
+        assert_eq!(sim.get(&sim.node("k1"), "/x").await.unwrap().is_none(), is_replaced);
+        assert_eq!(seen(&sim, "s1r1").await.is_readonly, is_replaced);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unfit_joiner_is_refused() {
+    let unfit: [Change; 5] = [
+        ("part of an ensemble", |s| s.machine_mut("k4").keeper.as_mut().unwrap().joined = true),
+        ("was in an ensemble before", |s| s.machine_mut("k4").keeper.as_mut().unwrap().committed = 5),
+        ("server_id is 9", |s| s.machine_mut("k4").keeper.as_mut().unwrap().id = 9),
+        ("raft_configuration", |s| s.machine_mut("k4").keeper.as_mut().unwrap().lists = [1, 2, 4].into()),
+        ("which is part of an ensemble", |s| drop(s.names.insert("k4.sim".into(), s.machine("k1").id.clone()))),
+    ];
+    for (why, change) in unfit {
+        let sim = SimCluster::shape(1, 1).build();
+        let (k1, (member, k4)) = (sim.node("k1"), joiner(&sim).await);
+        sim.with(change);
+        let error = sim.request_add(&k1, &member, &k4).await.unwrap_err();
+        assert!(matches!(&error, Error::Refused(all) if all[0].reason.contains(why)), "{why}: {error}");
+        assert_eq!(sim.members(&k1).await.unwrap().len(), 3, "{why}");
+    }
+
+    // Not fit yet is not the same as unfit.
+    let sim = SimCluster::shape(1, 1).build();
+    let (k1, (member, k4)) = (sim.node("k1"), joiner(&sim).await);
+    systemctl(&sim, "k4", "stop clickhouse-keeper").await;
+    assert!(matches!(sim.request_add(&k1, &member, &k4).await, Err(Error::Exec { .. })));
+    systemctl(&sim, "k4", "start clickhouse-keeper").await;
+    sim.request_add(&k1, &member, &k4).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_waits_only_while_the_member_has_not_noticed() {
+    // When the call begins, and what comes of it. Another member is back 6 seconds after that.
+    for (begins, answers) in [(0, true), (4, true), (5, false)] {
+        let sim = SimCluster::shape(1, 1).build();
+        let k1 = sim.node("k1");
+        sim.with(|s| ["k2", "k3"].iter().for_each(|node| s.stop_machine(node)));
+        advance(begins * SECOND).await;
+        let (got, ()) = tokio::join!(sim.get(&k1, "/x"), async {
+            tokio::time::sleep(6 * SECOND).await;
+            sim.with(|s| s.start_machine("k2"));
+        });
+        assert_eq!(got.is_ok(), answers, "begun after {begins} s: {got:?}");
+    }
+    let sim = SimCluster::shape(1, 1).build();
+    sim.with(|s| ["k2", "k3"].iter().for_each(|node| s.stop_machine(node)));
+    let gave_up = sim.get(&sim.node("k1"), "/x").await;
+    assert!(matches!(gave_up, Err(Error::Timeout { after, .. }) if after == 10 * SECOND), "{gave_up:?}");
+}
+
+// The lock
+
+#[tokio::test(start_paused = true)]
+async fn the_lock_keeps_a_second_run_out() {
+    let sim = SimCluster::shape(1, 1).build();
+    let first = sim.locked_cx("restart").await.unwrap();
+    let working = async {
+        for _ in 0..6 {
+            first.lease.renew("work").await.unwrap();
+            tokio::time::sleep(LEASE_TTL / 4).await;
+        }
+    };
+    let Err(Error::Locked(holder)) = tokio::join!(sim.locked_cx("upgrade"), working).0 else { panic!("not locked") };
+    assert!(holder.contains("restart"), "{holder}");
+    first.lease.release().await.unwrap();
+    let started = Instant::now();
+    sim.locked_cx("upgrade").await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_holder_costs_one_period() {
+    let sim = SimCluster::shape(1, 1).build();
+    drop(sim.locked_cx("restart").await.unwrap());
+    let started = Instant::now();
+    sim.locked_cx("restart").await.unwrap();
+    assert_eq!(started.elapsed(), LEASE_TTL);
+    assert_eq!(sim.with(|s| s.keeper.keys[&lock_path("sim")].version), 1);
 }

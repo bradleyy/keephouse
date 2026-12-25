@@ -6,7 +6,8 @@
 //! - [`On`] and [`Fault`] make single calls fail, hang or lose their reply.
 //! - [`Journal`] lists every call and can assert their order.
 //! - [`crash_everywhere`] kills an operation at every call and runs it again.
-//! - [`contract`]: what every implementation of the four traits must do, the simulator included.
+//! - [`contract`]: what every implementation of the four traits must do. The simulator keeps the promises of `Cloud`
+//!   and `Keeper`.
 //!
 //! ```
 //! use keephouse_core::sql::{Query, Sql};
@@ -47,12 +48,11 @@ mod fault;
 mod journal;
 mod keeper;
 mod permit;
+mod reads;
 mod respond;
-mod select;
 mod shell;
 mod sim;
 pub mod state;
-mod typed;
 
 pub use builder::{Builder, VERSION};
 pub use crash::{CrashPoint, crash_everywhere};

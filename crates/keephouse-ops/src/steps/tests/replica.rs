@@ -534,7 +534,7 @@ async fn a_machine_that_hangs_is_for_the_operator_to_switch_off() {
 async fn looking_at_a_server_that_hangs_does_not_take_longer_than_the_answers_are_good() {
     let sim = cluster_with_keepers();
     let node = sim.node("s1r1");
-    sim.inject(On::next(Kind::Query).matching("s1r1").always(), Fault::Hangs);
+    sim.inject(On::next(Kind::Query).matching("s1r1 query").always(), Fault::Hangs);
     assert_eq!(state(&sim, &CheckRemovable::new(target(&sim), &op(), given_up())).await, StepState::Done);
     let careful = CheckRemovable::new(target(&sim), &op(), RemovalPolicy::default());
     assert_eq!(blocked(&sim, &careful).await, ["unknown-parts"]);

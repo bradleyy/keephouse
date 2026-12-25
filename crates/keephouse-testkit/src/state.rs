@@ -24,8 +24,7 @@ pub struct Timing {
     pub stop: Duration,
     /// To attach or detach a disk.
     pub disk: Duration,
-    /// From the start of a ClickHouse or Keeper unit until it answers. `systemctl` waits for
-    /// ClickHouse, which reports when it is ready, and does not wait for Keeper.
+    /// From the start of a ClickHouse or Keeper unit until it answers. `systemctl` waits only for ClickHouse.
     pub start: Duration,
     /// For connections to drain, or for a new target to pass its first health check.
     pub traffic: Duration,
@@ -35,13 +34,11 @@ pub struct Timing {
     pub keeper_change: Duration,
     /// From joining the Keeper ensemble until the new member has the data.
     pub keeper_catch_up: Duration,
-    /// How long a Keeper session outlives the connection. Until then the replicas of a server that
-    /// died count as active, so that a peer cannot drop them, and a server that lost Keeper does not
-    /// call its tables read-only. `systemctl stop` ends the session at once. Every other way to lose a
-    /// server counts as a sudden death here, because no provider promises a clean shutdown.
+    /// How long a Keeper session outlives the connection. Until then the replicas of a server that died count as
+    /// active, and a server that lost Keeper does not call its tables read-only. Only `systemctl stop` ends the
+    /// session at once: no provider promises a clean shutdown.
     pub keeper_session: Duration,
-    /// How far `Cloud::topology` trails the truth: new machines are missing and changed tags show
-    /// their old value until this much time has passed.
+    /// How far `Cloud::topology` trails the truth.
     pub topology_lag: Duration,
 }
 
@@ -58,9 +55,6 @@ pub struct State {
     /// `false` when the provider knows no load balancer.
     pub has_load_balancer: bool,
     pub keeper: Keeper,
-    /// `request_add` asks the new node first and refuses one that is not fit to join, as keephouse-keeper does. `false`
-    /// sends every request on, to see what Keeper itself makes of it.
-    pub checks_joiners: bool,
     pub timing: Timing,
     history: VecDeque<(Instant, Vec<Listed>)>,
     /// The same moment on tokio's clock and on the calendar.
@@ -100,7 +94,7 @@ pub struct Machine {
     pub files: BTreeMap<String, File>,
     /// Unit name to "is running".
     pub services: BTreeMap<String, bool>,
-    /// When ClickHouse last started. `systemctl start` and `restart` set it.
+    /// When ClickHouse last started.
     pub server_started_at: Instant,
     pub clickhouse: ClickHouse,
     pub keeper: Option<KeeperNode>,
@@ -138,7 +132,6 @@ enum Keys {
     /// They went under the running server. It looks for them only when a session begins, so until the
     /// next one it does not notice, and does not say that the table is read-only.
     Gone {
-        since: Instant,
         noticed: bool,
     },
     /// They were gone when the server started.
@@ -169,9 +162,7 @@ pub struct Disk {
 pub struct DiskData {
     pub server_uuid: String,
     pub databases: BTreeMap<String, Database>,
-    pub dropped: Vec<DroppedTable>,
     pub users: BTreeMap<String, Login>,
-    pub roles: BTreeSet<String>,
 }
 
 /// Has no `Debug`: files may hold secrets.
@@ -183,8 +174,7 @@ pub struct File {
     pub owner: String,
 }
 
-/// Has no `Debug`: users have password hashes.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClickHouse {
     pub version: String,
     /// `serverUUID()`. Equal on two nodes only when both were made from one disk image.
@@ -195,41 +185,14 @@ pub struct ClickHouse {
     /// machine starts with the list of the machine it copies, and is not in it.
     pub remote_servers: Vec<Vec<String>>,
     pub databases: BTreeMap<String, Database>,
-    /// `DROP ... SYNC` does not return before its tables are gone from here.
-    pub dropped: Vec<DroppedTable>,
     pub users: BTreeMap<String, Login>,
-    pub roles: BTreeSet<String>,
-    /// The server setting `display_secrets_in_show_and_select`. Off by default, and then no query
-    /// can see a password hash.
-    pub display_secrets: bool,
 }
 
-/// How long a dropped table stays on the disk and in Keeper: `database_atomic_delay_before_drop_table_sec`.
-pub(crate) const DROP_DELAY: Duration = Duration::from_secs(480);
-
-/// A table after `DROP`, before the server deletes it for good. No query finds it any more, but its UUID is still
-/// taken, and its replica is still registered in Keeper. Keeper knows a replica by its path and its name only, so when a
-/// new table has taken the same ones in the meantime, it loses its keys at the end.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DroppedTable {
-    pub database: String,
-    pub name: String,
-    pub table: Table,
-    /// When the server deletes it. A replicated table then waits until Keeper answers.
-    pub goes_at: Instant,
-}
-
-/// How a user logs in. Has no `Debug`: it holds the password hash.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Login {
-    /// The user `default`. It comes from the configuration files, so SQL cannot change it.
+    /// The user `default`. It comes from the configuration files, so it is not on the data disk.
     Configured,
     NoPassword,
-    Sha256 {
-        /// In upper-case hex.
-        hash: String,
-        salt: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +253,6 @@ impl State {
             manages_names: true,
             has_load_balancer: true,
             keeper: Keeper::default(),
-            checks_joiners: true,
             timing: Timing::default(),
             history: VecDeque::new(),
             epoch: (Instant::now(), jiff::Timestamp::now()),
@@ -503,8 +465,7 @@ impl State {
         names.map(|name| (name.clone(), active(name))).collect()
     }
 
-    /// Catch up with the clock: finish boots, stops and traffic switches, run the Keeper ensemble, delete dropped
-    /// tables, fetch parts.
+    /// Catch up with the clock: finish boots, stops and traffic switches, run the Keeper ensemble, fetch parts.
     pub(crate) fn refresh(&mut self, now: Instant) {
         for machine in &mut self.machines {
             if machine.state == NodeState::Pending && now >= machine.boots_at {
@@ -524,21 +485,7 @@ impl State {
         }
         self.run_keeper(now);
         self.run_sessions(now);
-        self.delete_dropped(now);
         self.fetch_parts(now);
-    }
-
-    /// Delete the dropped tables whose time has come.
-    pub(crate) fn delete_dropped(&mut self, now: Instant) {
-        let quorum = self.has_quorum();
-        let Self { machines, keeper, .. } = self;
-        for machine in machines.iter_mut().filter(|m| m.is_up(SERVER_UNIT)) {
-            let connected = quorum && machine.reachable;
-            let goes = |d: &mut DroppedTable| d.goes_at <= now && (connected || d.table.replica.is_none());
-            for replica in machine.clickhouse.dropped.extract_if(.., goes).filter_map(|d| d.table.replica) {
-                keeper.unregister(&replica.path, &replica.name);
-            }
-        }
     }
 
     /// Begin, renew and end the Keeper sessions of the servers. Runs before and after each change, so
@@ -564,8 +511,8 @@ impl State {
             let is_new = std::mem::replace(&mut machine.session, Session::Held) == Session::None;
             let look = |r: &Replica| match machine.keys.get(&r.key()) {
                 _ if keeper.knows(r) => Keys::There,
-                Some(Keys::There) => Keys::Gone { since: now, noticed: is_new },
-                Some(Keys::Gone { since, noticed }) => Keys::Gone { since: *since, noticed: *noticed || is_new },
+                Some(Keys::There) => Keys::Gone { noticed: is_new },
+                Some(Keys::Gone { noticed }) => Keys::Gone { noticed: *noticed || is_new },
                 Some(Keys::NeverSeen) | None => Keys::NeverSeen,
             };
             let replicas = machine.clickhouse.tables().filter_map(|(_, _, t)| t.replica.as_ref());
@@ -822,9 +769,7 @@ impl Machine {
         DiskData {
             server_uuid: std::mem::take(&mut self.clickhouse.server_uuid),
             databases: std::mem::take(&mut self.clickhouse.databases),
-            dropped: std::mem::take(&mut self.clickhouse.dropped),
             users,
-            roles: std::mem::take(&mut self.clickhouse.roles),
         }
     }
 
@@ -844,9 +789,7 @@ impl Machine {
             let data = std::mem::take(&mut disk.data);
             self.clickhouse.server_uuid = data.server_uuid;
             self.clickhouse.databases = data.databases;
-            self.clickhouse.dropped = data.dropped;
             self.clickhouse.users.extend(data.users);
-            self.clickhouse.roles = data.roles;
             self.disks.push(disk);
             self.start_enabled(now.max(self.boots_at), start);
         } else {
@@ -865,20 +808,10 @@ impl Machine {
     pub fn is_readonly(&self, replica: &Replica) -> bool {
         let missing = match self.keys.get(&replica.key()) {
             Some(Keys::There) => false,
-            Some(Keys::Gone { noticed, .. }) => *noticed,
+            Some(Keys::Gone { noticed }) => *noticed,
             Some(Keys::NeverSeen) | None => true,
         };
         replica.readonly || self.session_expired() || missing
-    }
-
-    /// `absolute_delay` in whole seconds. `None` when the table was never in sync since ClickHouse
-    /// started; the real value is then the time since 1970.
-    pub(crate) fn delay_secs(&self, replica: &Replica, now: Instant) -> Option<u64> {
-        match self.keys.get(&replica.key())? {
-            Keys::There => Some(replica.delay_secs(now)),
-            Keys::Gone { since, .. } => Some(now.duration_since(*since).as_secs()),
-            Keys::NeverSeen => None,
-        }
     }
 
     /// How long its ClickHouse goes on waiting for a Keeper that does not answer.
@@ -1073,11 +1006,6 @@ impl Part {
     #[must_use]
     pub fn numbered(block: u64) -> Self {
         Self { name: format!("all_{block}_{block}_0"), rows: 1000, bytes: 8000 }
-    }
-
-    #[must_use]
-    pub fn partition(&self) -> &str {
-        self.name.split('_').next().unwrap_or_default()
     }
 
     pub(crate) fn max_block(&self) -> Option<u64> {

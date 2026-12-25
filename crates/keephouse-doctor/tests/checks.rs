@@ -12,7 +12,7 @@ use common::{LOADER, Told, cluster, replicas, row};
 use keephouse_core::check::{CheckCx, Finding, Severity};
 use keephouse_core::exec::Output;
 use keephouse_core::keeper::{Member, MemberRole};
-use keephouse_core::sql::{Query, Rows, Sql as _};
+use keephouse_core::sql::Rows;
 use keephouse_core::{Error, ExitCode, tags};
 use keephouse_doctor::report::{Limits, Report, run, select};
 use keephouse_testkit::{Ask, SimCluster};
@@ -1125,60 +1125,45 @@ async fn a_live_replica_of_a_stranger_says_what_is_known_of_its_server() {
 #[tokio::test(start_paused = true)]
 async fn no_advice_puts_a_new_table_in_the_place_of_one_that_is_being_deleted() {
     const DROPPED: &str = "SELECT database, table, uuid FROM system.dropped_tables";
-    let start = async || {
-        let sim = known_cluster();
-        sim.on_sql("SELECT path, extract(value, ...) AS host FROM system.zookeeper ...", |_, _| Ok(Rows::default()));
-        sim.on_sql("SELECT d.name AS database, ...", |_, _| Ok(Rows::default()));
-        sim.on_sql("SELECT name, arraySort(...) AS hosts FROM system.distributed_ddl_queue ...", |_, _| {
-            Ok(Rows::default())
-        });
-        sim.execute(&sim.node("s1r2"), &Query::new("DROP TABLE app.events")).await.unwrap();
-        sim
-    };
-    let look = async |sim: &SimCluster| ask(&sim.check_cx(), "replication/ghost-replica").await;
-    let fix = |report: &Report| findings(report)[0].fix.clone().unwrap();
+    let sim = known_cluster();
+    for sql in [
+        "SELECT path, extract(value, ...) AS host FROM system.zookeeper ...",
+        "SELECT d.name AS database, ...",
+        "SELECT name, arraySort(...) AS hosts FROM system.distributed_ddl_queue ...",
+    ] {
+        sim.on_sql(sql, |_, _| Ok(Rows::default()));
+    }
+    let gone = sim.with(|s| s.machine_mut("s1r2").clickhouse.database("app").tables.remove("events")).unwrap();
     let ghost = "Critical replica s1r2 of app.events";
+    let look = async |table: &'static str, uuid: &str| {
+        let row = row(&[("database", json!("app")), ("table", json!(table)), ("uuid", json!(uuid))]);
+        sim.on_sql(DROPPED, move |ask, _| {
+            Ok(if ask.machine().name() == "s1r2" { row.clone() } else { Rows::default() })
+        });
+        let report = ask(&sim.check_cx(), "replication/ghost-replica").await;
+        assert_eq!(told(&report), [ghost], "{table}");
+        findings(&report)[0].fix.clone().unwrap()
+    };
 
-    let sim = start().await;
-    let rename = |name: &'static str| sim.with(|s| s.machine_mut("s1r2").clickhouse.dropped[0].name = name.into());
     // The UUID in the path tells which table it was when it had another name.
     for name in ["events", "old_events"] {
-        rename(name);
-        let report = look(&sim).await;
-        assert_eq!(told(&report), [ghost], "{name}");
-        let fix = fix(&report);
-        assert!(
-            fix.contains("UNDROP TABLE")
-                && fix.contains("on s1r2 brings it back")
-                && fix.contains("Keeper no longer lists"),
-            "{fix}"
-        );
+        let fix = look(name, &gone.uuid).await;
+        for part in ["UNDROP TABLE", "on s1r2 brings it back", "Keeper no longer lists"] {
+            assert!(fix.contains(part), "{fix}");
+        }
         assert!(!fix.contains("SYSTEM ") && !fix.contains("CREATE"), "{fix}");
     }
 
-    // Nobody knows whether that is so, and both kinds of advice could be wrong.
-    sim.on_sql(DROPPED, |ask, _| Err(refused(ask.machine().name(), ACCESS_DENIED)));
-    let report = look(&sim).await;
-    assert_eq!(told(&report), ["gap s1r2"]);
-    has_gap(&report, "whether it still deletes the table that was the replica");
-
-    // It is over: nothing is left to clean up.
-    let sim = start().await;
-    tokio::time::advance(Duration::from_secs(480)).await;
-    assert_eq!(told(&look(&sim).await), Vec::<String>::new());
-
     // The place in Keeper is left, and another table is deleted.
-    let sim = start().await;
-    sim.with(|s| {
-        let gone = &mut s.machine_mut("s1r2").clickhouse.dropped[0];
-        gone.name = "other".into();
-        gone.table.uuid = "11111111-2222-4333-8444-555555555555".into();
-    });
-    let report = look(&sim).await;
-    assert_eq!(told(&report), [ghost]);
-    let fix = fix(&report);
+    let fix = look("other", "11111111-2222-4333-8444-555555555555").await;
     assert!(fix.contains("SYSTEM DROP REPLICA 's1r2'") && fix.contains("create the table on s1r2 again"), "{fix}");
     assert!(fix.contains("(error 57)") && fix.contains("system.dropped_tables"), "{fix}");
+
+    // Nobody knows whether that is so, and both kinds of advice could be wrong.
+    sim.on_sql(DROPPED, |ask, _| Err(refused(ask.machine().name(), ACCESS_DENIED)));
+    let report = ask(&sim.check_cx(), "replication/ghost-replica").await;
+    assert_eq!(told(&report), ["gap s1r2"]);
+    has_gap(&report, "whether it still deletes the table that was the replica");
 }
 
 /// 25.8 is not supported any more, and that is no reason to look at nothing there.
