@@ -86,8 +86,10 @@ pub fn without_values(text: &str) -> String {
 /// A name that a person chose, such as that of a backup: on one line, not too long, and without passwords.
 pub fn one_line(text: impl Display) -> String {
     let text = text.to_string();
-    let line = text.split_whitespace().map(without_login).collect::<Vec<_>>().join(" ");
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // First, because a password may look like a login too.
     let line = without_password(&line);
+    let line = line.split(' ').map(without_login).collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(LONGEST) {
         Some((end, _)) => format!("{}...", &line[..end]),
         None => line,
@@ -385,6 +387,7 @@ mod tests {
             ("(Password = hunter2) passwords: 2, PASSWORD=a", "(Password = ?) passwords: 2, PASSWORD=?"),
             ("password=hunter;2secret, b", "password=?, b"),
             ("password='hunter;2 sec''ret' user=a", "password=? user=a"),
+            ("password=hun:t@er2 password='hun:t@er 2'", "password=? password=?"),
             ("password = { env = \"A\" }", "password = { env = \"A\" }"),
             ("alice@example.com 10:30 S3('s3://b/k', 'x')", "alice@example.com 10:30 S3('s3://b/k', 'x')"),
         ] {

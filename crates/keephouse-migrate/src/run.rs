@@ -299,7 +299,7 @@ impl Run<'_> {
                 Verdict::Done { how, unchecked } => {
                     return self.done(id, &sent.intent.fingerprint, how, unchecked).await;
                 }
-                Verdict::NotRun(Some(problem)) => return Err(self.fail(id, problem).await),
+                Verdict::NotRun(Some(problem)) => return Err(self.give_up(id, only.as_deref(), problem).await),
                 Verdict::Partly { problem: Some(problem), lacking } => {
                     return Err(self.give_up(id, Some(&lacking), problem).await);
                 }
@@ -862,96 +862,39 @@ impl StepCx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
-    use keephouse_core::Node;
-    use keephouse_core::sql::{Rows, Sql};
-    use serde_json::json;
-
     use super::*;
-    use crate::cluster::Target;
-    use crate::connect::node;
+    use crate::ledger::tests::server;
 
-    /// Two shards. The tables have changed places on `a`, and no statement reaches `b`. Keeps the ledger.
-    #[derive(Default)]
-    struct Half(std::sync::Mutex<Vec<Value>>);
-
-    #[async_trait]
-    impl Sql for Half {
-        async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-            let is_a = node.name == "a";
-            let shard = if is_a { 1 } else { 2 };
-            let (columns, rows) = if query.sql.starts_with("SELECT hostName() AS host") {
-                (json!(["host", "port", "database", "engine"]), json!([[node.name, 9000, "d", "Atomic"]]))
-            } else if query.sql.starts_with("SELECT host_name") {
-                let hosts = json!([["a", 9000, 1, 1], ["b", 9000, 2, 1]]);
-                (json!(["host_name", "port", "shard_num", "replica_num"]), hosts)
-            } else if query.sql.starts_with("SELECT shard_num") {
-                (json!(["shard_num", "replica_num"]), json!([[shard, 1]]))
-            } else {
-                let (first, second) = if is_a { ("2", "1") } else { ("1", "2") };
-                let mut rows = vec![
-                    json!(["here", node.name, "26.12.1.1"]),
-                    json!(["self", "", format!("{shard}/1")]),
-                    json!(["table", "ReplicatedMergeTree", ""]),
-                    json!(["path", "/ledger", r#"["/ledger",0]"#]),
-                    json!(["last", "", "[0,0]"]),
-                    json!(["object", "0", json!([first, "", first]).to_string()]),
-                    json!(["object", "1", json!([second, "", second]).to_string()]),
-                ];
-                for row in
-                    self.0.lock().unwrap().iter().filter(|row| query.params.get("seq") == Some(&row["seq"].to_string()))
-                {
-                    rows.push(json!(["entry", row["run"], json!([0, row["detail"]]).to_string()]));
-                }
-                (json!(["kind", "name", "value"]), json!(rows))
-            };
-            Ok(Rows { columns: serde_json::from_value(columns).unwrap(), rows: serde_json::from_value(rows).unwrap() })
-        }
-
-        async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
-            let Some((_, row)) = query.sql.split_once("FORMAT JSONEachRow ") else {
-                return Err(Error::NotSent { node: node.name.clone(), message: "refused".into() });
-            };
-            self.0.lock().unwrap().push(serde_json::from_str(row).unwrap());
-            Ok(())
-        }
-    }
-
-    /// With the word that nothing changed, the next run would send it to `a` again.
+    /// With the word that nothing changed, the next run would send it to all hosts again.
     #[tokio::test(start_paused = true)]
     async fn a_statement_that_some_hosts_have_is_not_called_failed() {
-        let sql = Arc::new(Half::default());
-        let nodes = ["a", "b"].map(|name| node(name, name.into())).to_vec();
-        let target = Target { sql: sql.clone(), nodes, cluster: Some("main".into()) };
-        let cluster = Arc::new(Cluster::connect(target, &[]).await.unwrap());
+        let (server, cluster) = server().await;
         let lease = Duration::from_secs(60);
         let session = Session::acquire(cluster, lease, lease, "here", None, |_| ()).await.unwrap();
         let (options, listener): (_, Listener) = (Options::default(), Arc::new(|_| ()));
         let run = Run { options: &options, listener: &listener, session: &session };
-
-        let step = Step::read("EXCHANGE TABLES d.t AND d.u", 1).unwrap();
-        let object =
-            |id: &str| Some(crate::facts::Object { id: id.into(), engine: String::new(), definition: id.into() });
-        let before = |host: &str| Before { host: host.into(), objects: [object("1"), object("2")], mutations: vec![] };
         let id = StepId { migration: "1_a".into(), direction: Direction::Up, step: 1, part: None };
-        // The second one cannot be sent at all.
-        let update = Action::Mutate { table: Name { database: None, name: "t".into() } };
-        for (action, why) in [
-            (step.action.clone(), "the statement did not reach a server in 3 tries"),
-            (update, "the statement has no plain WHERE"),
+        let step = |table| Step::read(&format!("CREATE TABLE {table} (id UInt8) ENGINE = Memory"), 1).unwrap();
+        // This one cannot be sent at all.
+        let update = || Action::Mutate { table: Name { database: None, name: "t".into() } };
+        for (step, action, only, event, said) in [
+            (step("t"), None, None, "failed", "the statement did not reach a server in 3 tries"),
+            (step("t"), None, Some(vec![0]), "blocked", "not on a:9000: the statement did not reach a server"),
+            (step("t"), Some(update()), Some(vec![0]), "blocked", "not on a:9000: the statement has no plain WHERE"),
+            (step("refused"), None, Some(vec![0]), "blocked", "not on a:9000: no"),
         ] {
             let intent = Intent {
                 fingerprint: step.fingerprint.clone(),
                 title: step.title.clone(),
-                action,
-                route: Route::Hosts { hosts: ["a:9000", "b:9000"].map(String::from).into() },
+                action: action.unwrap_or(step.action.clone()),
+                route: Route::Hosts { hosts: ["a:9000".to_owned()].into() },
                 idempotent: false,
-                before: vec![before("a:9000"), before("b:9000")],
+                before: vec![],
             };
             let sent = Sent { id: &id, step: &step, intent: &intent, tag: "tag".into(), since: 0 };
-            let ended = run.carry(&sent, Some(vec![1])).await.unwrap_err().into_error().to_string();
-            assert!(ended.contains(&format!("not on b:9000: {why}")), "{ended}");
-            assert_eq!(sql.0.lock().unwrap().last().unwrap()["event"], "blocked");
+            let ended = run.carry(&sent, only).await.unwrap_err().into_error().to_string();
+            assert!(ended.contains(said), "{ended}");
+            assert_eq!(server.rows.lock().unwrap().last().unwrap().1["event"], event);
         }
     }
 

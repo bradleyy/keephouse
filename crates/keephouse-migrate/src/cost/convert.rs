@@ -15,7 +15,8 @@ pub(crate) struct Conversion {
     pub default: bool,
 }
 
-/// Types that ClickHouse stores in the same bytes. Measured on 26.3, 26.8 and 26.12.
+/// Types that ClickHouse stores in the same bytes. Measured on 26.3, 26.8 and 26.12. `UInt8` to `Bool` is missing here,
+/// because a copy would make 1 of a 2.
 const SAME_BYTES: [(&str, &str); 3] = [("Enum8", "Int8"), ("Enum16", "Int16"), ("Bool", "UInt8")];
 /// And these in both directions.
 const SAME_BOTH_WAYS: [(&str, &str); 2] = [("DateTime", "UInt32"), ("Date", "UInt16")];

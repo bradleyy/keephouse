@@ -927,4 +927,4 @@ async fn has_no_ledger(sql: &dyn Sql, servers: &[Node]) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -15,10 +15,11 @@ fn rows(columns: &[&str], rows: Vec<Vec<Value>>) -> Rows {
     Rows { columns: columns.iter().map(ToString::to_string).collect(), rows }
 }
 
-/// One server that keeps the ledger as ClickHouse does: a second insert with the same token is dropped.
-struct Server {
+/// One server that keeps the ledger as ClickHouse does: a second insert with the same token is dropped. It refuses to make
+/// the table `refused`, and no other statement reaches it.
+pub(crate) struct Server {
     /// With the time, in milliseconds since 1970.
-    rows: std::sync::Mutex<Vec<(i64, Value)>>,
+    pub rows: std::sync::Mutex<Vec<(i64, Value)>>,
     start: Instant,
     /// What becomes of the next beats: `true` stores the row and never answers.
     hangs: std::sync::Mutex<VecDeque<bool>>,
@@ -64,18 +65,26 @@ impl Sql for Server {
             let seq = all.iter().map(|(_, row)| row["seq"].as_u64().unwrap()).max().unwrap_or(0);
             let at = all.iter().map(|(at, _)| *at).max().unwrap_or(0);
             out.push(vec![json!("last"), json!(""), json!(json!([seq, self.now() - at]).to_string())]);
-        } else {
-            let seq: u64 = query.params["seq"].parse().unwrap();
-            for (at, row) in all.iter().filter(|(_, row)| row["seq"] == seq) {
+        } else if let Some(seq) = query.params.get("seq") {
+            for (at, row) in all.iter().filter(|(_, row)| row["seq"].to_string() == *seq) {
                 out.push(entry(row, json!([at, row["detail"]]).to_string()));
             }
         }
         Ok(rows(&["kind", "name", "value"], out))
     }
 
-    async fn execute(&self, _: &Node, query: &Query) -> Result<()> {
+    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let row: Value = serde_json::from_str(query.sql.split_once("FORMAT JSONEachRow ").unwrap().1).unwrap();
+        let Some((_, row)) = query.sql.split_once("FORMAT JSONEachRow ") else {
+            let (node, message) = (node.name.clone(), "no".to_owned());
+            let refuses = query.sql.contains("refused");
+            return Err(if refuses {
+                Error::Sql { node, code: Some(1), message }
+            } else {
+                Error::NotSent { node, message }
+            });
+        };
+        let row: Value = serde_json::from_str(row).unwrap();
         let is_beat = row["event"] == "beat";
         let stopped = if is_beat { self.stops.lock().unwrap().take() } else { None };
         if let Some(time) = stopped {
@@ -94,7 +103,7 @@ impl Sql for Server {
     }
 }
 
-async fn server() -> (Arc<Server>, Arc<Cluster>) {
+pub(crate) async fn server() -> (Arc<Server>, Arc<Cluster>) {
     let (rows, hangs, stops, nodes) = Default::default();
     let server = Arc::new(Server { rows, start: Instant::now(), hangs, stops, nodes });
     let nodes = vec![SimCluster::shape(1, 1).build().node("s1r1")];
