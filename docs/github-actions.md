@@ -87,8 +87,8 @@ jobs:
           VERSION: v0.1.0
         run: |
           name="kh-$VERSION-x86_64-unknown-linux-musl"
-          gh release download "$VERSION" --repo OWNER/REPO --pattern "$name.tar.gz"
-          gh attestation verify "$name.tar.gz" --repo OWNER/REPO
+          gh release download "$VERSION" --repo bradleyy/keephouse --pattern "$name.tar.gz"
+          gh attestation verify "$name.tar.gz" --repo bradleyy/keephouse
           tar -xzf "$name.tar.gz"
           echo "$PWD/$name" >> "$GITHUB_PATH"
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3

@@ -129,7 +129,7 @@ def test_five_minutes(tmp_path):
     for language, above, block in steps():
         if language == "sh":
             # A person clones, and this machine has other containers.
-            block = block.replace("git clone <this repository> keephouse", f"ln -s {ROOT.parent.parent} keephouse")
+            block = block.replace("git clone https://github.com/bradleyy/keephouse", f"ln -s {ROOT.parent.parent} keephouse")
             block = block.replace("shop-clickhouse", name).replace("docker run -d", "docker run -d --memory=1500m --cpus=2")
             script.append(block)
             continue

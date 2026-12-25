@@ -17,7 +17,7 @@ rustango read the same files and the same ledger. [docs/migrations.md](../../doc
 You need Docker and Rust. There are no packages yet, so get the source, and go into the folder of this crate:
 
 ```sh
-git clone <this repository> keephouse
+git clone https://github.com/bradleyy/keephouse
 cd keephouse/integrations/cot
 ```
 

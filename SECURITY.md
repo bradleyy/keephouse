@@ -34,7 +34,5 @@ Every release has a `SHA256SUMS` file and a signed record of the workflow run th
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS    # on macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
-gh attestation verify kh-VERSION-TARGET.tar.gz --repo OWNER/REPO
+gh attestation verify kh-VERSION-TARGET.tar.gz --repo bradleyy/keephouse
 ```
-
-`OWNER/REPO` is this repository's name on GitHub.

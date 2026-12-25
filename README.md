@@ -33,7 +33,7 @@ Use something else if:
 You need Rust 1.97 or newer, and Docker 28 or newer with cgroups v2. There are no packages, so build it:
 
 ```sh
-git clone <this repository> keephouse && cd keephouse
+git clone https://github.com/bradleyy/keephouse && cd keephouse
 cargo install --locked --path crates/keephouse-cli
 ```
 

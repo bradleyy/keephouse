@@ -23,7 +23,7 @@ You need Docker, Python and Rust. There are no packages yet, so get the source, 
 This compiles the engine, which takes a few minutes:
 
 ```sh
-git clone <this repository> keephouse
+git clone https://github.com/bradleyy/keephouse
 python3 -m venv shop-env
 . shop-env/bin/activate
 pip install ./keephouse/integrations/django
