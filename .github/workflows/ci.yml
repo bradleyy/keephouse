@@ -101,9 +101,12 @@ jobs:
       # Every ignored test is ignored for one reason: it needs Docker. Two at a time, because each
       # starts several servers.
       - run: cargo test ${{ matrix.tests }} --locked --no-fail-fast -- --ignored --test-threads=2
-      - name: Show containers left behind
+      - name: Show containers left behind, the disk, and what ran out of memory
         if: failure()
-        run: docker ps --all
+        run: |
+          docker ps --all
+          df --human-readable /
+          sudo dmesg | grep -i 'killed process' || true
 
   # These are workspaces of their own, so that the dependencies of Cot and rustango stay out of kh.
   adapters:

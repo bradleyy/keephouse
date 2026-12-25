@@ -632,6 +632,7 @@ pub struct MoveName {
     id: String,
     host: String,
     to: Target,
+    is_set: AtomicBool,
 }
 
 pub(crate) const RESOLVE_LABEL: &str = "look up a host name";
@@ -640,11 +641,15 @@ impl MoveName {
     #[must_use]
     pub fn new(host: impl Into<String>, to: Target) -> Self {
         let host = host.into();
-        Self { id: format!("move-name:{host}"), host, to }
+        Self { id: format!("move-name:{host}"), host, to, is_set: AtomicBool::new(false) }
     }
 
     /// The nodes that are led to another address, or cannot say.
-    async fn misled(&self, cx: &OpCx, topology: &Topology, address: &str) -> Vec<String> {
+    async fn misled(&self, cx: &OpCx) -> Result<Vec<String>> {
+        let topology = cx.cloud.topology(&cx.cluster).await?;
+        let to = self.to.find(&topology)?.ok_or_else(|| self.to.missing())?;
+        let address = to.address.as_deref();
+        let address = address.ok_or_else(|| Error::NotFound(format!("the address of {}", to.name)))?;
         // A script of its own line for each name: a host name cannot hold a quote.
         let script = Script::new(RESOLVE_LABEL, format!("getent ahostsv4 '{}'\n", self.host));
         let nodes = topology.live().filter(|n| n.state == NodeState::Running && n.phase != Phase::Retiring);
@@ -662,7 +667,7 @@ impl MoveName {
             let there = !seen.is_empty() && seen.iter().all(|a| *a == address);
             (!there).then(|| format!("on {} the name leads to {:?}", node.name, seen.join(", ")))
         };
-        answers.await.into_iter().filter_map(wrong).collect()
+        Ok(answers.await.into_iter().filter_map(wrong).collect())
     }
 
     fn check_name(&self) -> Result<()> {
@@ -671,15 +676,6 @@ impl MoveName {
             return Ok(());
         }
         Err(Error::Config(format!("`{}` is not a host name", self.host)))
-    }
-
-    async fn look(&self, cx: &OpCx) -> Result<(Node, String, Vec<String>)> {
-        self.check_name()?;
-        let topology = cx.cloud.topology(&cx.cluster).await?;
-        let to = self.to.find(&topology)?.ok_or_else(|| self.to.missing())?;
-        let address = to.address.clone().ok_or_else(|| Error::NotFound(format!("the address of {}", to.name)))?;
-        let misled = self.misled(cx, &topology, &address).await;
-        Ok((to.clone(), address, misled))
     }
 }
 
@@ -701,19 +697,26 @@ impl Step for MoveName {
         20 * MINUTE
     }
 
+    /// A resolver that is asked for a name before it exists goes on denying it, in a Route 53 zone for 15 minutes unless
+    /// somebody changed that. So nobody asks before the name is set. To set it again does no harm.
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        Ok(done_when(self.look(cx).await?.2.is_empty()))
+        self.check_name()?;
+        Ok(done_when(self.is_set.load(Ordering::Relaxed) && self.misled(cx).await?.is_empty()))
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
-        let (to, address, _) = self.look(cx).await?;
-        if cx.cloud.point_name(&self.host, &to.id).await? == NameUpdate::NotManaged {
+        self.check_name()?;
+        let to = self.to.get(cx).await?;
+        let update = cx.cloud.point_name(&self.host, &to.id).await?;
+        self.is_set.store(true, Ordering::Relaxed);
+        let address = to.address.as_deref().unwrap_or("the new machine");
+        if update == NameUpdate::NotManaged && !self.misled(cx).await?.is_empty() {
             let reason = format!("{} is not a name that keephouse can move", self.host);
             let fix = format!("Point it at {address} yourself, then run the command again");
             return Err(Refusal::new("name-not-managed", reason).with_fix(fix).into());
         }
-        until(cx, &self.id, &format!("{} to lead to {address}", self.host), (15 * MINUTE, 5 * SECOND), || async {
-            Ok(self.look(cx).await?.2)
+        until(cx, &self.id, &format!("{} to lead to {address}", self.host), (15 * MINUTE, 5 * SECOND), || {
+            self.misled(cx)
         })
         .await?;
         // ClickHouse has a cache of its own, which empties by itself after a while.
