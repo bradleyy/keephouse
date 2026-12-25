@@ -20,7 +20,7 @@ use keephouse_ops::backup::{self, Place};
 use keephouse_ops::begin::{self, Begun, MigrationLock, OperationId, abandon, begin_abandon};
 use keephouse_ops::replace::{self, Replacement, Setup};
 use keephouse_ops::roll::{self, Upgrade};
-use keephouse_ops::scale::{self, NewNode, Removal};
+use keephouse_ops::scale::{self, Removal};
 
 use crate::backend::{BackupPlace, Change, Details, Live, Prepared, Target, not_built};
 use crate::blocking;
@@ -188,9 +188,9 @@ async fn plan(
             return Ok((plan, Some(node)));
         }
         Change::AddNode(roles) => {
-            let settings = settings(target)?;
-            let user_data = |new: &NewNode| first_boot(target, topology, None, &new.spec(settings.clone())?);
-            scale::add(cx, topology, operation, roles, &user_data).await?
+            let user_data = |spec: &NodeSpec| first_boot(target, topology, None, spec);
+            let setup = Setup { user_data: &user_data, settings: settings(target)? };
+            scale::add(cx, topology, operation, roles, &setup).await?
         }
         Change::Restart(request) => {
             let node = request.node.as_ref().and_then(|node| topology.find(node)).cloned();

@@ -5,27 +5,16 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bucket::{Held, JOB, add_proxy, add_table, restart, servers, until_runs, with_bucket, world};
 use keephouse_core::lease::Lock;
 use keephouse_core::plan::{Danger, StopFlag};
-use keephouse_core::sql::Sql;
-use keephouse_core::{ClusterName, Error, Node, Refusal};
-use keephouse_testkit::state::{Login, State};
+use keephouse_core::{ClusterName, Error, Refusal};
+use keephouse_testkit::state::State;
 use keephouse_testkit::{Fault, Kind as Call, On, SimCluster, crash_everywhere};
 
 use super::*;
-use crate::begin::{MigrationLock, begin};
-use crate::testing::{get, rules, set};
-
-struct NoMigrations;
-
-#[async_trait]
-impl MigrationLock for NoMigrations {
-    async fn holder(&self, _sql: &dyn Sql, _servers: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
+use crate::begin::begin;
+use crate::testing::{Idle, get, rules, set};
 
 fn place() -> Place {
     Place::new("s3://bucket/x", Some("eu-west-1"), &ClusterName::new("sim")).unwrap()
@@ -34,7 +23,7 @@ fn place() -> Place {
 /// `kh backup create`, from the first call to the last.
 async fn back_up(sim: SimCluster, kind: Kind) -> Result<()> {
     let name = next_name(&sim.op_cx(), &place(), kind).await?;
-    let begun = begin(sim.op_cx(), CREATE, &name, "test", &NoMigrations).await?;
+    let begun = begin(sim.op_cx(), CREATE, &name, "test", &Idle).await?;
     match create(&begun.cx, &place(), &name).await {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {
@@ -49,7 +38,7 @@ async fn full(sim: SimCluster) -> Result<()> {
 }
 
 async fn put_back(sim: SimCluster, name: String, wanted: Wanted) -> Result<()> {
-    let begun = begin(sim.op_cx(), RESTORE, &wanted.subject(&name), "test", &NoMigrations).await?;
+    let begun = begin(sim.op_cx(), RESTORE, &wanted.subject(&name), "test", &Idle).await?;
     let plan = restore(&begun.cx, &begun.topology, &begun.operation, &place(), &name, &wanted).await;
     match plan {
         Ok(plan) => begun.execute(&plan).await,
@@ -61,7 +50,7 @@ async fn put_back(sim: SimCluster, name: String, wanted: Wanted) -> Result<()> {
 }
 
 async fn clean(sim: SimCluster, keep: u32) -> Result<()> {
-    let begun = begin(sim.op_cx(), PRUNE, "sim", "test", &NoMigrations).await?;
+    let begun = begin(sim.op_cx(), PRUNE, "sim", "test", &Idle).await?;
     match prune(&begun.cx, &place(), NonZeroU32::new(keep).unwrap()).await {
         Ok(plan) => begun.execute(&plan).await,
         Err(error) => {
@@ -148,11 +137,10 @@ async fn a_lost_reply_to_the_start_does_not_end_the_run() {
 
 #[tokio::test(start_paused = true)]
 async fn a_lost_reply_to_the_entry_does_not_cost_another_backup() {
-    // Two of them say how the shards began, and the third is the entry. The last run loses both tries.
-    for (after, times) in [(0, 1), (2, 1), (2, 2)] {
+    // The last run loses both tries.
+    for times in [1, 2] {
         let sim = with_bucket(2, 1);
-        let write = On::next(Call::Execute).matching("INSERT INTO FUNCTION s3(");
-        sim.inject(write.after(after).times(times), Fault::ReplyLost);
+        sim.inject(On::next(Call::Execute).matching("INSERT INTO FUNCTION s3(").times(times), Fault::ReplyLost);
         full(sim.clone()).await.unwrap();
         sim.assert_faults_used();
         assert_eq!(assert_backups(&sim), 1);
@@ -209,32 +197,36 @@ async fn a_buffer_with_no_table_behind_it_keeps_its_rows() {
     assert_eq!(backup.notes, [note]);
 }
 
-/// What was lost before the backup is known only then. It is in the entry also when another run ends it.
+/// What was lost before the backup is known only to the run that began it.
 #[tokio::test(start_paused = true)]
 async fn what_the_flush_could_not_do_is_written_into_the_backup() {
-    let sim = with_bucket(2, 2);
-    add_proxy(&sim, "app.all", "Distributed", "'sim', 'app', 'events', id");
-    let ways = [("s1r1", "app.all"), ("s2r1", "app.events")];
-    world(&sim, |world| world.held = vec![Held::new(&ways, 5)]);
-    set(&sim, "s2r2", "refused-inserts", "3");
-    sim.inject(On::next(Call::Query).matching("s1r2 query SELECT database, name, toBool(engine"), Fault::Hangs);
-    sim.on_sql("SYSTEM FLUSH DISTRIBUTED ...", |ask, _| Err(ask.sql_error(210, "Connection refused")));
-    let run = tokio::spawn(full(sim.clone()));
-    until_runs(&sim, |job| job.id.contains(":2:")).await;
-    run.abort();
-    let first = world(&sim, |world| world.jobs.len());
-    full(sim.clone()).await.unwrap();
-    assert_eq!((first, world(&sim, |world| world.jobs.len())), (2, 2));
-    let notes = entries(&sim)[0].notes.join("\n");
-    for part in [
-        "s1r2 did not answer before the backup",
-        "s1r1 could not pass on the rows of `app`.`all`: ",
-        "Connection refused",
-        "3 asynchronous insert(s) on s2r2 had been confirmed and could not be written",
-    ] {
-        assert!(notes.contains(part), "{part} is not in\n{notes}");
+    for is_killed in [false, true] {
+        let sim = with_bucket(2, 2);
+        add_proxy(&sim, "app.all", "Distributed", "'sim', 'app', 'events', id");
+        let ways = [("s1r1", "app.all"), ("s2r1", "app.events")];
+        world(&sim, |world| world.held = vec![Held::new(&ways, 5)]);
+        set(&sim, "s2r2", "refused-inserts", "3");
+        sim.inject(On::next(Call::Query).matching("s1r2 query SELECT database, name, toBool(engine"), Fault::Hangs);
+        sim.on_sql("SYSTEM FLUSH DISTRIBUTED ...", |ask, _| Err(ask.sql_error(210, "Connection refused")));
+        let run = tokio::spawn(full(sim.clone()));
+        until_runs(&sim, |job| job.id.contains(":2:")).await;
+        if is_killed {
+            run.abort();
+            full(sim.clone()).await.unwrap();
+        } else {
+            run.await.unwrap().unwrap();
+        }
+        assert_eq!(world(&sim, |world| world.jobs.len()), 2);
+        let notes = &entries(&sim)[0].notes;
+        let wanted = [
+            "s1r2 did not answer before the backup",
+            "s1r1 could not pass on the rows of `app`.`all`: ",
+            "3 asynchronous insert(s) on s2r2 had been confirmed and could not be written",
+        ];
+        let wanted = if is_killed { &["another run of kh began this backup"][..] } else { &wanted };
+        assert!(wanted.iter().all(|part| notes.iter().any(|note| note.contains(part))), "{notes:#?}");
+        assert_eq!(notes.len(), wanted.len(), "{notes:#?}");
     }
-    assert_eq!(notes.lines().count(), 3, "{notes}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -256,14 +248,10 @@ async fn every_shard_is_synced_and_flushed_before_its_backup() {
 #[tokio::test(start_paused = true)]
 async fn a_server_that_is_not_behind_comes_first() {
     let sim = with_bucket(2, 2);
-    sim.with(|state| {
-        state.lag("s1r1", Duration::from_secs(7200), None);
-        state.machine_mut("s1r1").clickhouse.users.insert("bob".into(), Login::NoPassword);
-    });
+    sim.with(|state| state.lag("s1r1", Duration::from_secs(7200), None));
     full(sim.clone()).await.unwrap();
     assert_eq!(sim.journal().count("s1r2 execute BACKUP"), 1);
     assert_eq!(assert_backups(&sim), 1);
-    assert_eq!(entries(&sim)[0].notes, ["s1r2 made the backup, and only s1r1 has: user bob"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -358,7 +346,7 @@ async fn an_answer_of_the_bucket_is_not_asked_for_again() {
     let name = entries(&sim)[0].name.clone();
     world(&sim, |world| world.uncheckable = Some((name.clone(), 241)));
     sim.clear_journal();
-    let error = verify(&sim.op_cx(), &place(), &name, Depth::Objects).await.unwrap_err();
+    let error = verify(&sim.op_cx(), &place(), &name).await.unwrap_err();
     assert!(matches!(&error, Error::Sql { code: Some(241), .. }), "{error}");
     assert_eq!(sim.journal().count("s1r2 query"), 0);
 }
@@ -480,9 +468,6 @@ async fn what_the_backup_lacks_is_written_into_it() {
         for (node, table) in [("s1r1", "app.log"), ("s1r2", "app.log"), ("s1r2", "app.empty")] {
             state.add_local_table(node, table, if table == "app.empty" { 0 } else { 5 });
         }
-        for (node, user) in [("s1r1", "app"), ("s1r2", "app"), ("s1r2", "bob")] {
-            state.machine_mut(node).clickhouse.users.insert(user.into(), Login::NoPassword);
-        }
         state.machine_mut("s2r2").reachable = false;
         state.machine_mut("s2r1").clickhouse.database("mirror").engine = "PostgreSQL".into();
     });
@@ -499,7 +484,6 @@ async fn what_the_backup_lacks_is_written_into_it() {
         "detached tables on s1r1 are not in the backup: app.old",
         "detached parts on s1r1 are not in the backup: app.log",
         "not in the backup, but on s1r2: table app.empty",
-        "s1r1 made the backup, and only s1r2 has: user bob",
         "not in the backup, but on s2r1: named collection keys",
         "ClickHouse saves named collections since 26.11",
         "database mirror is not in the backup, because it only shows a PostgreSQL",
@@ -507,7 +491,7 @@ async fn what_the_backup_lacks_is_written_into_it() {
         assert!(notes.contains(part), "{part} is not in\n{notes}");
     }
     // Two of them are about the server that did not answer.
-    assert_eq!(notes.lines().count(), 11, "{notes}");
+    assert_eq!(notes.lines().count(), 10, "{notes}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -705,7 +689,7 @@ async fn a_shard_that_was_built_on_another_base_is_done_again() {
     back_up(sim.clone(), Kind::Incremental).await.unwrap();
     let backup = entries(&sim).pop().unwrap();
     assert_eq!(backup.shards.iter().map(|s| s.attempt).collect::<Vec<_>>(), [2, 2]);
-    assert!(verify(&sim.op_cx(), &place(), &backup.name, Depth::Objects).await.unwrap().is_sound());
+    assert!(verify(&sim.op_cx(), &place(), &backup.name).await.unwrap().is_sound());
 }
 
 /// Each folder and each entry of the catalogue is whole. They only do not belong together.
@@ -713,7 +697,7 @@ async fn a_shard_that_was_built_on_another_base_is_done_again() {
 async fn a_backup_over_another_base_is_not_sound() {
     let (sim, first, second) = with_two_backups(1, 1).await;
     let problems = async |name: &str| {
-        let report = verify(&sim.op_cx(), &place(), name, Depth::Objects).await.unwrap();
+        let report = verify(&sim.op_cx(), &place(), name).await.unwrap();
         assert_eq!(report.is_sound(), report.problems.is_empty());
         report.problems.join("; ")
     };
@@ -757,7 +741,7 @@ async fn a_new_shard_gets_a_full_backup_in_an_incremental_one() {
     let second = entries(&sim).pop().unwrap();
     let bases: Vec<_> = second.shards.iter().map(|shard| shard.base_uuid.clone()).collect();
     assert_eq!(bases, [Some(first.shards[0].uuid.clone()), None]);
-    assert!(verify(&sim.op_cx(), &place(), &second.name, Depth::Contents).await.unwrap().is_sound());
+    assert!(verify(&sim.op_cx(), &place(), &second.name).await.unwrap().is_sound());
 
     lose_everything(&sim);
     put_back(sim.clone(), second.name, Wanted::default()).await.unwrap();
@@ -1157,63 +1141,21 @@ async fn a_restore_is_refused_when_backup_and_cluster_do_not_fit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn verify_finds_what_is_broken_and_says_what_it_did_not_look_at() {
+async fn verify_finds_what_is_broken() {
     let (sim, first, second) = with_two_backups(2, 2).await;
-    let check = async |depth| verify(&sim.op_cx(), &place(), &second, depth).await.unwrap();
-    let report = check(Depth::Objects).await;
-    assert!(report.is_sound(), "{report}");
-    assert!(report.to_string().contains("Whether the objects have the right bytes"), "{report}");
-    assert_eq!(sim.journal().count("read a table"), 0);
-
-    let report = check(Depth::Contents).await;
-    assert!(report.is_sound() && report.read == 2, "{report}");
-    assert_eq!(report.not_read, ["system.users of shard 1", "system.users of shard 2"]);
-
-    // Parts that ClickHouse cannot load are left out without a word.
-    for (said, problem) in
-        [("sound 4\nend 0\n", "1 of 5 parts"), ("broken all_1_1_0: bad\nsound 5\nend 0\n", "all_1_1_0: bad")]
-    {
-        world(&sim, |world| world.unsound.insert("app.events".into(), said.into()));
-        let report = check(Depth::Contents).await;
-        assert!(!report.is_sound() && report.to_string().contains(problem), "{report}");
-        assert!(report.proves().is_empty());
-    }
-    world(&sim, |world| world.unsound.insert("app.events".into(), "sound 4\n".into()));
-    assert!(verify(&sim.op_cx(), &place(), &second, Depth::Contents).await.is_err(), "it did not finish");
+    let problems = async || verify(&sim.op_cx(), &place(), &second).await.unwrap().problems;
+    assert_eq!(problems().await, Vec::<String>::new());
 
     // Damage to the base breaks what is built on it.
     let part = format!("{first}/1/1/data/app/events/all_0_0_0/count.txt");
     world(&sim, |world| world.objects.insert(part, "short".into()));
-    let report = check(Depth::Objects).await;
-    assert_eq!(report.problems.len(), 1, "{report}");
-    assert!(report.problems[0].contains("wrong size"), "{report}");
+    let found = problems().await;
+    assert!(found.len() == 1 && found[0].contains("wrong size"), "{found:?}");
 
     world(&sim, |world| world.objects.remove(&format!("{second}/2/1/.backup")));
     world(&sim, |world| world.objects.remove(&format!("catalogue/{first}.json")));
-    let report = check(Depth::Contents).await;
-    assert_eq!(report.problems.len(), 2, "{report}");
-}
-
-/// ClickHouse reads the base of a copied backup where it was before.
-#[tokio::test(start_paused = true)]
-async fn verify_reads_the_base_that_is_here_and_not_only_the_one_that_clickhouse_uses() {
-    let (sim, first, second) = with_two_backups(1, 1).await;
-    let check = async || verify(&sim.op_cx(), &place(), &second, Depth::Contents).await.unwrap();
-    world(&sim, |world| {
-        world.unsound.insert(format!("{first}/1/1 app.events"), "broken all_1_1_0: bad\nsound 2\nend 0\n".into());
-    });
-    // Usually ClickHouse reads it as a part of the incremental backup.
-    let report = check().await;
-    assert!(report.is_sound() && report.read == 1 && !report.to_string().contains("fit together"), "{report}");
-
-    let old = "S3('https://old.s3.amazonaws.com/x')";
-    world(&sim, |world| world.saved.get_mut(&format!("{second}/1/1")).unwrap().old_base = Some(old.into()));
-    let report = check().await;
-    assert!(!report.is_sound() && report.problems[0].contains(&format!("of {first}: 1 of 3 parts")), "{report}");
-    world(&sim, |world| world.unsound.clear());
-    let report = check().await;
-    assert!(report.is_sound() && report.read == 2, "{report}");
-    assert!(report.does_not_prove().iter().any(|gap| gap.contains("fit together") && gap.contains(old)), "{report}");
+    let found = problems().await;
+    assert_eq!(found.len(), 2, "{found:?}");
 }
 
 /// Two full backups with an incremental one each, the remains of an old one, and things that others

@@ -7,6 +7,7 @@ use keephouse_core::{Error, Node, Refusal, Result};
 use uuid::Uuid;
 
 use crate::begin::OperationId;
+use crate::nodes::next_name;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Names {
@@ -21,7 +22,7 @@ impl Names {
         Self { name: node.name.clone(), host: node.host.clone(), replica: node.replica.clone() }
     }
 
-    /// Like the last of `siblings`, with the next number that nothing in `used` has.
+    /// Like the last of `siblings`, with a number that is higher than any in `used`.
     ///
     /// # Errors
     /// When there are no siblings, or their host names have nothing to do with their names.
@@ -29,7 +30,7 @@ impl Names {
         siblings: impl IntoIterator<Item = &'a Node>,
         used: &BTreeSet<String>,
     ) -> std::result::Result<Self, Refusal> {
-        let last = siblings.into_iter().max_by_key(|n| (split(&n.name).1, &n.name));
+        let last = siblings.into_iter().max_by_key(|n| (number(&n.name), &n.name));
         let last = last.ok_or_else(|| Refusal::new("unclear-name", "there is no node to name the new one after"))?;
         let domain = last.host.strip_prefix(&last.name).filter(|rest| rest.is_empty() || rest.starts_with('.'));
         let Some(domain) = domain.filter(|_| !last.name.is_empty()) else {
@@ -40,33 +41,18 @@ impl Names {
             return Err(Refusal::new("unclear-name", reason)
                 .with_fix("Give the nodes Name tags that are the first part of their host names"));
         };
-        let name = next(&last.name, |name| !used.contains(name) && !used.contains(&format!("{name}{domain}")));
-        let replica = last.replica.as_ref().map(|replica| {
-            if *replica == last.name { name.clone() } else { next(replica, |replica| !used.contains(replica)) }
-        });
+        let taken = used.iter().map(|name| name.strip_suffix(domain).unwrap_or(name).to_owned()).collect();
+        let name = next_name(&last.name, &taken);
+        let replica = last.replica.as_ref();
+        let replica = replica.map(|own| if *own == last.name { name.clone() } else { next_name(own, &taken) });
         Ok(Self { host: format!("{name}{domain}"), name, replica })
     }
 }
 
-/// The number at the end, and what is before it. `web` counts as the first one, so `web-2` follows.
-fn split(name: &str) -> (String, u64, usize) {
+/// The number at the end. `web` counts as the first one, so `web-2` follows.
+fn number(name: &str) -> u64 {
     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let digits = &name[stem.len()..];
-    match digits.parse() {
-        Ok(number) => (stem.to_owned(), number, digits.len()),
-        Err(_) => (format!("{name}-"), 1, 0),
-    }
-}
-
-fn next(name: &str, is_free: impl Fn(&String) -> bool) -> String {
-    let (stem, mut number, width) = split(name);
-    loop {
-        number += 1;
-        let name = format!("{stem}{number:0width$}");
-        if is_free(&name) {
-            return name;
-        }
-    }
+    name[stem.len()..].parse().unwrap_or(1)
 }
 
 /// A Keeper id that no member of any cluster had before: the second at which the operation began,
@@ -140,12 +126,6 @@ mod tests {
             // A name, a host and a replica that somebody had.
             (vec![("s1", "s1.sim", "s1")], vec!["s2", "s3.sim"], ("s4", "s4.sim", "s4")),
             (vec![("s1", "s1.sim", "r1")], vec!["r2", "r3"], ("s2", "s2.sim", "r4")),
-            // More digits than a number has are part of the name.
-            (
-                vec![("a99999999999999999999", "a99999999999999999999", "")],
-                vec![],
-                ("a99999999999999999999-2", "a99999999999999999999-2", ""),
-            ),
         ] {
             let used = used.into_iter().map(ToOwned::to_owned).collect();
             let names = Names::after(&named(&siblings), &used).unwrap();

@@ -59,25 +59,17 @@ pub fn upgraded(sim: &SimCluster) {
     });
 }
 
-fn survey(ask: &Ask, unit: &str) -> String {
+fn survey(ask: &Ask) -> String {
     let machine = ask.machine();
     let keeper = if machine.runs("clickhouse-keeper") { "active" } else { "inactive" };
     let mut said = format!("stop-timeout infinity\none-signal yes\nkeeper-unit {keeper}\nmanager apt\n");
     said += &format!("binary {}\n", machine.clickhouse.version);
-    if machine.runs(unit) {
-        let started = if unit == "clickhouse-server" { machine.server_started_at } else { ask.now };
-        said += &format!("age {}\n", (ask.now - started).as_secs());
-    }
     if let Some(pin) = file(machine, PIN) {
         let line = pin.split("<compatibility>").nth(1).unwrap().split('<').next().unwrap();
         said += &format!("pin {line}\ncompatibility {line}\n");
     }
     if file(machine, keeper_compatibility_pin().path).is_some() {
         said += "keeper-pin yes\n";
-    }
-    if let Some(note) = file(machine, &format!("/run/keephouse/{unit}.goes-on-with")) {
-        let (run, first) = note.trim().split_once('\n').unwrap();
-        said += &format!("run {run}\ngoes-on-with {first}\n");
     }
     said + "end\n"
 }
@@ -112,7 +104,7 @@ fn packages(ask: &mut Ask, script: &Script) -> Result<Output> {
 /// The simulator, with machines that can be restarted and upgraded.
 pub fn learn(sim: SimCluster) -> SimCluster {
     sim.with(|state| state.machines.iter_mut().for_each(|machine| put(machine, "way", "a port of its own")));
-    sim.on_script("look at the installed ClickHouse", |ask, script| says(survey(ask, &variable(script, "unit"))));
+    sim.on_script("look at the installed ClickHouse", |ask, _| says(survey(ask)));
     sim.on_script("packages: ...", packages);
     sim.on_script("look which configuration was tried", |ask, script| {
         let note = script.body.split_whitespace().find(|word| word.starts_with("/run/keephouse/tried-")).unwrap();
@@ -133,7 +125,6 @@ pub fn learn(sim: SimCluster) -> SimCluster {
         says("")
     });
     sim.on_script("look which operation was here", |ask, script| says(named(ask, script)));
-    sim.on_script("look how ClickHouse stopped", |_, _| says("Application: shutting down\n"));
     sim.on_script("look at the Keeper snapshots", |ask, _| {
         says(format!("format 6\n{}", fact(ask.machine(), "snapshot")))
     });

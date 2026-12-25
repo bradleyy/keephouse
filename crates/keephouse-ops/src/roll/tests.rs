@@ -9,19 +9,19 @@ use keephouse_bootstrap::{OLD_JOINS, compatibility_pin};
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::exec::Output;
 use keephouse_core::plan::{Danger, StepState};
-use keephouse_core::sql::{Rows, Sql};
+use keephouse_core::sql::Rows;
 use keephouse_core::{Role, tags};
 use keephouse_testkit::state::{File, Machine};
 use keephouse_testkit::{Ask, Call, CrashPoint, Fault, Kind, On, Outcome, SimCluster, crash_everywhere};
 use serde_json::json;
 
 use super::blockers::jumped_over;
-use super::empty::{LAST_LOG_LABEL, NOTE_LABEL};
+use super::empty::NOTE_LABEL;
 use super::pin::PIN_PATH as PIN;
 use super::views::VIEWS;
 use super::*;
-use crate::begin::{MigrationLock, begin};
-use crate::testing::{closed, get, rules, set, teach};
+use crate::begin::begin;
+use crate::testing::{Idle, closed, get, rules, set, teach};
 
 mod guards;
 mod interrupted;
@@ -115,13 +115,9 @@ fn variable(body: &str, name: &str) -> String {
     found.unwrap_or_default().to_owned()
 }
 
-fn survey_of(ask: &Ask, unit: &str) -> String {
+fn survey_of(ask: &Ask) -> String {
     let machine = ask.machine();
     let mut said = String::new();
-    if machine.runs(unit) {
-        let started = if unit == "clickhouse-server" { machine.server_started_at } else { ask.now };
-        said += &format!("age {}\n", (ask.now - started).as_secs());
-    }
     let keeper = if machine.runs("clickhouse-keeper") { "active" } else { "inactive" };
     let binary = match fact(machine, "binary") {
         text if text.is_empty() => machine.clickhouse.version.clone(),
@@ -139,11 +135,6 @@ fn survey_of(ask: &Ask, unit: &str) -> String {
     if machine.files.contains_key(KEEPER_PIN) {
         said += "keeper-pin yes\n";
     }
-    if let Some(file) = machine.files.get(&format!("/run/keephouse/{unit}.goes-on-with")) {
-        let text = String::from_utf8(file.contents.clone()).unwrap();
-        let (run, first) = text.trim().split_once('\n').unwrap();
-        said += &format!("run {run}\ngoes-on-with {first}\n");
-    }
     // More lines, or other values for the ones above. The fact `cut` stops the script before its end.
     said += &fact(machine, "survey");
     if fact(machine, "cut").is_empty() { said + "\nend\n" } else { said }
@@ -157,7 +148,7 @@ fn learn(sim: SimCluster) -> SimCluster {
         }
     });
     for unit in ["clickhouse-server", "clickhouse-keeper"] {
-        sim.on_script(&format!("unit={unit}\n{}", include_str!("survey.sh")), move |ask, _| says(survey_of(ask, unit)));
+        sim.on_script(&format!("unit={unit}\n{}", include_str!("survey.sh")), move |ask, _| says(survey_of(ask)));
     }
     sim.on_script("packages: ...", |ask, script| {
         watch(ask);
@@ -226,10 +217,9 @@ fn learn(sim: SimCluster) -> SimCluster {
         let file = ask.machine().files.get(path);
         says(file.map(|file| String::from_utf8(file.contents.clone()).unwrap()).unwrap_or_default())
     });
-    sim.on_script(LAST_LOG_LABEL, |ask, _| {
+    sim.on_script(crate::steps::LEFT_LABEL, |ask, _| {
         watch(ask);
-        let log = fact(ask.machine(), "log");
-        says(if log.is_empty() { "Application: shutting down\n".to_owned() } else { log })
+        says("orderly\nend\n")
     });
     sim.on_script(keeper::SNAPSHOT_LABEL, |ask, _| {
         let pinned = ask.machine().files.contains_key(KEEPER_PIN);
@@ -325,15 +315,6 @@ fn shared(version: &str) -> SimCluster {
     learn(teach(SimCluster::shape(2, 2).table("app.events", 5).version(version)))
 }
 
-struct NoMigration;
-
-#[async_trait]
-impl MigrationLock for NoMigration {
-    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
-
 #[derive(Clone)]
 enum Command {
     Restart(Restart),
@@ -378,7 +359,7 @@ impl Command {
     /// As `kh` does it.
     async fn run_in(&self, cx: OpCx) -> Result<Vec<String>> {
         let (kind, subject) = self.kind_and_subject();
-        let begun = begin(cx, kind, &subject, "test", &NoMigration).await?;
+        let begun = begin(cx, kind, &subject, "test", &Idle).await?;
         let plan = match self.plan(&begun.cx, &begun.operation).await {
             Ok(plan) => plan,
             Err(error) => {
@@ -1383,7 +1364,7 @@ async fn what_comes_back_while_a_server_drains_is_dealt_with_again() {
     everybody_serves(&sim);
 }
 
-/// The other replica of the shard is read-only for that long, from the last look at `s1r1` on.
+/// The other replica of the shard is read-only for that long, from the hand-over of `s1r1` on.
 async fn restart_while_the_peer_is_broken_for(broken: Duration) -> (SimCluster, Vec<String>) {
     let sim = apart(NEW);
     let mut cx = sim.op_cx();
@@ -1443,24 +1424,6 @@ async fn a_keeper_that_still_runs_the_old_version_stops_the_upgrade() {
     let sim = with(keepers_left(), "k1", "ignores-packages", "yes");
     halts(&sim, Command::upgrade(Service::Keeper, NEW), "wrong-version").await;
     assert_eq!((version(&sim, "k2"), version(&sim, "k3")), (OLD.to_owned(), OLD.to_owned()));
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unorderly_stop_is_told() {
-    for (log, part) in [("\n", "does not tell"), ("Application: Starting ClickHouse\n", "was cut off")] {
-        let sim = with(small(NEW), "s1r1", "log", log);
-        let told = Arc::new(Mutex::new(String::new()));
-        let mut cx = sim.op_cx();
-        let warnings = told.clone();
-        cx.events = Arc::new(Watcher(move |event| {
-            if let Event::Warning { message } = event {
-                *warnings.lock().unwrap() += &message;
-            }
-        }));
-        Command::restart(Service::Server, Some("s1r1")).run_in(cx).await.unwrap();
-        let told = told.lock().unwrap().clone();
-        assert!(told.contains(part), "{told}");
-    }
 }
 
 #[tokio::test(start_paused = true)]

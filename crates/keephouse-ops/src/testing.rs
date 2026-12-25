@@ -5,7 +5,8 @@
 //! under `/sim` on the simulated machine, so that it dies with the machine. Set such a fact with
 //! [`set`] and read it with [`get`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,13 +16,13 @@ use keephouse_core::event::{Event, EventSink};
 use keephouse_core::exec::{NodeExec, Output, Script};
 use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
 use keephouse_core::plan::{OpCx, Plan, Step};
-use keephouse_core::sql::{Query, Rows};
+use keephouse_core::sql::{Query, Rows, Sql};
 use keephouse_core::{DiskKind, Error, Node, Result, Role, tags};
 use keephouse_testkit::state::{Backlog, File, Machine, Replica, State, Table};
-use keephouse_testkit::{Ask, Builder, Fault, Kind, On, SimCluster, crash_everywhere};
+use keephouse_testkit::{Ask, Builder, CrashPoint, Fault, Kind, On, SimCluster};
 use serde_json::{Value, json};
 
-use crate::begin::OperationId;
+use crate::begin::{MigrationLock, OperationId};
 use crate::observe;
 use crate::steps;
 
@@ -43,6 +44,16 @@ pub(crate) fn cluster_with_keepers() -> SimCluster {
 pub(crate) async fn run(sim: &SimCluster, steps: Vec<Box<dyn Step>>) -> Result<()> {
     let plan = Plan { operation: "test".into(), steps, will_not: vec![] };
     plan.execute(&sim.op_cx()).await
+}
+
+/// No migration is running.
+pub(crate) struct Idle;
+
+#[async_trait]
+impl MigrationLock for Idle {
+    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[derive(Default)]
@@ -219,41 +230,97 @@ pub(crate) fn rules(result: Result<()>) -> Vec<String> {
     }
 }
 
-/// Run steps with a crash before and after every call they make, and then with every single reply
-/// lost. `check` sees the cluster after the operation has been run again to its end.
-pub(crate) async fn torture(
-    build: impl Fn() -> SimCluster,
-    steps: impl Fn(&SimCluster) -> Vec<Box<dyn Step>>,
-    check: impl Fn(&SimCluster),
-) {
-    // The steps are planned once, like those of a run that looked at the cluster before it changed.
-    let first = |sim: SimCluster| {
-        let steps = steps(&build());
-        async move { run(&sim, steps).await }
-    };
-    let crashes = crash_everywhere(&build, first, &check).await;
-    assert!(crashes > 4, "only {crashes} crashes were tried, so the steps did next to nothing");
+/// What was done to a run. When a check fails, the calls show how it went.
+struct Story<'a>(&'a SimCluster, String);
 
-    let sim = build();
-    run(&sim, steps(&sim)).await.unwrap();
-    let calls = sim.journal().0;
-    let mut before = BTreeMap::new();
-    for call in calls {
-        let skip: &mut u32 = before.entry(call.kind.as_str()).or_default();
-        let sim = build();
-        let planned = steps(&sim);
-        sim.inject(On::next(call.kind).after(*skip), Fault::ReplyLost);
-        *skip += 1;
-        let mut result = run(&sim, planned).await;
-        if result.is_err() {
-            result = run(&sim, steps(&build())).await;
+impl Drop for Story<'_> {
+    #[allow(clippy::print_stderr)]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}\n{}", self.1, self.0.journal());
         }
-        if let Err(error) = result {
-            panic!("the reply to `{call}` was lost, and running it again failed: {error}\n{}", sim.journal());
-        }
-        sim.journal().assert_all_answered();
-        check(&sim);
     }
+}
+
+/// Kill a command after every call and run it again, at once and an hour later. Then lose every single reply.
+/// In the end `check` must hold. `crash_everywhere` does nearly the same, but on one thread.
+pub(crate) fn torture<Fut: Future<Output = Result<()>>>(
+    build: impl Fn() -> SimCluster + Sync,
+    command: impl Fn(SimCluster) -> Fut + Sync,
+    check: impl Fn(&SimCluster) + Sync,
+) {
+    let paused = || tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    let ends = async |sim: &SimCluster, story: String| {
+        let story = Story(sim, story);
+        let result = tokio::time::timeout(Duration::from_secs(24 * 3600), command(sim.clone())).await;
+        result
+            .unwrap_or_else(|_| panic!("{}: it does not end", story.1))
+            .unwrap_or_else(|e| panic!("{}: {e}", story.1));
+        sim.journal().assert_all_answered();
+        check(sim);
+    };
+    let calls = paused().block_on(async {
+        let sim = build();
+        ends(&sim, "nothing was done to it".into()).await;
+        sim.journal().0
+    });
+    assert!(calls.len() > 200, "{} calls are next to nothing", calls.len());
+
+    let next = AtomicUsize::new(0);
+    let some_calls = || {
+        loop {
+            let before = next.fetch_add(1, Ordering::Relaxed);
+            let Some(call) = calls.get(before) else { return };
+            let number = before + 1;
+            for pause in [0, 3600] {
+                paused().block_on(async {
+                    let sim = build();
+                    let died = sim.run_until(CrashPoint::After(number), &command).await.is_none();
+                    // The last run died after its last call, which is no different from ending.
+                    assert!(died || number >= calls.len(), "a run was over before call {number}");
+                    tokio::time::advance(Duration::from_secs(pause)).await;
+                    ends(&sim, format!("killed after call {number}, and run again after {pause} s")).await;
+                });
+            }
+            paused().block_on(async {
+                let sim = build();
+                let earlier = calls[..before].iter().filter(|c| c.kind == call.kind).count();
+                sim.inject(On::next(call.kind).after(earlier.try_into().unwrap()), Fault::ReplyLost);
+                let story = format!("the reply to `{call}` was lost");
+                let first = command(sim.clone()).await;
+                sim.assert_faults_used();
+                if first.is_ok() {
+                    let _story = Story(&sim, story);
+                    check(&sim);
+                } else {
+                    // It may stop when it cannot know what happened.
+                    ends(&sim, story).await;
+                }
+            });
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(some_calls);
+        }
+    });
+}
+
+pub(crate) const LISTS_FILE: &str = "/etc/clickhouse-server/config.d/zz-keephouse-cluster.xml";
+
+/// The hosts that a server lists, first the servers and then the Keeper nodes.
+pub(crate) fn lists(sim: &SimCluster, server: &str) -> (Vec<String>, Vec<String>) {
+    let file = sim.with(|state| String::from_utf8(state.machine(server).files[LISTS_FILE].contents.clone()).unwrap());
+    let (servers, keepers) = file.split_once("</remote_servers>").unwrap();
+    let hosts = |text: &str| text.split("<host>").skip(1).map(|h| h.split('<').next().unwrap().to_owned()).collect();
+    (hosts(servers), hosts(keepers))
+}
+
+pub(crate) fn live(sim: &SimCluster) -> Vec<String> {
+    let mut live: Vec<_> =
+        sim.with(|state| state.machines.iter().filter(|m| m.is_live()).map(|m| m.name().to_owned()).collect());
+    live.sort();
+    live
 }
 
 pub(crate) fn set(sim: &SimCluster, node: &str, fact: &str, value: &str) {

@@ -1,48 +1,13 @@
 //! `kh restart` and `kh upgrade`: one node at a time, so that the cluster goes on serving.
 //!
-//! [`restart`], [`upgrade`] and [`finish_upgrade`] look at the live cluster, refuse what is not safe, and
-//! return the plan for what is left to do. Nodes that are done already are not in it, so the same command
-//! goes on after an interruption. Call them with the lock held, on the context that
-//! [`crate::begin::begin`] returns, and give `begin` the constant and the subject that belong to the
-//! request:
+//! [`restart`], [`upgrade`] and [`finish_upgrade`] return the plan for what is left to do. Call them with
+//! the lock held. A run that was killed can leave a node down or without clients, and the next one brings
+//! that node back in any case. When something speaks against going on with the others, the first
+//! `will_not` line says so and the last step stops with the reasons.
 //!
-//! ```no_run
-//! # use keephouse_core::plan::OpCx;
-//! # use keephouse_core::Result;
-//! # use keephouse_ops::begin::{MigrationLock, begin};
-//! # use keephouse_ops::observe::Service;
-//! # use keephouse_ops::roll::{UPGRADE, Upgrade, resolve, upgrade};
-//! # async fn example(cx: OpCx, migrations: &'static dyn MigrationLock) -> Result<()> {
-//! // Once: the plan and every later run have to mean the same version.
-//! let version = resolve(&cx, Service::Server, "26.8").await?;
-//! let request = Upgrade { service: Service::Server, version, downgrade: false, accept_outage: false };
-//! let begun = begin(cx, UPGRADE, &request.subject(), "host 1", migrations).await?;
-//! match upgrade(&begun.cx, &begun.operation, &request).await {
-//!     Ok(plan) => begun.execute(&plan).await,
-//!     Err(refused) => {
-//!         begun.release().await;
-//!         Err(refused)
-//!     }
-//! }
-//! # }
-//! ```
-//!
-//! ## After an interruption
-//!
-//! A run that was killed can leave a node down or without clients. The next run brings that node back in
-//! any case. When something speaks against going on with the others, the plan says so in its first
-//! `will_not` line, and its last step stops with the reasons. Otherwise the reasons are an error at once.
-//!
-//! ## An upgrade has two halves
-//!
-//! While servers of two versions share tables, the new ones must not write what the old ones cannot
-//! read. So [`upgrade`] first puts a file with ClickHouse's `compatibility` setting on every server, and
-//! leaves it there. Until it goes, the old version can be installed again. [`finish_upgrade`] removes it
-//! and restarts the servers once more; after that there is no way back.
-//!
-//! Keeper is upgraded by a run of its own, after the servers. On a machine that has both, the packages of
-//! the server bring the new Keeper along, and it starts to run with the next start of
-//! `clickhouse-keeper`.
+//! While servers of two versions share tables, the new ones must not write what the old ones cannot read.
+//! So [`upgrade`] leaves a file with the `compatibility` setting on every server, and until
+//! [`finish_upgrade`] removes it the old version can be installed again.
 
 mod blockers;
 mod empty;
@@ -55,7 +20,6 @@ mod tables;
 #[cfg(test)]
 mod tests;
 mod trial;
-mod unfinished;
 mod upgrade;
 pub(crate) mod views;
 
@@ -65,23 +29,22 @@ use std::time::Duration;
 use keephouse_bootstrap::Version;
 use keephouse_core::exec::Script;
 use keephouse_core::plan::{OpCx, Plan, Step};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Role, Topology};
 use keephouse_server::system;
 use tokio::time::{Instant, sleep};
 
-use self::empty::{BeforeStop, HowItStopped, LastLook, Patient};
+use self::empty::{BeforeStop, Patient};
 use self::permit::permit;
 use self::survey::{Survey, survey};
 use self::tables::HasTables;
 use self::trial::{PinFile, Trial};
-use self::unfinished::{NoteFirst, progress};
 pub use self::upgrade::{finish_upgrade, resolve, upgrade};
 use self::views::PauseViews;
 use crate::begin::OperationId;
 use crate::observe::{Service, ensemble, keeps_rows_alone, shard_peers};
 use crate::steps::{
-    CanReload, CheckFit, CloseListeners, Flush, HandOver, JoinTraffic, LeaveTraffic, Mark, MoveLeadership,
+    CanReload, CheckFit, CloseListeners, Flush, HandOver, JoinTraffic, LeaveTraffic, Mark, MoveLeadership, Named,
     StartService, StopService, Target, WaitQuiet, WaitReady,
 };
 
@@ -301,10 +264,10 @@ async fn outage(cx: &OpCx, topology: &Topology, surveys: &[&Survey]) -> Result<V
             let alone: Vec<_> =
                 tables.iter().filter(|t| keeps_rows_alone(t)).map(|t| format!("{}.{}", t.database, t.name)).collect();
             if !alone.is_empty() {
-                let shown = alone.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                 let reason = format!(
-                    "{} tables on {name} do not replicate, so nobody can read them meanwhile: {shown}",
-                    alone.len()
+                    "{} tables on {name} do not replicate, so nobody can read them meanwhile: {}",
+                    alone.len(),
+                    few(&alone)
                 );
                 refusals.push(
                     Refusal::new("unreplicated-data", reason)
@@ -327,21 +290,12 @@ struct Turn {
 
 fn server_turn(operation: &OperationId, topology: &Topology, node: &Node, turn: Turn) -> Vec<Box<dyn Step>> {
     let target = &Target::of(node);
-    let has_peers = !shard_peers(topology, node).is_empty();
     // Without its only server nobody can tell about the cluster, so that one has to be fit itself. Once it
     // has the mark, it is left out as well.
     let is_lone = topology.with_role(Role::Server).count() == 1;
     let fit = || if is_lone { CheckFit::all(operation) } else { CheckFit::without(operation, target) };
-    let flush = || Flush::new(target.clone(), operation);
-    let hand_over = || HandOver::before_restart(target.clone(), operation);
-    let quiet = || WaitQuiet::new(target.clone(), operation, QUERIES);
-    let close = || CloseListeners::new(target.clone(), operation);
 
-    let mut again = vec![boxed(close()), boxed(quiet()), boxed(flush())];
     let mut steps = Vec::new();
-    if !is_lone {
-        again.insert(0, boxed(fit()));
-    }
     if !is_lone || !operation.owns(node) {
         steps.push(BeforeStop::check(target, Service::Server, operation, fit()));
     }
@@ -350,21 +304,19 @@ fn server_turn(operation: &OperationId, topology: &Topology, node: &Node, turn: 
     steps.extend([
         Patient::boxed(boxed(Mark::working(target.clone(), operation))),
         BeforeStop::drain(target, operation, LeaveTraffic::new(target.clone(), operation)),
-        BeforeStop::drain(target, operation, close()),
+        BeforeStop::drain(target, operation, CloseListeners::new(target.clone(), operation)),
         BeforeStop::drain(target, operation, PauseViews::new(target, operation)),
-        BeforeStop::drain(target, operation, quiet()),
-        BeforeStop::drain(target, operation, flush()),
+        BeforeStop::drain(target, operation, WaitQuiet::new(target.clone(), operation, QUERIES)),
+        BeforeStop::drain(target, operation, Flush::new(target.clone(), operation)),
     ]);
-    if has_peers {
-        again.push(boxed(HasTables::new(target)));
-        again.push(boxed(hand_over()));
-        steps.push(BeforeStop::drain(target, operation, hand_over()));
+    if !shard_peers(topology, node).is_empty() {
+        steps.push(BeforeStop::drain(target, operation, HandOver::before_restart(target.clone(), operation)));
+        // Emptying it may have taken an hour, and meanwhile somebody may have made a table.
+        let title = format!("Check once more that {} has every table of its shard", node.name);
+        steps.push(BeforeStop::drain(target, operation, Named::again(HasTables::new(target), title)));
     }
-    let last_look = LastLook { id: format!("last-look:{}", target.name()), target: target.clone(), steps: again };
-    steps.push(BeforeStop::drain(target, operation, last_look));
     steps.push(BeforeStop::stop(target, operation, (!is_lone).then(fit)));
-    let mut way_back = vec![boxed(HowItStopped::new(target, operation))];
-    way_back.extend(turn.while_stopped);
+    let mut way_back = turn.while_stopped;
     way_back.push(boxed(StartService::new(target.clone(), Service::Server)));
     way_back.extend(turn.after_start);
     let ready = WaitReady::new(target.clone(), READY);
@@ -402,8 +354,7 @@ fn keeper_turn(operation: &OperationId, node: &Node, turn: Turn) -> Vec<Box<dyn 
 
 /// Plan the restart of one node or of all, one at a time.
 ///
-/// A run that stopped half way is continued for a day, also when it left no mark: nodes that it has
-/// restarted are left alone, unless their configuration has changed since.
+/// The nodes that this operation has restarted already are left alone.
 ///
 /// # Errors
 /// [`Error::Refused`] when a restart would lose rows, cut off a shard or start another version, and
@@ -423,8 +374,8 @@ pub async fn restart(cx: &OpCx, operation: &OperationId, request: &Restart) -> R
     refusals.extend(machines_off(&topology, operation));
     refusals.extend(surveys.iter().flat_map(|s| s.refusals(service, operation)));
     refusals.extend(surveys.iter().filter_map(|s| refuse_other_start(s, service)));
-    let progress = progress(&surveys, operation);
-    let (done, left): (Vec<_>, Vec<_>) = surveys.iter().partition(|s| progress.done.contains(&&s.node));
+    let is_done = |s: &Survey| s.stopped_by().as_ref() == Some(operation) && !operation.owns(&s.node);
+    let (done, left): (Vec<_>, Vec<_>) = surveys.iter().partition(|s| is_done(s));
     if service == Service::Server {
         refusals.extend(before_restart(cx, &topology, &left, request.accept_outage).await);
     }
@@ -433,16 +384,6 @@ pub async fn restart(cx: &OpCx, operation: &OperationId, request: &Restart) -> R
     let mut will_not: Vec<_> = permit.will_not.into_iter().collect();
     will_not.extend(left_alone(service));
     let mut steps = Vec::new();
-    let turn = |s: &Survey| {
-        let target = &Target::of(&s.node);
-        let note = NoteFirst::new(target, service, operation, &progress.first);
-        let note = (progress.first != *operation).then(|| BeforeStop::check(target, service, operation, note));
-        let turn = match service {
-            Service::Server => server_turn(operation, &topology, &s.node, Turn::default()),
-            Service::Keeper => keeper_turn(operation, &s.node, Turn::default()),
-        };
-        note.into_iter().chain(turn)
-    };
     if service == Service::Server {
         let left = in_order(permit.left, operation);
         for survey in &left {
@@ -452,26 +393,18 @@ pub async fn restart(cx: &OpCx, operation: &OperationId, request: &Restart) -> R
                 steps.push(BeforeStop::check(&Target::of(&survey.node), service, operation, trial));
             }
         }
-        steps.extend(left.iter().flat_map(|s| turn(s)));
+        steps.extend(left.iter().flat_map(|s| server_turn(operation, &topology, &s.node, Turn::default())));
         will_not.extend(views::told(cx, &left, left.iter().filter_map(|s| s.binary()).min()).await);
         will_not.extend(cut_off(&topology, &surveys));
     } else {
         let left = leader_last(cx, &topology, permit.left, operation).await?;
-        steps.extend(left.iter().flat_map(|s| turn(s)));
+        steps.extend(left.iter().flat_map(|s| keeper_turn(operation, &s.node, Turn::default())));
     }
     steps.extend(permit.rest);
 
     will_not.extend(done.iter().map(|s| {
         let name = &s.node.name;
-        // This very run has stopped it, and stops no service twice.
-        let again = if s.fact("changed").is_some() {
-            ". Its configuration has changed since: restart it afterwards"
-        } else {
-            ""
-        };
-        format!(
-            "Restart {name} again. An earlier run of this command did that, and stopped before it was through{again}"
-        )
+        format!("Restart {name} again. This command did that before it was cut off. Any later change needs a new one")
     }));
     will_not.extend(pin_left(&surveys));
     Ok(Plan { operation: operation.to_string(), steps, will_not })

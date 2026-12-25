@@ -10,7 +10,7 @@ use std::io;
 
 use common::{FakeBackend, comparison, gap, node, planned, plans};
 use harness::{Kh, SCREEN, Stream, keyboard};
-use keephouse_cli::backend::backup::{self, Depth};
+use keephouse_cli::backend::backup;
 use keephouse_cli::backend::doctor::{
     Checked, ClusterStatus, Counts, Difference, DiskStatus, Health, KeeperHealth, KeeperStatus, Listed, NodeStatus,
     Outcome, Probe, Problem, Report, ServerStatus, ShardStatus, Silenced, TableStatus, Unchecked,
@@ -500,25 +500,14 @@ async fn backups_are_listed_and_what_cannot_be_read_is_a_failure() {
 }
 
 #[tokio::test]
-async fn a_check_of_a_backup_says_what_it_proves() {
-    let report = |depth, problems: &[&str], not_read: &[&str]| backup::Report {
-        backup: saved("20261223T020000Z-full", None, &[]),
-        depth,
-        problems: problems.iter().map(ToString::to_string).collect(),
-        not_read: not_read.iter().map(ToString::to_string).collect(),
-        read: 4,
-        other_bases: vec![],
-    };
+async fn a_check_of_a_backup_says_what_is_broken() {
     let mut all = String::new();
-    for (report, flags, code) in [
-        (report(Depth::Objects, &[], &[]), "", ExitCode::Ok),
-        (report(Depth::Contents, &[], &["system.users of shard 1"]), "--contents", ExitCode::Ok),
-        (report(Depth::Contents, &[], &["app.log of shard 1"]), "--contents", ExitCode::Failure),
-        (report(Depth::Objects, &["shard 2: data/x.bin is missing"], &[]), "", ExitCode::Findings),
-    ] {
+    for (problems, code) in [(vec![], ExitCode::Ok), (vec!["shard 2: data/x.bin is missing"], ExitCode::Findings)] {
+        let problems: Vec<String> = problems.into_iter().map(Into::into).collect();
+        let report = backup::Report { backup: saved("20261223T020000Z-full", None, &["rows of app.lone"]), problems };
         let backend = FakeBackend { verified: Some(report.clone()), ..FakeBackend::default() };
-        let line = format!("backup verify 20261223T020000Z-full --location s3://b/x {flags}");
-        let ran = on_a_screen(&backend, &line).await;
+        let line = "backup verify 20261223T020000Z-full --location s3://b/x";
+        let ran = on_a_screen(&backend, line).await;
         assert_eq!(ran.code, code, "{}", ran.out);
         all += &format!("{}\n", ran.out);
         let json = Kh::new(&backend).run(&format!("{line} --json")).await;
@@ -526,8 +515,6 @@ async fn a_check_of_a_backup_says_what_it_proves() {
         let json: serde_json::Value = serde_json::from_str(&json.out).unwrap();
         assert_eq!(json["problems"], json!(report.problems));
         assert_eq!((&json["backup"]["name"], &json["backup"]["format"]), (&json!(report.backup.name), &json!(null)));
-        assert_eq!(json["proves"].as_array().unwrap().is_empty(), !report.is_sound());
-        assert_eq!((&json["contents"], &json["tables_read"]), (&json!(!flags.is_empty()), &json!(4)));
     }
     insta::assert_snapshot!(all);
 }

@@ -1,5 +1,4 @@
-//! Every step in the simulator. `whole` runs the steps in the orders that operations use, and kills
-//! them at every call. The other modules hold what single steps refuse and wait for.
+//! What single steps refuse and wait for. The tests of the operations run them in order, and kill them at every call.
 
 mod fit;
 mod keeper;
@@ -9,7 +8,6 @@ mod replica;
 mod server;
 mod stop;
 mod traffic;
-mod whole;
 
 use keephouse_core::plan::{Step, StepState};
 use keephouse_testkit::SimCluster;

@@ -20,7 +20,8 @@ use tokio::time::timeout;
 use super::{MINUTE, SECOND, Target, done_when, refusals_of, still_ours, until};
 use crate::observe::{Activity, Identity, Service, ensemble, identify, keepers, service_state};
 
-const RAFT_PORT: u16 = 9234;
+/// Between leader and follower. The same port as everywhere in keephouse.
+pub(crate) const RAFT_PORT: u16 = 9234;
 
 async fn look(cx: &OpCx) -> Result<(Topology, Ensemble)> {
     let topology = cx.cloud.topology(&cx.cluster).await?;

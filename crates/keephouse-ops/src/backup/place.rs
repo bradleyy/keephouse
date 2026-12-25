@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 /// The folder with the backups of one cluster.
 ///
 /// ```text
-/// <root>/<cluster>/catalogue/<backup>.json          written last: this backup is complete
-/// <root>/<cluster>/<backup>/<shard>/<attempt>.json  what was known when the attempt began
-/// <root>/<cluster>/<backup>/<shard>/<attempt>/...   what ClickHouse wrote for one shard
+/// <root>/<cluster>/catalogue/<backup>.json         written last: this backup is complete
+/// <root>/<cluster>/<backup>/<shard>/<attempt>/...  what ClickHouse wrote for one shard
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
@@ -25,7 +24,7 @@ pub(super) const MANIFEST: &str = ".backup";
 /// What belongs to a backup below its own folder, as a regular expression of ClickHouse. Only this is
 /// ever deleted.
 pub(super) const OWN_OBJECTS: &str =
-    r"^[0-9]{8}T[0-9]{6}Z-(full|incremental)/[A-Za-z0-9._-]+/[0-9]+(\.json|/(\.backup|\.lock|(data|metadata)/.+))$";
+    r"^[0-9]{8}T[0-9]{6}Z-(full|incremental)/[A-Za-z0-9._-]+/[0-9]+/(\.backup|\.lock|(data|metadata)/.+)$";
 
 /// Letters that mean nothing special in a URL, a glob, a shell or XML.
 fn is_plain(text: &str) -> bool {

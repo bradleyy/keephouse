@@ -266,6 +266,28 @@ fn without_password(line: &str) -> String {
     shown + &line[from..]
 }
 
+/// `a, b and 3 more`.
+#[must_use]
+pub fn few(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let more = names.len().saturating_sub(SHOWN);
+    let shown = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if more == 0 { shown } else { format!("{shown} and {more} more") }
+}
+
+/// `84.2 MB`.
+#[must_use]
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut unit = 0;
+    let (mut whole, mut tenth) = (bytes, 0);
+    while whole >= 1000 && unit + 1 < UNITS.len() {
+        (whole, tenth) = (whole / 1000, whole % 1000 / 100);
+        unit += 1;
+    }
+    if unit == 0 { format!("{whole} B") } else { format!("{whole}.{tenth} {}", UNITS[unit]) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +414,15 @@ mod tests {
             ("alice@example.com 10:30 S3('s3://b/k', 'x')", "alice@example.com 10:30 S3('s3://b/k', 'x')"),
         ] {
             assert_eq!(one_line(text), shown);
+        }
+    }
+
+    #[test]
+    fn sizes_are_short() {
+        for (bytes, text) in
+            [(0, "0 B"), (999, "999 B"), (1234, "1.2 kB"), (84_200_000, "84.2 MB"), (u64::MAX, "18446744.0 TB")]
+        {
+            assert_eq!(size(bytes), text);
         }
     }
 }

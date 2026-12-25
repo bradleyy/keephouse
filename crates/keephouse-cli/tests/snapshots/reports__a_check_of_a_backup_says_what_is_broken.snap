@@ -1,0 +1,17 @@
+---
+source: crates/keephouse-cli/tests/reports.rs
+expression: all
+---
+Backup 20261223T020000Z-full of cluster prod: no damage found
+Only a restore proves a backup. Try one in another cluster from time to time.
+
+What is not in it:
+  - rows of app.lone
+
+Backup 20261223T020000Z-full of cluster prod: damaged
+
+Problems:
+  - shard 2: data/x.bin is missing
+
+What is not in it:
+  - rows of app.lone

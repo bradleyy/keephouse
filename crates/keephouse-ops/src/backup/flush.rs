@@ -8,13 +8,14 @@ use futures_util::future::join_all;
 use keephouse_core::event::Event;
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::Query;
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Error, Node, Result};
 use serde::Deserialize;
 
 use super::job::without_limit;
-use super::missing::{few, table};
+use super::missing::table;
 use super::store::running;
+use crate::steps::lost_inserts;
 
 /// Tables that pass their rows on. ClickHouse throws the rows of a `Buffer` table away when it is
 /// flushed and there is no table behind it.
@@ -29,9 +30,6 @@ pub(super) const PASS_ON: &str = "SELECT database, name, toBool(engine = 'Buffer
 
 /// `Distributed` tables with rows for other servers, also with those that are on their way.
 pub(super) const WAITING: &str = "SELECT DISTINCT database, table AS name FROM system.distribution_queue WHERE data_files > 0 ORDER BY database, name";
-
-/// The flush of asynchronous inserts succeeds also when the rows could not be written.
-pub(super) const LOST: &str = "SELECT sum(value) AS n FROM system.events WHERE event = 'FailedAsyncInsertQuery'";
 
 const PATIENCE: Duration = Duration::from_secs(1200);
 
@@ -83,7 +81,7 @@ struct Server<'a> {
 
 impl<'a> Server<'a> {
     async fn look(cx: &OpCx, node: &'a Node) -> Self {
-        let looked = async { Ok::<_, Error>((holders(cx, node).await?, lost(cx, node).await?)) };
+        let looked = async { Ok::<_, Error>((holders(cx, node).await?, lost_inserts(cx, node).await?)) };
         let (holders, lost_before, silent) = match looked.await {
             Ok((holders, lost)) => (holders, lost, None),
             Err(error) => (vec![], 0, Some(brief(error))),
@@ -136,7 +134,7 @@ impl<'a> Server<'a> {
 
     async fn notes(&self, cx: &OpCx) -> Vec<String> {
         let name = &self.node.name;
-        let lost_after = lost(cx, self.node).await;
+        let lost_after = lost_inserts(cx, self.node).await;
         let silent = self.silent.clone().or(lost_after.as_ref().err().map(brief));
         if let Some(why) = silent {
             return vec![format!(
@@ -171,12 +169,4 @@ impl<'a> Server<'a> {
 
 async fn holders(cx: &OpCx, node: &Node) -> Result<Vec<Holder>> {
     cx.sql.query(node, &Query::new(PASS_ON)).await?.decode()
-}
-
-async fn lost(cx: &OpCx, node: &Node) -> Result<u64> {
-    #[derive(Deserialize)]
-    struct Lost {
-        n: u64,
-    }
-    Ok(cx.sql.query(node, &Query::new(LOST)).await?.decode::<Lost>()?.iter().map(|lost| lost.n).sum())
 }

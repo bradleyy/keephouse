@@ -222,7 +222,7 @@ Usage: kh backup [OPTIONS] <COMMAND>
 Commands:
   create   Make a backup
   list     List backups
-  verify   Check that a backup is complete, and say what that proves
+  verify   Check that every object of a backup is there
   restore  Restore a backup into a cluster with the same shards
   prune    Delete old backups
   help     Print this message or the help of the given subcommand(s)
@@ -269,7 +269,7 @@ Example:
   kh backup list --location s3://my-bucket/clickhouse
 
 $ kh backup verify --help
-Check that a backup is complete, and say what that proves
+Check that every object of a backup is there
 
 Usage: kh backup verify [OPTIONS] <BACKUP>
 
@@ -277,15 +277,12 @@ Arguments:
   <BACKUP>  Backup name, from `kh backup list`
 
 Options:
-      --contents             Read every table and compare it with its checksums. Takes as long as a
-                             restore
       --location <ADDRESS>   Where the backups are kept, such as s3://my-bucket/clickhouse.
                              Otherwise `backups` in kh.toml
       --from-cluster <NAME>  Cluster that the backups are of, when it is not the one to work on
   -h, --help                 Print help
 
-Exits with 2 when the backup is damaged, and with 1 when --contents cannot read a table.
-ClickHouse reads only those of the MergeTree family in a backup.
+Exits with 2 when the backup is damaged. Only a restore proves that it can be read.
 
 Example:
   kh backup verify 20261224T014327Z-full --location s3://my-bucket/clickhouse

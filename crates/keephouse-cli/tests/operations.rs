@@ -993,9 +993,7 @@ async fn backups_are_listed_and_checked() {
     assert_eq!(json["backups"].as_array().unwrap().len(), 3);
 
     let [full, incremental, _] = &stock.names;
-    for line in [format!("backup verify {incremental}"), format!("backup verify {incremental} --contents")] {
-        done(&sim, &line).await;
-    }
+    done(&sim, &format!("backup verify {incremental}")).await;
     assert_eq!(changes(&sim), [""; 0], "a check changes nothing");
 
     // An object is gone that both need.

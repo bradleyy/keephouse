@@ -7,7 +7,17 @@
 //!
 //! What it cannot show: a container cannot get another volume, so attaching a disk copies it, and the
 //! machines boot without `keephouse-bootstrap`.
-#![allow(dead_code, clippy::unwrap_used, clippy::print_stderr, reason = "shared by several test binaries")]
+#![allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    clippy::unwrap_used,
+    clippy::print_stderr,
+    reason = "shared by several test binaries"
+)]
+
+pub mod clients;
+pub mod killer;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -27,14 +37,15 @@ use keephouse_core::guard::RemovalPermit;
 use keephouse_core::keeper::{Keeper as _, Member};
 use keephouse_core::lease::NoLease;
 use keephouse_core::plan::{OpCx, Plan, Step, StopFlag};
+use keephouse_core::sql::Sql;
 use keephouse_core::{
     ClusterName, DataDisk, DiskKind, Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags,
 };
 use keephouse_keeper::KeeperClient;
+use keephouse_ops::begin::MigrationLock;
 use keephouse_server::{Credentials, ExecSql};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
-use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
 pub const OLDEST: &str = "26.3.84.3";
@@ -444,7 +455,7 @@ impl Docker {
             keeper: Arc::new(KeeperClient::new(exec.clone())),
             exec,
             lease: Arc::new(NoLease),
-            events: Arc::new(Loud(Instant::now(), None)),
+            events: Arc::new(Loud),
             stop: StopFlag::default(),
         }
     }
@@ -452,58 +463,57 @@ impl Docker {
     pub async fn run(&self, steps: Vec<Box<dyn Step>>) -> Result<()> {
         Plan { operation: "test".into(), steps, will_not: vec![] }.execute(&self.op_cx()).await
     }
-
-    /// Kill the operation once inside every step that it runs, each time a little later, and run it again
-    /// until it ends by itself.
-    pub async fn run_with_crashes(&self, steps: impl Fn() -> Vec<Box<dyn Step>>) -> Result<()> {
-        let mut killed = BTreeSet::new();
-        let mut too_slow = 0;
-        loop {
-            let (started, mut starts) = mpsc::unbounded_channel();
-            let cx = OpCx { events: Arc::new(Loud(Instant::now(), Some(started))), ..self.op_cx() };
-            let plan = Plan { operation: "test".into(), steps: steps(), will_not: vec![] };
-            let crash = async {
-                while let Some(step) = starts.recv().await {
-                    if killed.insert(step.clone()) {
-                        sleep(Duration::from_millis([100, 700, 1500, 3000][killed.len() % 4])).await;
-                        return step;
-                    }
-                }
-                std::future::pending().await
-            };
-            let ended = tokio::select! {
-                step = crash => {
-                    eprintln!("---- killed in {step} ----");
-                    continue;
-                }
-                ended = plan.execute(&cx) => ended,
-            };
-            match ended {
-                // On a crowded Docker host a look can take longer than its facts may be old. The operator
-                // is told to run the command again.
-                Err(Error::Refused(refusals) | Error::Halted { refusals, .. })
-                    if too_slow < 4 && refusals.iter().all(|r| r.rule == "stale-observation") =>
-                {
-                    eprintln!("---- {refusals:?} ----");
-                    too_slow += 1;
-                }
-                ended => return ended,
-            }
-        }
-    }
 }
 
-/// Prints the events, and passes on which step has started.
-struct Loud(Instant, Option<mpsc::UnboundedSender<String>>);
+/// Prints the events with the clock that the clients write down too.
+struct Loud;
 
 impl EventSink for Loud {
     fn emit(&self, event: Event) {
-        eprintln!("{:>6.1}s {event:?}", self.0.elapsed().as_secs_f32());
-        if let (Some(started), Event::StepStarted { step, .. }) = (&self.1, event) {
-            let _ = started.send(step);
-        }
+        eprintln!("{} {event:?}", Timestamp::now().as_second());
     }
 }
+
+/// No migration is running.
+pub struct Idle;
+
+#[async_trait]
+impl MigrationLock for Idle {
+    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// The rules of a refusal, one for all servers that say the same.
+pub fn rules(result: Result<()>) -> Vec<String> {
+    match result {
+        Err(Error::Refused(refusals) | Error::Halted { refusals, .. }) => {
+            eprintln!("refused: {refusals:#?}");
+            let mut rules: Vec<_> = refusals.into_iter().map(|r| r.rule).collect();
+            rules.dedup();
+            rules
+        }
+        other => panic!("it should have been refused, and gave {other:?}"),
+    }
+}
+
+/// Each of these scenarios on each of these versions, for example `a_disk_moves::OLDEST`.
+macro_rules! on_versions {
+    (@ [$($version:ident)+] $scenario:ident) => {
+        #[allow(non_snake_case)]
+        mod $scenario {
+            $(#[tokio::test(flavor = "multi_thread")]
+            #[ignore = "needs Docker"]
+            async fn $version() {
+                super::$scenario(crate::common::$version).await;
+            })+
+        }
+    };
+    ($versions:tt $($scenario:ident)+) => {
+        $(on_versions!(@ $versions $scenario);)+
+    };
+}
+pub(crate) use on_versions;
 
 fn node(id: NodeId, tags: &BTreeMap<String, String>, state: NodeState) -> Node {
     let tag = |key: &str| tags.get(key).cloned();

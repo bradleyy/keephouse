@@ -109,9 +109,10 @@ impl LastStop {
     }
 
     /// The file for the machine that gets the disk of this one. Its own service was not stopped, so the
-    /// first line is no [`Note`].
+    /// first line is no [`Note`]. It still has to run the `ON CLUSTER` statements that were open, so only tables count
+    /// as lacking, and only their names have a dot.
     pub fn for_successor(&self) -> String {
-        let lacks = self.lacks.clone();
+        let lacks = self.lacks.iter().filter(|name| name.contains('.')).cloned().collect();
         Self { lacks, ..Self::default() }.under("inherited".into())
     }
 

@@ -1,50 +1,38 @@
 //! The parts that operations are made of.
 //!
-//! Every step decides from the live cluster whether it is done, can run, or must not run, so a plan
-//! can be started again after a crash at any point. A step that was right to do once but not twice,
-//! such as stopping a server, leaves a trace on the node.
+//! Every step decides from the live cluster whether it is done, can run, or must not run, so a plan can be
+//! started again after a crash. Stopping a server is right once but not twice, so it leaves a note on the
+//! node.
 //!
 //! ## Orders that matter
 //!
-//! Taking a server down: [`CheckFit`], [`CanReload`], [`LeaveTraffic`], [`CloseListeners`], [`WaitQuiet`], [`Flush`],
-//! [`HandOver`], [`StopService`]. The last one looks for new work once more right before it stops the
-//! server, because a plan can be held up between two steps. Once it is done, all the steps before it
-//! count as done, unless the node is leaving the cluster and its server runs again. A changed file
-//! under `/etc/clickhouse-server` opens closed ports again, so [`UpdateClusterLists`] must not run in
-//! between.
-//!
-//! Bringing one back: [`StartService`], [`WaitReady`], [`JoinTraffic`].
+//! Taking a server down: [`CheckFit`], [`CanReload`], [`LeaveTraffic`], [`CloseListeners`], [`WaitQuiet`],
+//! [`Flush`], [`HandOver`], [`StopService`]. A changed file under `/etc/clickhouse-server` opens closed
+//! ports again, so [`UpdateClusterLists`] must not run in between. Bringing one back: [`StartService`],
+//! [`WaitReady`], [`JoinTraffic`].
 //!
 //! A new replica: [`Launch`], [`MoveName`], [`WaitBoot`], [`StartService`], [`CopySchema`],
 //! [`WaitComplete`], [`UpdateClusterLists`], [`WaitDdl`], then [`CopySchema`] and [`WaitComplete`]
-//! [again](Named::again) for what `ON CLUSTER` statements made before the lists had the new server, [`JoinTraffic`] and
-//! [`Finish`]. After [`WaitBoot`] ClickHouse may still be starting, and [`StartService`] waits for that.
+//! [again](Named::again) for what `ON CLUSTER` statements made before the lists had the new server,
+//! [`JoinTraffic`] and [`Mark::finished`].
 //!
-//! Removing one: [`CheckRemovable`] before anything changes, [`Mark::retiring`], everything for taking
-//! it down, [`Terminate`], then [`ForgetReplica`]. In the other order the old machine could come back
-//! and take over a replica that has the same name. What is on a stopped server is known only from the
-//! note that [`StopService`] left. A server that went down in another way, or was cut off, needs the
-//! operator's word. So does a machine that is off, and one that hangs has to be switched off first.
+//! Removing one: [`CheckRemovable`] before anything changes, [`Mark::retiring`], everything for taking it
+//! down, [`Terminate`], then [`ForgetReplica`]. In the other order the old machine could come back and take
+//! over a replica that has the same name.
 //!
 //! A replacement that keeps the data disk: [`Launch`] without a disk, [`WaitBoot::before_disk`],
 //! everything for taking the old one down, [`RemoveKeeper`], [`PowerOff`], [`MoveDisk`], [`MoveName`],
-//! [`AddKeeper`], [`WaitBoot::new`], and then as for one that comes back. [`WaitBoot::new`] before
-//! [`MoveDisk`] would wait for ever. The data of Keeper is not on that disk, so the new machine needs a
-//! Keeper id that was never used. [`UpdateClusterLists`] and [`Terminate`] come last.
+//! [`AddKeeper`], [`WaitBoot::new`], which would wait for ever before [`MoveDisk`], and then as for one that
+//! comes back. The data of Keeper is not on that disk, so the new member needs an id that was never used.
+//! [`UpdateClusterLists`] and [`Terminate`] come last.
 //!
-//! Keeper: add a member before removing a live one, and remove a dead one before adding. Before a node
-//! with a member on it stops, [`MoveLeadership`]. [`RemoveKeeper`] also stops the member's process and
-//! waits until its clients have moved, so it can take a minute when the machine is dead. After
-//! [`AddKeeper`] and [`RemoveKeeper`] the servers still have the old list until [`UpdateClusterLists`].
-//!
-//! A step can end in `stale-observation` when the cluster is so slow that looking at it took more than
-//! a minute. Nothing was destroyed, and the same command can be run again.
+//! Keeper: add a member before removing a live one, and remove a dead one before adding. Before a node with
+//! a member on it stops, [`MoveLeadership`].
 
 mod checks;
 mod data;
 mod ddl;
 mod drain;
-mod finish;
 mod keeper;
 mod keeper_list;
 mod lists;
@@ -68,8 +56,8 @@ pub use checks::{CheckFit, CheckRemovable};
 pub use data::{CopySchema, ForgetReplica, WaitComplete};
 pub use ddl::WaitDdl;
 pub use drain::{CloseListeners, Flush, HandOver, WaitQuiet};
-pub(crate) use drain::{HANDED_OVER, reopen, waiting};
-pub use finish::Finish;
+pub(crate) use drain::{HANDED_OVER, lost_inserts, reopen, waiting};
+pub(crate) use keeper::RAFT_PORT;
 pub use keeper::{AddKeeper, MoveLeadership, RemoveKeeper};
 pub use keeper_list::{Change, UpdateLists};
 pub use lists::UpdateClusterLists;
@@ -273,22 +261,40 @@ async fn until<Fut>(
 where
     Fut: Future<Output = Result<Vec<String>>>,
 {
+    let missing = watch(cx, step, (patience, every), look).await?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Timeout { what: format!("{what}; last seen: {}", missing.join("; ")), after: patience })
+}
+
+/// Looks until nothing is missing or the time is up, and gives what is missing then. What cannot be found out is
+/// missing too.
+async fn watch<Fut>(
+    cx: &OpCx,
+    step: &str,
+    (patience, every): (Duration, Duration),
+    look: impl Fn() -> Fut,
+) -> Result<Vec<String>>
+where
+    Fut: Future<Output = Result<Vec<String>>>,
+{
     let deadline = Instant::now() + patience;
-    let mut shown = String::new();
+    let mut last = vec!["the cluster did not answer in time".to_owned()];
     loop {
-        let missing = match tokio::time::timeout_at(deadline, look()).await {
-            Ok(Ok(missing)) if missing.is_empty() => return Ok(()),
-            Ok(Ok(missing)) => missing.join("; "),
+        let missing = match timeout_at(deadline, look()).await {
+            Err(_) => return Ok(last),
             Ok(Err(end @ (Error::Halted { .. } | Error::Locked(_)))) => return Err(end),
-            Ok(Err(error)) => brief(error),
-            Err(_) => shown.clone(),
+            Ok(Err(error)) => vec![brief(error)],
+            Ok(Ok(missing)) if missing.is_empty() => return Ok(missing),
+            Ok(Ok(missing)) => missing,
         };
-        if missing != shown {
-            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: missing.clone() });
-            shown = missing;
+        if missing != last {
+            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: missing.join("; ") });
+            last = missing;
         }
         if Instant::now() + every >= deadline {
-            return Err(Error::Timeout { what: format!("{what}; last seen: {shown}"), after: patience });
+            return Ok(last);
         }
         sleep(every).await;
     }
@@ -319,29 +325,12 @@ pub(crate) fn blocked_by(state: &StepState) -> &[Refusal] {
     if let StepState::Blocked(refusals) = state { refusals } else { &[] }
 }
 
-/// Like [`until`], but gives back what is still missing when the time is up. What cannot be found out is
-/// missing too.
+/// Like [`until`], but gives back what is still missing when the time is up.
 pub(crate) async fn wait<Fut>(cx: &OpCx, step: &str, patience: Duration, look: impl Fn() -> Fut) -> Vec<String>
 where
     Fut: Future<Output = Result<Vec<String>>>,
 {
-    let deadline = Instant::now() + patience;
-    let mut last = vec!["the cluster did not answer in time".to_owned()];
-    loop {
-        let Ok(answer) = timeout_at(deadline, look()).await else { return last };
-        let missing = answer.unwrap_or_else(|error| vec![brief(error)]);
-        if missing.is_empty() {
-            return missing;
-        }
-        if missing != last {
-            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: missing.join("; ") });
-            last = missing;
-        }
-        if Instant::now() + 3 * SECOND >= deadline {
-            return last;
-        }
-        sleep(3 * SECOND).await;
-    }
+    watch(cx, step, (patience, 3 * SECOND), look).await.unwrap_or_else(|error| vec![words(&error)])
 }
 
 pub(crate) const SECOND: Duration = Duration::from_secs(1);

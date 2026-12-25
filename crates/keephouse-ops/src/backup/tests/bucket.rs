@@ -19,15 +19,16 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::super::create::{CLOCK, DATABASES, GONE, MAY_READ_COLLECTIONS, PATCHES, SPECIAL};
-use super::super::flush::{LOST, PASS_ON, WAITING};
+use super::super::flush::{PASS_ON, WAITING};
 use super::super::job::JOBS;
-use super::super::machine::{CHECK_LABEL, DELETE_LABEL};
+use super::super::machine::DELETE_LABEL;
 use super::super::missing::{DETACHED_PARTS, STUCK};
 use super::super::place::{OWN_OBJECTS, parse_name};
 use super::super::restore::{BEFORE_LABEL, DETACHED, ELSEWHERE, REFRESHED};
 use super::super::store::{
-    ATTEMPTS, CHECK, CONTENTS, ENTRIES, FOLDERS, NEEDS_PERMISSION, PERMISSION, READ, STRANGE_BASES, WRITE,
+    ATTEMPTS, CHECK, CONTENTS, ENTRIES, FOLDERS, NEEDS_PERMISSION, PERMISSION, STRANGE_BASES, WRITE,
 };
+use crate::steps::LOST_INSERTS;
 use crate::testing::{get, set, teach};
 
 const URL: &str = "https://bucket.s3.eu-west-1.amazonaws.com/x/sim/";
@@ -47,8 +48,6 @@ pub struct World {
     pub too_old: bool,
     /// The next backup leaves out one object and does not notice.
     pub forget: bool,
-    /// What the machine says about a table in a backup, in place of "all is well".
-    pub unsound: BTreeMap<String, String>,
     /// Rows that clients have sent and no table has yet.
     pub held: Vec<Held>,
     /// The next check of a folder with this in its name fails with the code.
@@ -78,8 +77,6 @@ impl Held {
 pub struct Saved {
     pub uuid: String,
     base: Option<String>,
-    /// Where the base was when this was made, when that is not where it is now.
-    pub old_base: Option<String>,
     pub base_uuid: String,
     pub tables: BTreeMap<String, Table>,
     /// The objects that it wrote itself.
@@ -356,7 +353,6 @@ pub fn with_bucket(shards: u32, replicas: u32) -> SimCluster {
         fail: None,
         too_old: false,
         forget: false,
-        unsound: BTreeMap::new(),
         held: vec![],
         uncheckable: None,
         restarted: BTreeMap::new(),
@@ -439,14 +435,9 @@ fn teach_sql(sim: &SimCluster, world: &Arc<Mutex<World>>) {
         world.objects.insert(key.into(), param(query, "text").into());
         Ok(Rows::default())
     });
-    with_bucket(READ, |world, _, query| {
-        let text = world.objects.get(param(query, "url").strip_prefix(URL).unwrap());
-        Ok(rows(&["text"], text.into_iter().map(|text| vec![json!(text)]).collect()))
-    });
     with_bucket(ATTEMPTS, |world, _, query| {
         let mut attempts = BTreeMap::new();
         for (key, _) in world.below(query) {
-            // The note about how it began lies next to the folder.
             let Some((number, rest)) = key.split_once('/') else { continue };
             *attempts.entry(number.parse::<u32>().unwrap()).or_insert(false) |= rest == ".backup";
         }
@@ -470,7 +461,6 @@ fn teach_sql(sim: &SimCluster, world: &Arc<Mutex<World>>) {
         let columns = [
             "uuid",
             "base_uuid",
-            "base",
             "files",
             "total_bytes",
             "stored_bytes",
@@ -479,11 +469,9 @@ fn teach_sql(sim: &SimCluster, world: &Arc<Mutex<World>>) {
             "missing_examples",
             "wrong_examples",
         ];
-        let base = saved.old_base.clone().or(saved.base.as_ref().map(|base| format!("S3('{URL}{base}')")));
         let row = vec![
             json!(saved.uuid),
             json!(saved.base_uuid),
-            json!(base.unwrap_or_default()),
             json!(saved.objects.len()),
             json!(saved.tables.values().map(Table::bytes).sum::<u64>()),
             json!(saved.objects.len() * 4),
@@ -505,9 +493,9 @@ fn teach_sql(sim: &SimCluster, world: &Arc<Mutex<World>>) {
         let after = (param(query, "database"), param(query, "name"));
         let page = items.iter().filter(|(database, name, _)| (database.as_str(), name.as_str()) > after).take(2);
         let page = page.map(|(database, name, parts)| {
-            vec![json!(database), json!(name), json!(parts), json!(*parts > 0 || database == "system")]
+            vec![json!(database), json!(name), json!(*parts > 0 || database == "system")]
         });
-        Ok(rows(&["database", "name", "parts", "has_data"], page.collect()))
+        Ok(rows(&["database", "name", "has_data"], page.collect()))
     });
     with_bucket(FOLDERS, |world, _, query| {
         assert_eq!(param(query, "own"), OWN_OBJECTS);
@@ -518,7 +506,7 @@ fn teach_sql(sim: &SimCluster, world: &Arc<Mutex<World>>) {
                 let folder = folders.entry(name.into()).or_default();
                 folder.0 += 1;
                 let is_own = parse_name(name).is_some()
-                    && [".backup", ".lock", "/data/", "/metadata/", ".json"].iter().any(|k| key.contains(k));
+                    && [".backup", ".lock", "/data/", "/metadata/"].iter().any(|k| key.contains(k));
                 folder.1.extend((!is_own).then_some(key));
             }
         }
@@ -601,7 +589,7 @@ fn teach_ways(sim: &SimCluster, world: &Arc<Mutex<World>>) {
         Ok(rows(&["database", "name"], waiting.map(|(d, t, _)| vec![json!(d), json!(t)]).collect()))
     });
     // The fact `lost-inserts` is how many could not be written so far.
-    sim.on_sql(LOST, |ask, _| {
+    sim.on_sql(LOST_INSERTS, |ask, _| {
         let lost =
             ask.machine().files.get("/sim/lost-inserts").map(|file| String::from_utf8_lossy(&file.contents).parse());
         Ok(rows(&["n"], vec![vec![json!(lost.map_or(0u64, |lost| lost.unwrap()))]]))
@@ -788,17 +776,5 @@ fn teach_scripts(sim: &SimCluster, world: &Arc<Mutex<World>>) {
         let name = between(&script.body, "cat ", "\n").unwrap();
         let file = ask.machine().files.get(name);
         Ok(says(file.map(|file| String::from_utf8(file.contents.clone()).unwrap()).unwrap_or_default()))
-    });
-    let bucket = world.clone();
-    sim.on_script(CHECK_LABEL, move |_, script| {
-        let world = bucket.lock().unwrap();
-        let folder = between(&script.body, &format!("S3('{URL}"), "'").unwrap();
-        let database = between(&script.body, "Backup('", "'").unwrap();
-        let table = between(&script.body, "CHECK TABLE backup.`", "`").unwrap();
-        let name = format!("{database}.{table}");
-        let sound = world.saved[folder].tables[&name].parts.len();
-        // For one folder, or for all.
-        let unsound = world.unsound.get(&format!("{folder} {name}")).or(world.unsound.get(&name));
-        Ok(says(unsound.cloned().unwrap_or(format!("sound {sound}\nend 0\n"))))
     });
 }

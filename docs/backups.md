@@ -11,7 +11,7 @@ and nobody knows yet how long it takes for terabytes.
 $ kh backup create --location s3://my-bucket/clickhouse
 $ kh backup create --incremental
 $ kh backup list
-$ kh backup verify 20261224T014327Z-full --contents
+$ kh backup verify 20261224T014327Z-full
 $ kh backup restore 20261224T014327Z-full --plan
 $ kh backup prune --keep 7
 ```
@@ -29,11 +29,12 @@ These are not in it:
 - server settings, the files in `/etc`, and the data of Keeper
 - rows of a table that is not replicated, when they are on another server than the one that makes the backup
 - tables and parts that are detached
-- users and rights that only another server of the shard has
+- users and rights that only another server of the shard has. `kh doctor` finds those
 - rows of a `Buffer` table with no table behind it
 - named collections, on servers before 26.11
 
-The backup says so in its notes when it had to leave something out. `kh backup list` shows them.
+The backup says so in its notes when it had to leave out rows or tables. `kh backup list` shows them. When `kh` ended in
+the middle and a second run finished the backup, one general note stands for what the first run knew.
 
 An incremental backup holds what the newest full one lacks, and cannot be restored without that one. It is never built
 on another incremental one. `kh backup prune` keeps the full one for as long as a backup needs it, and counts only full
@@ -49,8 +50,8 @@ A restore needs a cluster with the same shards, by name. Its servers may run a n
 - A replicated table with a key in its own definition, such as a disk that is described in the `CREATE TABLE`, stops the
   restore on the second replica. `kh` then says how to go on.
 
-A backup that nobody has restored is a hope. `kh backup verify --contents` reads every table and compares it with its
-checksums, which takes as long as a restore. Restore into a spare cluster from time to time as well.
+A backup that nobody has restored is a hope. `kh backup verify` checks that every object is there and has the right size,
+but reads no data. Restore into a spare cluster from time to time.
 
 ## The bucket
 

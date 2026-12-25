@@ -1,7 +1,6 @@
 //! What a look at one machine tells about ClickHouse or Keeper on it, on top of what they say themselves.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use futures_util::future::join_all;
 use keephouse_bootstrap::Version;
@@ -30,11 +29,6 @@ impl Survey {
         self.facts.get(key).map(String::as_str).filter(|value| !value.is_empty())
     }
 
-    /// How long the process runs.
-    pub fn age(&self) -> Option<Duration> {
-        self.fact("age")?.parse().ok().map(Duration::from_secs)
-    }
-
     /// The version that the next start runs.
     pub fn binary(&self) -> Option<Version> {
         self.fact("binary")?.parse().ok()
@@ -52,12 +46,6 @@ impl Survey {
             Note::Stopped(id) if self.state.activity == Activity::Running => OperationId::parse(id),
             _ => None,
         }
-    }
-
-    /// The first run of the rolling restart that the last stop belonged to, when that was another one.
-    pub fn goes_on_with(&self) -> Option<OperationId> {
-        let is_from_last = self.stopped_by().is_some_and(|id| self.fact("run") == Some(id.as_str()));
-        OperationId::parse(self.fact("goes-on-with").filter(|_| is_from_last)?)
     }
 
     /// Why this service cannot be stopped and started in an orderly way.

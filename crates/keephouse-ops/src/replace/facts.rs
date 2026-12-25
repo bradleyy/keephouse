@@ -8,31 +8,17 @@ use futures_util::future::join_all;
 use keephouse_bootstrap::Version;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::plan::OpCx;
-use keephouse_core::sql::Query;
 use keephouse_core::text::brief;
-use keephouse_core::{
-    DataDisk, DiskKind, Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags,
-};
+use keephouse_core::{DiskKind, Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags};
 use keephouse_keeper::Ensemble;
 use keephouse_server::system::{self, ClusterMember, Replica};
-use serde::Deserialize;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::begin::OperationId;
+use crate::nodes::{self, MOVES_DISK, OLD_KEEPER, OLD_REPLICA, SERVES, forgotten, names_in_keeper, next_name};
 use crate::observe::{self, Activity, Service, ensemble, find_or_gone, listeners, service_state, shard_peers};
 use crate::scale::{next_keeper_id, own_keeper_ids};
 use crate::version::{self, Release};
-
-/// Tags on the new machine. A later run needs them when the old machine cannot be asked any more: the
-/// provider forgets a terminated one after a while, and a disk between two machines is on neither.
-///
-/// The old machine gets this one too, because the new one can be the one that is forgotten.
-pub(crate) const MOVES_DISK: &str = "keephouse-op:moves-disk";
-/// The operation for which the new server has got every table and every part, and clients. The provider cannot
-/// tell: without a load balancer it counts every machine as in traffic.
-pub(crate) const SERVES: &str = "keephouse-op:serves";
-pub(super) const OLD_REPLICA: &str = "keephouse-op:replaces-replica";
-pub(super) const OLD_KEEPER: &str = "keephouse-op:replaces-keeper";
 
 /// How long a machine may stay silent before it counts as dead. Commands fail for a moment now and then.
 const SILENCE: Duration = Duration::from_secs(45);
@@ -330,7 +316,7 @@ impl Survey {
             join_all(nodes.iter().map(|node| ask(node))).await.into_iter().flatten().collect();
         let mut old_names = Ok(BTreeSet::new());
         for node in nodes.iter().filter(|n| servers.contains_key(&n.id)) {
-            old_names = names_in_keeper(cx, node).await;
+            old_names = names_in_keeper(cx, node, None).await;
             if old_names.is_ok() {
                 break;
             }
@@ -387,27 +373,7 @@ impl Survey {
             }
         };
         let keeper_id = ensemble.members.iter().find(|m| m.host == host).map(|m| m.id);
-        let roles = [shard.as_ref().map(|_| Role::Server), keeper_id.map(|_| Role::Keeper)];
-        Ok(Node {
-            id: NodeId::new(format!("gone-{name}")),
-            cluster: topology.cluster.clone(),
-            name: name.to_owned(),
-            roles: roles.into_iter().flatten().collect(),
-            replica: shard.as_ref().map(|_| name.to_owned()),
-            shard,
-            keeper_id,
-            host: host.to_owned(),
-            address: None,
-            phase: Phase::Active,
-            operation: None,
-            data_disks: None,
-            zone: None,
-            machine_type: None,
-            image: None,
-            state: NodeState::Terminated,
-            launched_at: None,
-            tags: BTreeMap::from([(tags::CLUSTER.to_owned(), topology.cluster.to_string())]),
-        })
+        Ok(forgotten(topology, name, shard.map(|shard| (shard, name.to_owned())), keeper_id, host))
     }
 }
 
@@ -417,45 +383,11 @@ impl Seen {
     }
 }
 
-pub(super) const OLD_NAMES: &str = "SELECT ifNull(q.host, '') AS name FROM system.distributed_ddl_queue AS q \
-     UNION DISTINCT SELECT database_replica_name AS name FROM system.clusters";
-
-async fn names_in_keeper(cx: &OpCx, node: &Node) -> Result<BTreeSet<String>> {
-    #[derive(Deserialize)]
-    struct Used {
-        name: String,
-    }
-    let rows = cx.sql.query(node, &Query::new(OLD_NAMES)).await?.decode::<Used>()?;
-    Ok(rows.into_iter().map(|row| row.name).collect())
-}
-
-/// Clusters in `remote_servers` that somebody else wrote and that have a host. Those of `Replicated`
-/// databases follow the database.
-pub(super) const OTHER_LISTS: &str = "SELECT DISTINCT cluster FROM system.clusters \
-     WHERE host_name = {host:String} AND cluster != {own:String} AND database_replica_name = '' ORDER BY cluster";
-
 impl Facts {
-    /// The new replica has another name. A `Distributed` table over a list that still has the old one would
-    /// keep rows for it for ever.
+    /// The new replica has another name.
     pub async fn listed_elsewhere(&self, cx: &OpCx) -> Result<Vec<Refusal>> {
-        #[derive(Deserialize)]
-        struct List {
-            cluster: String,
-        }
-        let query = Query::new(OTHER_LISTS).param("host", &self.old.host).param("own", &cx.clickhouse_cluster);
-        let mut refusals = Vec::new();
-        for server in self.topology.live().filter(|n| self.survey.servers.contains_key(&n.id)) {
-            for List { cluster } in cx.sql.query(server, &query).await?.decode()? {
-                let (host, on) = (&self.old.host, &server.name);
-                let reason = format!("somebody has put {host} into the cluster `{cluster}` in remote_servers on {on}");
-                let fix = format!(
-                    "Run SYSTEM FLUSH DISTRIBUTED on the tables that use `{cluster}`, take {host} out of it, then run \
-                     the command again. The new replica gets another name"
-                );
-                refusals.push(Refusal::new("listed-elsewhere", reason).with_fix(fix));
-            }
-        }
-        Ok(refusals)
+        let answer = |n: &&Node| self.survey.servers.contains_key(&n.id);
+        nodes::listed_elsewhere(cx, &self.old, self.topology.live().filter(answer).collect()).await
     }
 
     pub fn way(&self, policy: &RemovalPolicy) -> Result<Way> {
@@ -689,22 +621,6 @@ impl Facts {
     }
 }
 
-/// The disks that a new machine gets when it is made like this one.
-pub(super) fn new_disk(model: &Node) -> Result<keephouse_bootstrap::Disk> {
-    let disks: &[DataDisk] = model.data_disks.as_deref().unwrap_or_default();
-    match disks {
-        [disk] if disk.kind == DiskKind::Network => Ok(keephouse_bootstrap::Disk::New),
-        [_, ..] if disks.iter().all(|d| d.kind == DiskKind::Local) => {
-            let count = u8::try_from(disks.len()).unwrap_or(u8::MAX);
-            Ok(keephouse_bootstrap::Disk::Local { count })
-        }
-        _ => {
-            let reason = format!("a machine like {} would not have one network disk or local disks", model.name);
-            Err(Refusal::new("unclear-disks", reason).with_fix("Correct the tags of its disks").into())
-        }
-    }
-}
-
 /// An address, or a name that EC2 derives from the address or the id of a machine.
 fn names_one_machine(host: &str) -> bool {
     let label = host.split('.').next().unwrap_or_default();
@@ -716,39 +632,9 @@ fn names_one_machine(host: &str) -> bool {
         || label.strip_prefix("i-").is_some_and(is_hex)
 }
 
-/// The same name with a number that is higher than any in use. A number that is free again may still
-/// have work waiting for it in Keeper.
-fn next_name(name: &str, taken: &BTreeSet<String>) -> String {
-    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let (stem, width) = if stem == name { (format!("{name}-"), 1) } else { (stem.to_owned(), name.len() - stem.len()) };
-    let number = |other: &str| {
-        let digits = other.strip_prefix(stem.as_str())?;
-        digits.chars().all(|c| c.is_ascii_digit()).then(|| digits.parse::<u64>().ok())?
-    };
-    let highest = taken.iter().filter_map(|other| number(other)).chain(number(name)).max().unwrap_or(1);
-    format!("{stem}{:0width$}", highest.saturating_add(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_new_name_has_the_next_number() {
-        let taken = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<BTreeSet<_>>();
-        for (name, others, wanted) in [
-            ("s1r1", &["s1r2", "s2r7"][..], "s1r3"),
-            ("s1r2", &["s1r1"], "s1r3"),
-            ("s1r2", &["s1r9", "s1r"], "s1r10"),
-            ("ch-009", &["ch-010"], "ch-011"),
-            ("ch-99", &[], "ch-100"),
-            ("ch", &["ch-1"], "ch-2"),
-            ("ch", &["ch-2", "ch-x"], "ch-3"),
-            ("7", &["8", "s9"], "9"),
-        ] {
-            assert_eq!(next_name(name, &taken(others)), wanted, "{name} {others:?}");
-        }
-    }
 
     #[test]
     fn some_names_belong_to_a_machine() {

@@ -111,7 +111,8 @@ showing the plan.
   first is not started again within 50 seconds, for example because its packages are still being installed, `kh` stops and
   leaves it down. It tells you so, and `systemctl start clickhouse-keeper` on that node brings the quorum back.
 - **Whether the data is right.** A replica with every part can hold wrong rows, and replication copies a mistaken delete
-  to every replica. Only a backup helps there. `kh backup verify` checks that a backup is complete and readable.
+  to every replica. Only a backup helps there. `kh backup verify` checks that a backup is complete, and only a restore
+  proves that it can be read.
 - **What it cannot know.** Then it refuses, sometimes for nothing. A node that is down may hold parts that exist nowhere
   else, and `kh` stops although it may hold none.
 - **Messages from a stream.** Tables that read from Kafka, RabbitMQ, NATS or S3Queue go on after a restart where they had

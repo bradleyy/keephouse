@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use keephouse_core::keeper::Member;
 use keephouse_core::plan::OpCx;
 use keephouse_core::text::brief;
-use keephouse_core::{Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags};
+use keephouse_core::{Error, Node, NodeState, Phase, Refusal, Result, Role, Topology, tags};
 use keephouse_server::system;
 
 use crate::begin::OperationId;
+use crate::nodes::{MOVES_DISK, SERVES, forgotten};
 use crate::observe::{ensemble, hosts, replica_path};
 use crate::replace;
 
@@ -94,33 +95,17 @@ impl Left {
         let by_id = || self.members.iter().find(|(_, id)| id.to_string() == wanted).map(|(host, _)| host);
         let host = self.members.keys().find(|host| is_named(host));
         let host = host.or_else(|| replica?.1.as_ref()).or_else(|| by_id().filter(|_| replica.is_none()));
-        let shard = replica.map(|((shard, _), _)| shard);
         let keeper_id = host.and_then(|host| self.members.get(host)).copied();
-        if shard.is_none() && keeper_id.is_none() {
+        if replica.is_none() && keeper_id.is_none() {
             return Ok(None);
         }
-        let roles = [shard.map(|_| Role::Server), keeper_id.map(|_| Role::Keeper)];
         // The step that forgets a replica also finds those with another name, by the host.
-        let replica = replica.map_or(wanted, |((_, name), _)| name);
+        let server = replica.map(|((shard, name), _)| (shard.clone(), name.clone()));
+        let host = host.map_or(wanted, String::as_str);
         Ok(Some(Node {
-            id: NodeId::new(format!("gone-{wanted}")),
-            cluster: topology.cluster.clone(),
-            name: wanted.to_owned(),
-            roles: roles.into_iter().flatten().collect(),
-            shard: shard.cloned(),
-            replica: shard.map(|_| replica.to_owned()),
-            keeper_id,
-            host: host.map_or(wanted, String::as_str).to_owned(),
-            address: None,
             phase: Phase::Retiring,
             operation: Some(operation.to_string()),
-            data_disks: None,
-            zone: None,
-            machine_type: None,
-            image: None,
-            state: NodeState::Terminated,
-            launched_at: None,
-            tags: BTreeMap::from([(tags::CLUSTER.to_owned(), topology.cluster.to_string())]),
+            ..forgotten(topology, wanted, server, keeper_id, host)
         }))
     }
 
@@ -175,7 +160,7 @@ pub(crate) fn is_half_made(node: &Node) -> bool {
         super::ADD => true,
         replace::KIND => {
             let launched_by = node.tags.get(tags::OP_LAUNCHED_BY).map(String::as_str);
-            launched_by == Some(id.as_str()) && !has(replace::MOVES_DISK) && !has(replace::SERVES)
+            launched_by == Some(id.as_str()) && !has(MOVES_DISK) && !has(SERVES)
         }
         _ => false,
     };
