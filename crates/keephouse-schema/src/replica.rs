@@ -505,7 +505,6 @@ fn observation(peer: &Node, seen: Option<&Seen<'_>>, shard: &Shard) -> ReplicaOb
         max_log_entries_behind: seen
             .and_then(|_| rows().map(|(_, row)| row.log_entries_behind).collect::<Option<Vec<u64>>>())
             .map(|behind| behind.into_iter().max().unwrap_or(0)),
-        queue_size: rows().map(|(_, row)| row.queue_size).sum(),
         replicated_tables: places.len() as u64,
     }
 }

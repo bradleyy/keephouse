@@ -11,7 +11,7 @@ tell:
 
 ```text
 Refused:
-  - only 0 other healthy, caught-up replica(s) of this shard would remain [last-healthy-replica]
+  - no other healthy, caught-up replica of this shard would remain [last-healthy-replica]
     Fix: Add or repair a replica of this shard first
 ```
 

@@ -209,46 +209,11 @@ async fn takes_part(
     Err(why)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Presence {
-    Present,
-    Absent,
-}
-
-/// Wait until the ensemble's own member list has, or no longer has, this member. A reply to a change
-/// is not proof, and neither is what the member says about itself. `via` are nodes to ask, in turn;
-/// leave out the one that is being removed.
-///
-/// # Errors
-/// [`Error::Timeout`] with what was seen last. Keeper can accept an add and drop it, so ask for it
-/// again then.
-pub async fn wait_member(keeper: &dyn Keeper, via: &[Node], id: u32, want: Presence, timeout: Duration) -> Result<()> {
-    let what = match want {
-        Presence::Present => format!("Keeper member {id} to join"),
-        Presence::Absent => format!("Keeper member {id} to leave"),
-    };
-    poll(&what, timeout, || async move {
-        let mut why = String::from("there is no node to ask");
-        for node in via {
-            match keeper.members(node).await {
-                Ok(members) if members.iter().any(|m| m.id == id) == (want == Presence::Present) => return Ok(()),
-                Ok(members) => {
-                    let ids: Vec<String> = members.iter().map(|m| m.id.to_string()).collect();
-                    return Err(format!("the members are {}", ids.join(", ")));
-                }
-                Err(error) => why = brief(error),
-            }
-        }
-        Err(why)
-    })
-    .await
-}
-
 /// Whether a member has everything up to `leader_index`, which must be the leader's
 /// `last_committed` read earlier. A joiner calls itself a follower, and the leader calls it synced,
 /// long before that.
 ///
-/// It says nothing about membership: a removed member goes on answering. Ask [`wait_member`] too.
+/// It says nothing about membership: a removed member goes on answering.
 ///
 /// # Errors
 /// When the member does not answer, or runs with another id than the node's tag has.

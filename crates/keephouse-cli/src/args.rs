@@ -705,13 +705,12 @@ mod tests {
     }
 
     #[test]
-    fn accepting_a_loss_never_lowers_the_replica_rule() {
+    fn what_is_accepted_reaches_the_rules() {
         let policy = RemovalPolicy::from(Accept {
             accept_unknown_parts: true,
             accept_lost_parts: 3,
             accept_unreplicated_loss: true,
         });
-        assert_eq!(policy.min_healthy_peers, RemovalPolicy::default().min_healthy_peers);
         assert!(policy.accept_unknown_parts && policy.accept_unreplicated_loss);
         assert_eq!(policy.accept_lost_parts, 3);
     }

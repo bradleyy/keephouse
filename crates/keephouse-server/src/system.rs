@@ -550,40 +550,6 @@ pub async fn tables(sql: &dyn Sql, node: &Node) -> Result<Vec<Table>> {
     .await
 }
 
-/// The active parts of one table.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct PartsSummary {
-    pub database: String,
-    pub table: String,
-    pub partitions: u64,
-    pub parts: u64,
-    /// Inserts slow down, and then fail, when one partition has too many.
-    pub max_parts_in_partition: u64,
-    pub rows: u64,
-    pub bytes_on_disk: u64,
-}
-
-/// Every table with active parts, including ClickHouse's own logs.
-///
-/// # Errors
-/// When the node cannot be asked.
-pub async fn parts(sql: &dyn Sql, node: &Node) -> Result<Vec<PartsSummary>> {
-    read(
-        sql,
-        node,
-        "parts",
-        "SELECT database, table, count() AS partitions, sum(p.n) AS parts, max(p.n) AS max_parts_in_partition,
-            sum(p.partition_rows) AS rows, sum(p.partition_bytes) AS bytes_on_disk
-        FROM (
-            SELECT database, table, partition_id, count() AS n, sum(s.rows) AS partition_rows,
-                sum(s.bytes_on_disk) AS partition_bytes
-            FROM system.parts AS s WHERE active GROUP BY database, table, partition_id
-        ) AS p
-        GROUP BY database, table ORDER BY database, table",
-    )
-    .await
-}
-
 /// A mutation this node has not finished.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Mutation {
@@ -681,86 +647,6 @@ pub async fn processes(sql: &dyn Sql, node: &Node) -> Result<Vec<Process>> {
         "SELECT query_id, initial_query_id, user, query_kind AS kind, elapsed AS elapsed_secs,
             memory_usage AS memory_bytes, toBool(p.is_cancelled) AS is_cancelled, normalizeQuery(query) AS statement
         FROM system.processes AS p WHERE query_id != queryID() ORDER BY elapsed_secs DESC",
-    )
-    .await
-}
-
-/// How often the server hit one kind of error since it started.
-///
-/// What it said the last time is left out: ClickHouse keeps the words of every failed statement there, with the values
-/// in it, also when the statement was a [secret](Query::secret).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ErrorCount {
-    pub name: String,
-    pub code: i32,
-    pub count: u64,
-    pub last_secs_ago: u64,
-    /// Another server reported it, during a distributed query.
-    pub is_remote: bool,
-}
-
-/// # Errors
-/// When the node cannot be asked.
-pub async fn errors(sql: &dyn Sql, node: &Node) -> Result<Vec<ErrorCount>> {
-    read(
-        sql,
-        node,
-        "error counts",
-        "SELECT name, code, value AS count, greatest(dateDiff('second', last_error_time, now()), 0) AS last_secs_ago,
-            toBool(remote) AS is_remote
-        FROM system.errors ORDER BY count DESC, name",
-    )
-    .await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AccessKind {
-    User,
-    Role,
-    /// Everything granted to one user, including roles.
-    UserGrants,
-    RoleGrants,
-}
-
-/// A fingerprint of one user, or of the grants of one user or role. A role itself is only a name, so
-/// its fingerprint is empty.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct AccessDigest {
-    pub kind: AccessKind,
-    pub name: String,
-    pub digest: String,
-}
-
-/// Fingerprints to find users, roles and grants that differ between nodes.
-///
-/// Compare only nodes that run the same ClickHouse version, because the same grants read
-/// differently in another. Password hashes are not part of it: ClickHouse does not show them.
-///
-/// # Errors
-/// When the node cannot be asked, or the user may not read the access tables.
-pub async fn access_digests(sql: &dyn Sql, node: &Node) -> Result<Vec<AccessDigest>> {
-    // Ids and storage differ between nodes that hold the same users, so they are left out.
-    read(
-        sql,
-        node,
-        "users and grants",
-        "SELECT kind, name, digest FROM (
-        SELECT 'user' AS kind, name, hex(sipHash64(toString(tuple(* EXCEPT (id, storage))))) AS digest
-        FROM system.users
-        UNION ALL
-        SELECT 'role' AS kind, name, '' AS digest FROM system.roles
-        UNION ALL
-        SELECT if(isNull(user_name), 'role-grants', 'user-grants') AS kind, ifNull(user_name, role_name) AS name,
-            hex(sipHash64(toString(arraySort(groupArray(line))))) AS digest
-        FROM (
-            SELECT user_name, role_name, toString(tuple(* EXCEPT (user_name, role_name))) AS line FROM system.grants
-            UNION ALL
-            SELECT user_name, role_name, toString(tuple(* EXCEPT (user_name, role_name, granted_role_id))) AS line
-            FROM system.role_grants
-        )
-        GROUP BY user_name, role_name
-        ) ORDER BY kind, name",
     )
     .await
 }

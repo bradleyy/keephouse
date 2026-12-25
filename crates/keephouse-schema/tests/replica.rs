@@ -868,9 +868,9 @@ async fn a_peer_that_does_not_read_the_log_is_not_healthy(images: [&'static str;
     let look = async || {
         let seen = observe_removal(&cluster, &first, from_ref(&second)).await.unwrap();
         let peer = &seen.peers[0];
-        ((peer.queue_size, peer.max_log_entries_behind), refusals_under(&policy, &first, seen))
+        (peer.max_log_entries_behind, refusals_under(&policy, &first, seen))
     };
-    assert_eq!(look().await, ((0, Some(0)), vec![]));
+    assert_eq!(look().await, (Some(0), vec![]));
 
     cluster.run(&second, "SYSTEM STOP PULLING REPLICATION LOG db.t").await;
     // Each row is a block, a part and an entry. In a partition of its own it is never merged.
@@ -883,10 +883,10 @@ async fn a_peer_that_does_not_read_the_log_is_not_healthy(images: [&'static str;
     };
     insert(0, MAX_LOG_BEHIND).await;
     let only_here = "parts-only-here".to_owned();
-    assert_eq!(look().await, ((0, Some(MAX_LOG_BEHIND)), vec![only_here.clone()]));
+    assert_eq!(look().await, (Some(MAX_LOG_BEHIND), vec![only_here.clone()]));
     insert(MAX_LOG_BEHIND, 1).await;
     let expected = vec!["last-healthy-replica".to_owned(), only_here];
-    assert_eq!(look().await, ((0, Some(MAX_LOG_BEHIND + 1)), expected));
+    assert_eq!(look().await, (Some(MAX_LOG_BEHIND + 1), expected));
 }
 
 /// Settings that people have in the profile of a user for their own queries.

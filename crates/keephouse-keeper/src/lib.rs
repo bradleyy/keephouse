@@ -1,44 +1,18 @@
 //! ClickHouse Keeper membership and keys, through a node.
 //!
-//! [`KeeperClient`] implements [`Keeper`] by running a script on the node: four-letter commands for
-//! what must work without a quorum, `clickhouse-keeper-client` for the rest. The script finds the
-//! client port, TLS and identity in the configuration of the running Keeper. [`observe`],
-//! [`wait_member`], [`caught_up`] and [`wait_caught_up`] work with any [`Keeper`].
+//! [`KeeperClient`] runs a script on the node: four-letter commands for what must work without a quorum,
+//! `clickhouse-keeper-client` for the rest. The script finds the client port, TLS and identity in the
+//! configuration of the running Keeper. That must be XML, and not use `from_zk` or `incl` for these.
 //!
-//! ## Replacing a member
-//!
-//! A dead member goes first, a live one last: a new member that fails before it has caught up would
-//! otherwise cost the quorum.
-//!
-//! 1. [`observe`] the ensemble and ask [`Ensemble::can_remove`].
-//! 2. [`Keeper::request_remove`], then [`wait_member`].
-//! 3. Start the new node with a new id, an empty disk, `enable_reconfiguration`, and the current members
-//!    and itself in its configuration. Add several new members one after the other: two that list each
-//!    other can form an ensemble of their own.
-//! 4. [`Keeper::request_add`] through the leader, then [`wait_member`]. The new node is asked first, and one
-//!    that is not fit is refused. Keeper can accept an add and drop it, so ask again when the member does
-//!    not appear. While an earlier add takes effect, the new node looks as if it were in another ensemble:
-//!    look at the list once more before you give up on a refusal.
-//! 5. Read the leader's index, then [`wait_caught_up`] with that index.
-//!
-//! A member that was removed can come back only with an empty disk and a new process: keephouse cannot tell
-//! its data from that of another ensemble, and Keeper 26.3 aborts when it adds the same process again. A
-//! Keeper that waits to be added keeps its client port closed for `startup_timeout` (3 minutes), and until
-//! then it does not react to SIGTERM. Stop it with a short timeout and then SIGKILL; it has nothing to lose.
-//!
-//! ## `enable_reconfiguration`
-//!
-//! Without it Keeper refuses these changes, and its configuration file decides who is a member. A
-//! Keeper that starts with it off and an old list in its file removes every member that was added
-//! since. So before it is turned off, the file must list the members of today.
-//!
-//! ## Limits
-//!
-//! The configuration must be XML. Values may come from environment variables, but `from_zk` and `incl`
-//! are an error for what keephouse needs to know.
-//! `clickhouse-keeper-client` 26.3 takes a password or an identity only as a process argument, which
-//! every user of the machine can read, so keephouse does not pass them there. Of the ways to set a
-//! client password in Keeper, only the plain one gives keephouse what it needs.
+//! What Keeper does that a caller has to know:
+//! - It can accept an add and drop it. While one takes effect, the new node looks as if it were in another
+//!   ensemble: look at the list once more before you give up on a refusal.
+//! - A member that was removed can come back only with an empty disk and a new process: keephouse cannot tell
+//!   its data from that of another ensemble, and Keeper 26.3 aborts when it adds the same process again.
+//! - One that waits to be added keeps its client port closed for `startup_timeout` (3 minutes), and until then
+//!   it does not react to SIGTERM.
+//! - Without `enable_reconfiguration` it refuses all changes, and the configuration file decides who is a member.
+//!   If it starts so with an old list, it removes every member that was added since.
 
 mod ensemble;
 mod error;
@@ -54,7 +28,7 @@ use keephouse_core::exec::NodeExec;
 use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
 use keephouse_core::{Node, Result};
 
-pub use ensemble::{Ensemble, Presence, caught_up, observe, wait_caught_up, wait_member};
+pub use ensemble::{Ensemble, caught_up, observe, wait_caught_up};
 pub use error::KeeperError;
 use script::{Answers, quoted, run, sh};
 
