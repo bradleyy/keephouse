@@ -1,0 +1,45 @@
+---
+source: crates/keephouse-cli/tests/process.rs
+expression: "help(\"\")"
+---
+Run ClickHouse clusters on your own EC2 machines, and migrate their schemas
+
+Usage: kh [OPTIONS] <COMMAND>
+
+Commands:
+  status       Show nodes, shards, replicas, Keeper, versions and lag
+  doctor       Look for problems. Changes nothing
+  node         Replace, add or remove a node
+  restart      Restart ClickHouse or Keeper, one node at a time
+  upgrade      Upgrade ClickHouse or Keeper, one node at a time
+  abandon      Give up an operation that stopped part way and that you will not finish
+  backup       Create, check, restore and prune backups
+  migrate      Write and run ClickHouse schema migrations
+  local        Run a small cluster in Docker on this machine, to try kh out
+  completions  Print a completion script for your shell
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Global options:
+      --cluster <NAME>  Cluster to work on. Not needed when kh.toml has only one
+      --config <FILE>   Config file. Otherwise KH_CONFIG, then kh.toml here or in a folder above,
+                        then ~/.config/keephouse/kh.toml
+      --json            Print JSON: one object, or one line per event. Never asks questions
+  -y, --yes             Do not ask. A step that cannot be undone also needs --confirm
+      --plan            Show what would happen, then stop, even with --yes
+  -v, --verbose         Print more about what kh is doing
+      --no-color        Print without colour. NO_COLOR does the same
+
+Exit codes:
+  0   done
+  1   failed, or something could not be checked
+  2   kh doctor found problems
+  65  refused before changing anything
+  69  another run holds the lock
+  75  stopped part way; run the same command again to continue
+
+Example:
+  kh status --cluster prod
