@@ -345,8 +345,8 @@ kh migrate make --schema schema.json --check    # in CI: exits with 65 if a file
 answer with `--renamed events.sku=code` or `--dropped events.sku`. All keys are in
 [schema.md](../crates/keephouse-migrate/src/generate/schema.md).
 
-**Read the answers.** With `--json`, `plan`, `status` and `check` print one object. For example `kh migrate plan
---json`, with line breaks added:
+**Read the answers.** With `--json`, `plan`, `status` and `check` print one object. This is a plan, with line breaks
+added:
 
 ```json
 {"format":1,"cluster":"main","database":"shop","hosts":["ch-1-1:9000","ch-1-2:9000"],"direction":"up",
@@ -361,7 +361,7 @@ answer with `--renamed events.sku=code` or `--dropped events.sku`. All keys are 
 - `apply`, `down` and `repair` print one line for each event.
 - An error is a line with the event `error` and with `message`, `refusals`, `next` (what to do) and `exit_code`.
 
-Go by the exit code first. Fields and events may be added within a `format`, so ignore what you do not know. The
-commands of rustango, Cot and Django print the engine's own events: `started`, `migration-started`, `step-started`,
-`step-waiting`, `step-finished`, `migration-finished`, `waiting-for-lock`, `warning`, and at the end `finished` or
-`failed`.
+Go by the [exit code](#commands) first. Fields and events may be added within a `format`, so ignore what you do not
+know. The commands of rustango, Cot and Django print the engine's own events: `started`, `migration-started`,
+`step-started`, `step-waiting`, `step-finished`, `migration-finished`, `waiting-for-lock`, `warning`, and at the end
+`finished` or `failed`.
