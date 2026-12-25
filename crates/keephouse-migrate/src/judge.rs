@@ -114,6 +114,7 @@ impl Case<'_> {
 
     fn combine(&self, effects: Vec<(usize, Effect)>, names: &[String], silent: &[&str]) -> Verdict {
         let mut lacking = Vec::new();
+        let mut unexplained = false;
         let (mut how, mut problem, mut wait, mut unclear, mut trace) = (None, None, None, None, false);
         for (index, effect) in effects {
             let named = |why: String| if self.hosts.len() == 1 { why } else { format!("{}: {why}", names[index]) };
@@ -122,6 +123,7 @@ impl Case<'_> {
                 Effect::Yes(this) => how = Some(this),
                 Effect::No(why) => {
                     lacking.push(index);
+                    unexplained |= why.is_none();
                     problem = problem.or(why);
                 }
                 // Work in progress says more than a host that is merely silent about it.
@@ -155,7 +157,8 @@ impl Case<'_> {
                 Verdict::Unclear(unknown(&format!("{host} was left behind, and it may have run the statement")))
             };
         }
-        if self.in_flight && problem.is_none() && (how.is_none() || !lacking.is_empty()) {
+        // Not when each host that lacks it has refused it.
+        if self.in_flight && (unexplained || nothing) {
             let why = "the connection broke, and the statement may still be on its way".into();
             return Verdict::Wait { why, working: true };
         }
@@ -719,6 +722,15 @@ mod tests {
         assert!(matches!(judge(Reply::None, true), Verdict::Wait { working: true, .. }));
         assert_eq!(judge(Reply::None, false), Verdict::NotRun(None));
         assert!(matches!(judge(no(), true), Verdict::NotRun(Some(_))));
+
+        // One host has refused it, and nobody knows what the other one said.
+        let tasks = [("ch1:9000".to_owned(), Task::Failed(Some(1), "no".into()))].into();
+        let judge = |in_flight| {
+            let more = More { tasks: Some(&tasks), in_flight, ..More::default() };
+            judge_with(&action, &Route::Queue, &Facts::default(), now(), Reply::None, more)
+        };
+        assert!(matches!(judge(true), Verdict::Wait { working: true, .. }));
+        assert!(matches!(judge(false), Verdict::NotRun(Some(_))));
     }
 
     #[test]
