@@ -14,15 +14,10 @@ use keephouse_cli::backend::{
     Backend, BackupPlace, Change, Details, Live, Made, Migrations, Prepared, Target, Verdict, Wish, backup, doctor,
     local, migrate,
 };
-use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
 use keephouse_core::event::Event;
-use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::guard::RemovalPermit;
-use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
 use keephouse_core::lease::Lease;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState, StopFlag};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{ClusterName, Error, Moment, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology};
+use keephouse_core::{ClusterName, Error, Moment, Node, NodeId, NodeState, Phase, Refusal, Result, Role};
 use keephouse_testkit::SimCluster;
 use tokio::sync::mpsc::UnboundedSender;
 
