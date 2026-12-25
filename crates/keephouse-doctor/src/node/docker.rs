@@ -9,12 +9,12 @@ pub mod lab;
 
 use std::time::{Duration, Instant};
 
-use futures_util::future::{join, join_all};
+use futures_util::future::join_all;
 use keephouse_core::check::{Finding, Severity};
 use keephouse_core::{DataDisk, DiskKind, Node};
 
 use crate::report::Outcome;
-use lab::{Lab, Options, VERSIONS, docker_ok, of, report};
+use lab::{Lab, Options, VERSIONS, of, report};
 
 /// Run a test on every version at once.
 pub async fn each_version(name: &str, options: Options<'_>, test: impl AsyncFn(Lab)) {
@@ -26,45 +26,22 @@ pub async fn each_version(name: &str, options: Options<'_>, test: impl AsyncFn(L
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn a_healthy_busy_node_gives_nothing() {
-    let broker = Broker::start("healthy").await;
-    let network = format!("--network={}", broker.network());
-    let options = Options { docker: &[&network], ..Options::default() };
-    each_version("healthy", options, async |lab| {
+    each_version("healthy", Options::default(), async |lab| {
         lab.sql(HEALTHY).await;
-        lab.sql(&kafka("good", "kafka", &lab)).await;
-        broker.send("good", r#"{"x": 1}"#).await;
-        lab.until("SELECT count() > 0 FROM k.good_target", "1").await;
         // Mistakes of users are no fault of the node.
         lab.sql_that_fails("SELECT no_such_column FROM app.events").await;
         lab.sql_that_fails("SELECT * FROM app.events ORDER BY s, rand() SETTINGS max_memory_usage = 1000000").await;
         lab.sql_that_fails("SELECT * FROM format(CSV, 'x UInt8', 'a,b')").await;
         lab.sql_that_fails("INSERT INTO app.many SELECT number FROM numbers(200)").await;
-        // Nor are words in a query, or a client that goes away while it gets an answer.
-        lab.sql_that_fails("SELECT coutn() FROM app.events WHERE s LIKE '%I/O error%' OR s = ', errno: 5, strerror: '")
-            .await;
-        lab.sql_that_fails("SELECT toUInt8('Input/output error on sda')").await;
-        lab.sh(HANGS_UP).await;
-        lab.until("SELECT count() FROM system.errors WHERE last_error_message LIKE '%I/O error: Broken pipe%'", "1")
-            .await;
         lab.sql("SYSTEM FLUSH LOGS").await;
         lab.sh(BUSY).await;
         let report = lab.report().await;
         lab.sh("kill $(cat /tmp/busy)").await;
-        // This one belongs to the computer that runs the containers. Kiri has it on.
-        let huge_pages = lab.sh("cat /sys/kernel/mm/transparent_hugepage/enabled").await.contains("[always]");
-        let wanted: &[&str] = if huge_pages { &["node/os-settings"] } else { &[] };
-        let found: Vec<_> = report.problems.iter().map(|problem| problem.check.as_str()).collect();
-        assert_eq!(found, wanted, "{report:#?}");
-        assert_eq!(report.unchecked, []);
-        let passed = report.checks.iter().filter(|check| check.outcome == Outcome::Passed);
-        assert_eq!(passed.count(), report.checks.len() - wanted.len());
-        assert!(report.checks.len() > 20);
+        assert_eq!((&report.problems[..], &report.unchecked[..]), (&[][..], &[][..]));
+        assert!(report.checks.iter().all(|check| check.outcome == Outcome::Passed), "{report:#?}");
     })
     .await;
 }
-
-const HANGS_UP: &str = "timeout 3 curl -sN '127.0.0.1:8123/?max_block_size=1&buffer_size=1&function_sleep_max_microseconds_per_block=0' \
-    -d 'SELECT number, sleepEachRow(0.1), randomString(2000) FROM numbers(200)' >/dev/null || true";
 
 const HEALTHY: &str = "
     CREATE DATABASE app;
@@ -84,7 +61,6 @@ const HEALTHY: &str = "
     CREATE DICTIONARY app.unused (n UInt64, s String) PRIMARY KEY n SOURCE(CLICKHOUSE(DB 'app' TABLE 'copies'))
         LAYOUT(HASHED()) LIFETIME(0);
     SELECT dictGet('app.used', 's', 1) FORMAT Null;
-    CREATE FUNCTION twice AS x -> x * 2;
     -- Listing its tables takes seconds, and then fails.
     CREATE DATABASE elsewhere ENGINE = PostgreSQL('192.0.2.1:5432', 'db', 'user', 'password');
     BACKUP DATABASE app TO File('/var/lib/clickhouse/backups/one');
@@ -104,7 +80,7 @@ fn one<'a>(findings: &'a [Finding], subject: &str, severity: Severity, words: &[
     finding
 }
 
-fn subjects(findings: &[Finding]) -> Vec<&str> {
+pub fn subjects(findings: &[Finding]) -> Vec<&str> {
     let mut subjects: Vec<_> = findings.iter().map(|finding| finding.subject.as_str()).collect();
     subjects.sort_unstable();
     subjects
@@ -135,12 +111,6 @@ async fn each_configuration_error_counts_until_it_is_repaired(lab: &Lab) {
     lab.sh(&format!("cp {MERGED} /root/merged; : >{MERGED}")).await;
     assert_eq!(lab.findings("node/config").await, []);
     lab.sh(&format!("cat /root/merged >{MERGED}")).await;
-    let policy = |disks: &str| {
-        format!(
-            "<storage_configuration><disks><a><path>/srv/a/</path></a><b><path>/srv/b/</path></b></disks>\
-            <policies><p><volumes><v>{disks}</v></volumes></p></policies></storage_configuration>"
-        )
-    };
     for (file, text, word) in [
         (USERS, "<profiles><default><no_such>1</no_such></default></profiles>", "no_such"),
         // These errors do not say where they come from.
@@ -154,7 +124,6 @@ async fn each_configuration_error_counts_until_it_is_repaired(lab: &Lab) {
         (CONFIG, "<oops", "20-typo.xml"),
         (CONFIG, "<include_from>/no/such.xml</include_from>", "/no/such.xml"),
         (CONFIG, "<mark_cache_size>many</mark_cache_size>", "the setting mark_cache_size"),
-        (CONFIG, &policy("<disk>nodisk</disk>"), "Unknown disk nodisk"),
     ] {
         write(file, text).await;
         assert_eq!(until(&[word]).await[0].severity, Severity::Critical);
@@ -172,24 +141,15 @@ async fn each_configuration_error_counts_until_it_is_repaired(lab: &Lab) {
         until(&[]).await;
     }
 
-    // Each set of files counts for itself: neither a good change of the other one nor a second mistake that is
-    // repaired makes up for it.
+    // Each set of files counts for itself: a good change of the other one does not make up for it.
     write(USERS, BROKEN_USERS).await;
     until(&["10.0.0.300"]).await;
     write(CONFIG, "<macros><x>y</x></macros>").await;
     lab.until("SELECT count() FROM system.macros WHERE macro = 'x'", "1").await;
     until(&["10.0.0.300"]).await;
-    write(CONFIG, "<mark_cache_size>many</mark_cache_size>").await;
-    until(&["10.0.0.300", "the setting mark_cache_size"]).await;
-    write(CONFIG, &policy("<disk>a</disk><disk>b</disk>")).await;
-    lab.until("SELECT count() FROM system.storage_policies WHERE policy_name = 'p'", "1").await;
-    until(&["10.0.0.300"]).await;
     lab.sh(&format!("rm {USERS}")).await;
     until(&[]).await;
 
-    // The next start takes this in, and needs no policy that nobody uses.
-    write(CONFIG, &policy("<disk>a</disk>")).await;
-    assert_eq!(until(&["shall contain disks of the old"]).await[0].severity, Severity::Warning);
     // With a long pause between two looks at the files, the error is not repeated for as long.
     write(CONFIG, "<config_reload_interval_ms>60000</config_reload_interval_ms>").await;
     lab.restart().await;
@@ -230,10 +190,6 @@ async fn tables_in_trouble_are_named() {
         lab.sql_that_fails("SELECT sum(cityHash64(s)) FROM f.rotten").await;
         lab.until("SELECT uniqExact(table) FROM system.mutations WHERE latest_fail_reason != ''", "2").await;
 
-        // The kernel answers this read as it does one of a bad sector.
-        lab.sh("cd /var/lib/clickhouse/user_files; ln -s /proc/self/mem bad").await;
-        lab.sql_that_fails("SELECT * FROM file('bad', RawBLOB)").await;
-
         lab.sql("SYSTEM FLUSH LOGS").await;
         let report = lab.report().await;
         assert_eq!(report.unchecked, []);
@@ -270,18 +226,6 @@ async fn tables_in_trouble_are_named() {
         assert!(logs.iter().all(|f| f.severity == Severity::Warning));
         assert!(logs.iter().any(|f| f.evidence[1].starts_with("system.big_log: ")));
         assert!(logs.iter().any(|f| f.evidence[1].starts_with("system.big_log_0: ")));
-
-        let errors = of(&report, "node/errors");
-        assert_eq!(errors.len(), 3, "{errors:#?}");
-        assert!(
-            errors.iter().any(|f| f.severity == Severity::Critical && f.evidence[0].contains("errno: 5, strerror: I"))
-        );
-        assert!(errors.iter().any(|f| f.severity == Severity::Critical && f.evidence[0].contains("corrupted data")));
-        assert!(
-            errors
-                .iter()
-                .any(|f| f.severity == Severity::Warning && f.evidence[0].starts_with("TOO_MANY_PARTS 1 time since"))
-        );
 
         let more = |n: u32| {
             format!(
@@ -346,25 +290,11 @@ done
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn dictionaries_and_kafka_tables_that_fail_are_told_from_idle_ones() {
-    let broker = Broker::start("faults").await;
-    let network = format!("--network={}", broker.network());
-    let options = Options { docker: &[&network], ..Options::default() };
-    each_version("workload", options, async |lab| {
+async fn dictionaries_that_fail_are_told_from_unused_ones() {
+    each_version("workload", Options::default(), async |lab| {
         lab.sql(DICTIONARIES).await;
         lab.sql_that_fails("SELECT dictGet('d.never', 's', 1)").await;
         lab.sql_that_fails("SYSTEM RELOAD DICTIONARY d.stale").await;
-        for (topic, broker) in [("good", "kafka"), ("bad", "kafka"), ("gone", "localhost")] {
-            lab.sql(&kafka(topic, broker, &lab)).await;
-        }
-        lab.sql(&kafka("view", "kafka", &lab).replace("SELECT x FROM", "SELECT throwIf(x = 1, 'no ones') + x AS x FROM")).await;
-        lab.sql("CREATE TABLE k.no_view AS k.good ENGINE = Kafka SETTINGS kafka_broker_list = 'kafka:9092', kafka_topic_list = 'good', kafka_group_name = 'other', kafka_format = 'JSONEachRow'").await;
-        broker.send("good", r#"{"x": 1}"#).await;
-        broker.send("view", r#"{"x": 1}"#).await;
-        broker.send("bad", "oops").await;
-        lab.until("SELECT uniqExact(table) FROM system.kafka_consumers WHERE length(exceptions.time) >= 3", "3").await;
-        lab.until("SELECT count() > 0 FROM k.good_target", "1").await;
-
         lab.sql("SYSTEM FLUSH LOGS").await;
         let report = lab.report().await;
         assert_eq!(report.unchecked, []);
@@ -373,17 +303,6 @@ async fn dictionaries_and_kafka_tables_that_fail_are_told_from_idle_ones() {
         one(&dictionaries, "d.never on ch1", Severity::Critical, &["never loaded", "Connection refused"]);
         one(&dictionaries, "d.stale on ch1", Severity::Warning, &["last loaded", "d.source"]);
         assert!(!format!("{dictionaries:?}").contains("hunter2"));
-        let kafka = of(&report, "node/kafka");
-        assert_eq!(subjects(&kafka), ["k.bad on ch1", "k.gone on ch1", "k.view on ch1"]);
-        one(&kafka, "k.bad on ch1", Severity::Critical, &["no progress", "Cannot parse input"]);
-        one(&kafka, "k.view on ch1", Severity::Critical, &["no ones"]);
-        one(&kafka, "k.gone on ch1", Severity::Warning, &["localhost:9092"]);
-
-        // Repaired, it is quiet at once, although its consumers still show the errors.
-        lab.sql("DROP TABLE k.view_view; CREATE MATERIALIZED VIEW k.view_view TO k.view_target AS SELECT x FROM k.view").await;
-        lab.until("SELECT count() > 0 FROM k.view_target", "1").await;
-        lab.until("SELECT sum(num_commits) > 0 AND max(length(exceptions.time)) >= 3 FROM system.kafka_consumers WHERE table = 'view'", "1").await;
-        assert_eq!(subjects(&lab.findings("node/kafka").await), ["k.bad on ch1", "k.gone on ch1"]);
     })
     .await;
 }
@@ -507,7 +426,7 @@ async fn a_server_that_will_not_start_again_or_did_not_is_reported() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn crashes_and_what_they_leave_are_reported() {
+async fn crashes_are_reported() {
     // With this limit ClickHouse outgrows the container, as it would a machine.
     const GREEDY: &str =
         "<clickhouse><max_server_memory_usage_to_ram_ratio>3</max_server_memory_usage_to_ram_ratio></clickhouse>";
@@ -547,18 +466,15 @@ chmod 755 /usr/local/bin/journalctl"
         assert_eq!(kernel_says("clickhouse-serv").await, 1);
         lab.sh("rm /usr/local/bin/journalctl").await;
 
-        lab.sh("kill -SEGV $(pgrep -x clickhouse-serv); mkdir -p /var/crash; fallocate -l 1100M /var/crash/core.1")
-            .await;
+        lab.sh("kill -SEGV $(pgrep -x clickhouse-serv)").await;
         lab.sh("until systemctl show clickhouse-server -p NRestarts --value | grep -q 1; do sleep 1; done").await;
         lab.up().await;
         lab.until("SELECT count() > 0 FROM system.tables WHERE name = 'crash_log'", "1").await;
         let crashes = lab.findings("node/crashes").await;
-        assert_eq!(crashes.len(), 2, "{crashes:#?}");
+        assert_eq!(crashes.len(), 1, "{crashes:#?}");
         assert_eq!(crashes[0].severity, Severity::Critical);
         assert!(crashes[0].evidence[0].starts_with("started again by systemd after it ended by itself: 1 in"));
         assert!(crashes[0].evidence[1].starts_with(&format!("signal 11 in ClickHouse {}.", lab.version)));
-        assert_eq!(crashes[1].evidence, ["1.1 GiB in all", "1.1 GiB in /var/crash/core.1"]);
-        lab.sh("rm /var/crash/core.1").await;
 
         // Something else takes all memory, and the kernel picks ClickHouse.
         lab.sh("echo 1000 >/proc/$(pgrep -x clickhouse-serv)/oom_score_adj; tail /dev/zero || true").await;
@@ -579,62 +495,23 @@ chmod 755 /usr/local/bin/journalctl"
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn settings_of_the_machine_are_judged_by_what_the_server_runs_with() {
-    // The files that ClickHouse and the script read are replaced in this container only.
-    const LOGGER: &str = "<clickhouse><logger><rotation>never</rotation></logger></clickhouse>";
+async fn limits_are_those_the_server_runs_with() {
     const LIMITS: &str = "[Service]\nLimitNOFILE=5000\n";
     let options = Options {
-        files: &[
-            ("/etc/clickhouse-server/config.d/20-logger.xml", LOGGER),
-            ("/etc/systemd/system/clickhouse-server.service.d/limits.conf", LIMITS),
-            ("/fake/huge", "[always] madvise never\n"),
-            ("/fake/huge-on-request", "always [madvise] never\n"),
-            ("/fake/overcommit", "2\n"),
-            ("/fake/clock", "xen\n"),
-            ("/fake/maps", "300\n"),
-        ],
+        files: &[("/etc/systemd/system/clickhouse-server.service.d/limits.conf", LIMITS), ("/fake/maps", "300\n")],
         docker: &["--privileged"],
         ..Options::default()
     };
     each_version("machine", options, async |lab| {
-        // The machine under the containers may have them always on.
-        lab.sh("mount --bind /fake/huge-on-request /sys/kernel/mm/transparent_hugepage/enabled").await;
-        let before = lab.findings("node/os-settings").await;
-        assert_eq!(before.len(), 1, "{before:#?}");
-        assert_eq!(before[0].evidence, ["limit of the running server: 5000"]);
-
-        lab.sh(
-            "mount --bind /fake/huge /sys/kernel/mm/transparent_hugepage/enabled
-            mount --bind /fake/clock /sys/devices/system/clocksource/clocksource0/current_clocksource
-            mount --bind /fake/overcommit /proc/sys/vm/overcommit_memory
-            mount --bind /fake/maps /proc/sys/vm/max_map_count",
-        )
-        .await;
-        let evidence: Vec<_> = lab.findings("node/os-settings").await.into_iter().map(|f| f.evidence.concat()).collect();
-        let wanted = ["enabled is always", "overcommit_memory is 2", "max_map_count = 300", ": 5000", "clock source: xen"];
-        assert!(evidence.len() == 5 && wanted.iter().all(|w| evidence.iter().any(|e| e.contains(w))), "{evidence:?}");
-
-        one(&lab.findings("node/server-log").await, "ch1", Severity::Warning, &["clickhouse-server.log: its size limit is never", "holds"]);
-        lab.sh("cd /var/log/clickhouse-server; truncate -s 2G clickhouse-server.log; rm clickhouse-server.log").await;
-        let deleted = async || {
-            let logs = lab.findings("node/server-log").await;
-            logs.iter().filter(|f| f.evidence == ["2.0 GiB in deleted files"]).count()
+        let evidence = async || {
+            let found = lab.findings("node/os-settings").await;
+            found.into_iter().map(|finding| finding.evidence.concat()).collect::<Vec<_>>()
         };
-        assert_eq!(deleted().await, 1);
-        // What the message advises.
-        lab.sh("systemctl kill --signal=HUP clickhouse-server; clickhouse-client -q 'SELECT 1'; sleep 2").await;
-        assert_eq!(deleted().await, 0);
-        lab.sh("sed -i 's|<rotation>never</rotation>|<log>/var/log/clickhouse-server/server.%Y%m%d.log</log>|' /etc/clickhouse-server/config.d/20-logger.xml").await;
-        lab.restart().await;
-        one(&lab.findings("node/server-log").await, "ch1", Severity::Warning, &["server.%Y%m%d.log"]);
-        // The way to switch it off before 26.3, and the only one for the error log.
-        lab.sh("sed -i 's|<log>.*</log>|<size>never</size>|' /etc/clickhouse-server/config.d/20-logger.xml").await;
-        lab.restart().await;
-        let words = ["clickhouse-server.log: its size limit is never", "clickhouse-server.err.log: its size limit is never"];
-        one(&lab.findings("node/server-log").await, "ch1", Severity::Warning, &words);
-        lab.sh("rm /etc/clickhouse-server/config.d/20-logger.xml").await;
-        lab.restart().await;
-        assert_eq!(lab.findings("node/server-log").await, []);
+        assert_eq!(evidence().await, ["limit of the running server: 5000"]);
+        // The file that the script reads is replaced in this container only.
+        lab.sh("mount --bind /fake/maps /proc/sys/vm/max_map_count").await;
+        let found = evidence().await;
+        assert!(found.len() == 2 && found[0].contains("max_map_count = 300"), "{found:?}");
     })
     .await;
 }
@@ -661,14 +538,8 @@ async fn disks_that_are_full_or_not_where_they_should_be_are_reported() {
         assert_eq!(lab.findings("node/data-disk").await, []);
         lab.sh(&format!("sed -i /clickhouse/d /etc/fstab; mv /root/data-disk.conf {UNIT}; systemctl daemon-reload")).await;
 
-        // Six equal parts, and no room for the sum of them twice.
-        lab.sql("CREATE TABLE t (s String) ENGINE = MergeTree ORDER BY tuple(); SYSTEM STOP MERGES t").await;
-        lab.sql(&"INSERT INTO t SELECT randomString(1000) FROM numbers(5000);".repeat(6)).await;
         lab.sh("fallocate -l $(($(df -B1 --output=avail /var/lib/clickhouse | tail -n 1) - 50000000)) /var/lib/clickhouse/fill").await;
-        let space = lab.findings("node/disk-space").await;
-        assert_eq!(subjects(&space), ["default.t on ch1", "disk default on ch1"]);
-        one(&space, "disk default on ch1", Severity::Warning, &["MiB free of 300.0 MiB"]);
-        one(&space, "default.t on ch1", Severity::Warning, &["partition all: 6 parts", "needs 57."]);
+        one(&lab.findings("node/disk-space").await, "disk default on ch1", Severity::Warning, &["MiB free of 300.0 MiB"]);
         lab.sh("fallocate -l 40M /var/lib/clickhouse/more").await;
         one(&lab.findings("node/disk-space").await, "disk default on ch1", Severity::Critical, &["MiB free of 300.0 MiB"]);
         lab.sh("rm /var/lib/clickhouse/fill /var/lib/clickhouse/more").await;
@@ -805,16 +676,6 @@ async fn every_disk_of_clickhouse_is_judged_wherever_it_is() {
         let on = "the disk of /srv/link/clickhouse/ on ch1";
         assert_eq!(subjects(&of(&full, "node/os-disk")), [on]);
         one(&of(&full, "node/os-disk"), on, Severity::Critical, &["free of 20"]);
-        // ClickHouse counts the error only when the directory of the part could still be made.
-        let counted = "SELECT count() FROM system.errors WHERE last_error_message LIKE '%errno: 28, %'";
-        for file in 1.. {
-            assert!(file < 100, "no insert ran out of inodes half way");
-            lab.sh(&format!("rm /data/n/{file}; clickhouse-client -q 'INSERT INTO q SELECT 1' || true")).await;
-            if lab.sql(counted).await != "0" {
-                break;
-            }
-        }
-        one(&lab.findings("node/errors").await, "ch1", Severity::Critical, &["errno: 28, strerror: No space left"]);
         lab.sh("rm -r /data/n").await;
 
         // An error of the file system, on each of these two disks only. With `continue` it goes on working.
@@ -850,7 +711,7 @@ async fn a_user_without_rights_is_told_so() {
             }
             report
         };
-        let lists = ["too-many-parts", "broken-parts", "mutations", "system-logs", "kafka", "backups", "dictionaries"];
+        let lists = ["too-many-parts", "broken-parts", "mutations", "system-logs", "backups", "dictionaries"];
         unknown(&lists.map(|name| format!("node/{name}")).each_ref().map(|s| s.as_str()), "GRANT SHOW ON *.*").await;
         // 26.12 then gives an empty definition for each table, which looks like one without any settings.
         lab.sql("GRANT SHOW TABLES ON *.* TO weak").await;
@@ -901,13 +762,11 @@ async fn backups_that_are_late_failing_or_missing_are_told_apart() {
             lab.sql(&format!("TRUNCATE TABLE system.backup_log; INSERT INTO system.backup_log ({columns}) SELECT {columns} FROM ({rows})")).await;
             lab.findings("node/backups").await
         };
-        let daily = ["a", "b", "c"].map(|id| (id, "BACKUP_CREATED"));
-        let daily = |late: f64| [(daily[0].0, daily[0].1, late), (daily[1].0, daily[1].1, late + 1.0), (daily[2].0, daily[2].1, late + 2.0)];
-        assert_eq!(history(&daily(1.5)).await, []);
-        let late = history(&daily(3.0)).await;
-        one(&late, "shard 1", Severity::Warning, &["last good one ended 3 days ago", "every 24 h"]);
-        let failing = [daily(3.0).as_slice(), &[("d", "BACKUP_FAILED", 2.0), ("e", "BACKUP_FAILED", 1.0)]].concat();
-        one(&history(&failing).await, "shard 1", Severity::Critical, &["2 failed since", "last 24 h ago: bucket is gone"]);
+        assert_eq!(history(&[("a", "BACKUP_CREATED", 6.0)]).await, []);
+        let old = ("a", "BACKUP_CREATED", 9.0);
+        one(&history(&[old]).await, "shard 1", Severity::Warning, &["last good one ended 9 days ago", "the limit is 7 days"]);
+        let failing = history(&[old, ("d", "BACKUP_FAILED", 2.0), ("e", "BACKUP_FAILED", 1.0)]).await;
+        one(&failing, "shard 1", Severity::Critical, &["2 failed since", "last 24 h ago: bucket is gone"]);
         // It was running when the server went down, and nobody wrote down how it ended.
         let cut = history(&[("a", "CREATING_BACKUP", 0.5), ("r", "RESTORED", 0.1)]).await;
         one(&cut, "shard 1", Severity::Critical, &["no good one", "the server stopped while it ran"]);
@@ -915,50 +774,17 @@ async fn backups_that_are_late_failing_or_missing_are_told_apart() {
         let part = history(&[("a", "BACKUP_FAILED", 0.5), ("a-internal-ch1", "BACKUP_CREATED", 0.5)]).await;
         one(&part, "shard 1", Severity::Critical, &["no good one"]);
         assert_eq!(history(&[("a-internal-ch1", "BACKUP_CREATED", 0.5)]).await, []);
-        // Twelve databases in turn, every night but the last.
-        let ages = (0..36).map(|n| (format!("n{n}"), 1.3 + f64::from(n / 12) + f64::from(n % 12) / 48.0));
-        let nights: Vec<_> = ages.collect();
-        let nights: Vec<_> = nights.iter().map(|(id, days)| (id.as_str(), "BACKUP_CREATED", *days)).collect();
-        assert_eq!(history(&nights).await, []);
-        let one_fails = [("big1", "BACKUP_FAILED", 1.2), ("big2", "BACKUP_FAILED", 0.2)];
-        let beside = history(&[nights.as_slice(), &one_fails].concat()).await;
-        one(&beside, "shard 1", Severity::Warning, &["File('big2') failed 4 h ago: bucket is gone", "2 of the first one"]);
     })
     .await;
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn an_old_server_is_told_to_upgrade_and_still_looked_at() {
+async fn an_old_server_is_noted_and_still_looked_at() {
     let lab = Lab::start("old", ("25.8", "clickhouse/clickhouse-server:25.8"), &Options::default()).await;
     lab.sql("SYSTEM FLUSH LOGS").await;
     let report = lab.report().await;
-    let version = of(&report, "node/version");
-    one(&version, "ch1", Severity::Warning, &["it runs 25.8."]);
-    assert!(version[0].fix.as_ref().unwrap().contains("26.8, 26.3"));
-    assert_eq!(report.notes.len(), 1);
-    // 25.8 has no such setting in its list, and that must not read as "nothing wrong".
-    let unchecked: Vec<_> = report.unchecked.iter().flat_map(|gap| &gap.checks).collect();
-    assert_eq!(unchecked, ["node/server-log"]);
-}
-
-#[tokio::test]
-#[ignore = "needs Docker"]
-async fn functions_that_only_some_servers_have_are_named() {
-    let options = Options::default();
-    let [first, second] = VERSIONS.map(|version| Lab::start("function", version, &options));
-    let (first, second) = join(first, second).await;
-    let nodes = || {
-        let other = Node { name: "ch2".into(), replica: Some("r2".into()), ..second.node() };
-        vec![first.node(), other]
-    };
-    let both = "CREATE FUNCTION same AS x -> x + 1; CREATE FUNCTION differs AS x -> x + ";
-    first.sql(&format!("{both} 1; CREATE FUNCTION alone AS x -> x")).await;
-    second.sql(&format!("{both} 2")).await;
-    let functions = of(&report(nodes(), "default").await, "node/functions");
-    assert_eq!(subjects(&functions), ["alone", "differs"]);
-    one(&functions, "alone", Severity::Warning, &["on: ch1", "not on: ch2"]);
-    one(&functions, "differs", Severity::Warning, &["ch1: CREATE FUNCTION", "ch2: CREATE FUNCTION"]);
+    assert_eq!((report.notes.len(), &report.unchecked[..]), (1, &[][..]));
 }
 
 /// Inserts and merges and mutations in the background. The data disk is in memory, so they stay small.
@@ -974,58 +800,3 @@ echo $! >/tmp/busy
 sleep 5
 [ ! -s /tmp/busy.log ] || { head -n 5 /tmp/busy.log; exit 1; }
 "#;
-
-/// One Kafka broker with a network of its own.
-struct Broker(String);
-
-impl Broker {
-    async fn start(name: &str) -> Self {
-        let unique = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() % 1_000_000;
-        let broker = Self(format!("c-doctor-node-kafka-{name}-{unique}"));
-        docker_ok(&["network", "create", &broker.network()], "").await;
-        let network = format!("--network={}", broker.network());
-        let container =
-            ["run", "-d", "--name", &broker.0, "--memory=1000m", "--cpus=2", &network, "--network-alias=kafka"];
-        let command = "redpandadata/redpanda:latest redpanda start --mode dev-container --smp 1 --memory 512M \
-                       --overprovisioned --kafka-addr PLAINTEXT://0.0.0.0:9092 --advertise-kafka-addr PLAINTEXT://kafka:9092";
-        let command: Vec<_> = command.split_whitespace().collect();
-        docker_ok(&[container.as_slice(), command.as_slice()].concat(), "").await;
-        broker
-            .sh("until rpk cluster info >/dev/null 2>&1; do sleep 0.5; done; rpk topic create good bad view -p 2")
-            .await;
-        broker
-    }
-
-    fn network(&self) -> String {
-        format!("{}-net", self.0)
-    }
-
-    async fn sh(&self, script: &str) {
-        docker_ok(&["exec", "-i", &self.0, "bash", "-eu", "-s"], script).await;
-    }
-
-    async fn send(&self, topic: &str, message: &str) {
-        docker_ok(&["exec", "-i", &self.0, "rpk", "topic", "produce", topic], &format!("{message}\n")).await;
-    }
-}
-
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
-        docker(&["rm", "-f", "-v", &self.0]);
-        docker(&["network", "rm", &self.network()]);
-    }
-}
-
-fn kafka(topic: &str, broker: &str, lab: &Lab) -> String {
-    KAFKA.replace("TOPIC", topic).replace("BROKER", broker).replace("GROUP", lab.version)
-}
-
-/// More consumers than partitions, so that one is idle.
-const KAFKA: &str = "
-    CREATE DATABASE IF NOT EXISTS k;
-    CREATE TABLE k.TOPIC (x UInt64) ENGINE = Kafka SETTINGS kafka_broker_list = 'BROKER:9092', kafka_topic_list = 'TOPIC',
-        kafka_group_name = 'TOPIC-GROUP', kafka_format = 'JSONEachRow', kafka_num_consumers = 3, kafka_max_block_size = 1000;
-    CREATE TABLE k.TOPIC_target (x UInt64) ENGINE = MergeTree ORDER BY x;
-    CREATE MATERIALIZED VIEW k.TOPIC_view TO k.TOPIC_target AS SELECT x FROM k.TOPIC;
-";

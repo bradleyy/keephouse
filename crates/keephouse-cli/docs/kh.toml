@@ -47,8 +47,7 @@ database = "shop"
 # Where backups go. --location on the command line wins.
 backups = "s3://my-bucket/clickhouse"
 
-# `kh doctor` warns when the newest backup is older than this. Without it, it goes by how often
-# backups came so far.
+# `kh doctor` warns when the newest backup is older than this, 7 days without it. For daily backups set 26 to 50.
 max_backup_age_hours = 26
 
 # Route 53 zone with the names of the nodes, by name or id. With it, a new node takes over the name of the one that it
@@ -82,10 +81,10 @@ metrics = false
 # `severity` is the worst that the entry accepts, "warning" unless you say so. A critical finding of the same check about
 # the same node still counts, unless the entry says "critical".
 [[clusters.prod.silence]]
-check = "node/version"
+check = "node/memory-limit"
 subject = "ch-1-2"
 severity = "warning"
-reason = "The upgrade is planned for January"
+reason = "A larger machine is planned for January"
 
 # A second cluster. Now commands need --cluster prod or --cluster try.
 [clusters.try]

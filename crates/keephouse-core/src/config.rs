@@ -32,7 +32,7 @@ pub struct ClusterConfig {
     pub database: Option<String>,
     /// Where backups go, for example `s3://bucket/prefix`.
     pub backups: Option<String>,
-    /// `kh doctor` warns when the newest backup is older. Unset: it goes by how often backups came so far.
+    /// `kh doctor` warns when the newest backup is older. Unset: 7 days.
     pub max_backup_age_hours: Option<u32>,
     /// DNS zone that holds the node names, when keephouse should move them.
     pub dns_zone: Option<String>,
@@ -81,7 +81,7 @@ pub enum SqlObjects {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Silence {
-    /// Id of the check, for example `node/version`.
+    /// Id of the check, for example `node/memory-limit`.
     pub check: String,
     /// The finding's subject, such as a node or a table. Unset silences the check everywhere.
     pub subject: Option<String>,
@@ -265,7 +265,7 @@ mod tests {
             provider = "aws"
             clickhouse_cluster = "m"
             max_backup_age_hours = 26
-            silence = [{ check = "node/version", subject = "ch-1a", reason = "the upgrade is planned" }]
+            silence = [{ check = "node/memory-limit", subject = "ch-1a", reason = "the upgrade is planned" }]
             [clusters.a.new_nodes]
             interserver_password = "/prod/interserver"
             cluster_secret = "/prod/cluster"

@@ -99,7 +99,7 @@ async fn docker(args: &[&str], input: &[u8]) -> Output {
     }
 }
 
-pub async fn docker_ok(args: &[&str], input: &str) -> String {
+async fn docker_ok(args: &[&str], input: &str) -> String {
     let output = docker(args, input.as_bytes()).await;
     assert!(output.success(), "docker {args:?}: {}{}", output.stdout, output.stderr);
     output.stdout.trim().to_owned()

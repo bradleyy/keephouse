@@ -385,12 +385,11 @@ async fn the_log_of_backups_is_read_as_far_back_as_the_limit_allows() {
     sim.on_sql("SELECT name FROM system.tables WHERE database = 'system' ...", |_, _| {
         Ok(row(&[("name", json!("backup_log"))]))
     });
-    sim.on_sql("SELECT id, any(name) AS name, ...", |_, query| {
+    sim.on_sql("SELECT id, argMax(status, ...) AS status, ...", |_, query| {
         let (_, days) = query.sql.split_once("today() - ").unwrap();
         let days: u64 = days[..days.find(|c: char| !c.is_ascii_digit()).unwrap()].parse().unwrap();
         let backup = [
             ("id", json!("a")),
-            ("name", json!("Disk('backups', 'a')")),
             ("status", json!("BACKUP_CREATED")),
             ("secs_ago", json!(100 * DAY)),
             ("error", json!("")),
@@ -408,18 +407,6 @@ async fn the_log_of_backups_is_read_as_far_back_as_the_limit_allows() {
     let old = evidence(30).await;
     assert!(old.iter().any(|line| line.contains("no good one in the last 90 days")), "{old:?}");
     assert!(old.iter().any(|line| line.contains("max_backup_age_hours in kh.toml allows 30 days")), "{old:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_node_that_is_joining_may_lack_functions() {
-    let sim = cluster();
-    sim.on_sql("SELECT name, create_query FROM system.functions ...", |ask, _| {
-        let function = row(&[("name", json!("f")), ("create_query", json!("CREATE FUNCTION f AS x -> x"))]);
-        Ok(if ask.machine().name() == "s2r2" { Rows::default() } else { function })
-    });
-    assert_eq!(told(&ask(&sim.check_cx(), "node/functions").await), ["Warning f"]);
-    sim.with(|state| drop(state.machine_mut("s2r2").tags.insert(tags::OP_PHASE.into(), "joining".into())));
-    assert_eq!(told(&ask(&sim.check_cx(), "node/functions").await), Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -637,10 +624,8 @@ async fn a_row_policy_on_any_system_table_that_a_check_reads_is_a_gap() {
         ("node/config", &["errors", "disks"]),
         ("node/crashes", &["crash_log"]),
         ("node/data-disk", &["disks", "storage_policies"]),
-        ("node/server-log", &["server_settings"]),
+        ("node/disk-space", &["disks", "storage_policies"]),
         ("node/memory-limit", &["server_settings", "asynchronous_metrics"]),
-        ("node/errors", &["errors"]),
-        ("node/functions", &["functions"]),
         ("cluster/remote-servers", &["clusters"]),
         ("cluster/stuck-ddl", &["distributed_ddl_queue"]),
         ("cluster/compatibility-pin", &["merge_tree_settings", "settings_changes", "settings_profile_elements"]),
@@ -751,7 +736,6 @@ async fn no_report_repeats_the_data_of_a_user() {
             ("oldest", json!(["mutation_5.txt", STATEMENT])),
             ("parts_to_do", json!(1)),
             ("reason", json!(NO_ANSWER)),
-            ("running", json!(0)),
             ("delay_at", json!(0)),
             ("tables", json!(1)),
         ]))
@@ -766,26 +750,6 @@ async fn no_report_repeats_the_data_of_a_user() {
             ("error", error),
             ("all", json!(1)),
         ]))
-    });
-    sim.on_sql(
-        "SELECT concat(database, '.', table) AS subject, toBool(sum(num_messages_read) > 0) AS reads, ...",
-        |_, _| {
-            Ok(row(&[
-                ("subject", json!("app.topic")),
-                ("reads", json!(true)),
-                ("progress", json!(1)),
-                ("progress_secs_ago", json!(9000)),
-                ("error", json!(NO_ANSWER)),
-                ("all", json!(1)),
-            ]))
-        },
-    );
-    sim.on_sql("SELECT name, create_query FROM system.functions ...", |ask, _| {
-        let query = format!(
-            "CREATE FUNCTION f AS x -> x = 4111111111111111 OR '{}' = 'carol@example.com'",
-            ask.machine().name()
-        );
-        Ok(row(&[("name", json!("f")), ("create_query", json!(query))]))
     });
     sim.on_sql("SELECT entry ... FROM system.processes ...", |_, _| Ok(Rows::default()));
     sim.on_sql("SELECT extract(query, ...) AS entry FROM system.processes ...", |_, _| Ok(Rows::default()));
@@ -813,7 +777,7 @@ async fn no_report_repeats_the_data_of_a_user() {
             ("postpone_reason", json!("")),
         ]))
     });
-    sim.on_script("read settings of the operating system", |_, _| {
+    sim.on_script("read the limits of the running server", |_, _| {
         Ok(printed(1, "", "awk: cannot open 'carol@example.com' 4111111111111111 before: hunter2"))
     });
     let checks = [
@@ -822,8 +786,6 @@ async fn no_report_repeats_the_data_of_a_user() {
             vec!["mutation_5.txt: UPDATE card = ? WHERE mail = ? SETTINGS password = ?", "Cannot parse input"],
         ),
         ("node/dictionaries", vec!["Cannot parse input: expected ? (CANNOT_PARSE_TEXT)"]),
-        ("node/kafka", vec!["Cannot parse input: expected ? (CANNOT_PARSE_TEXT)"]),
-        ("node/functions", vec!["CREATE FUNCTION f AS x -> x = ? OR ? = ?"]),
         (
             "cluster/stuck-ddl",
             vec!["query-1, 15 min ago: ALTER TABLE", "query-1: ALTER TABLE", "code 27: Cannot parse input"],
@@ -842,7 +804,7 @@ async fn no_report_repeats_the_data_of_a_user() {
         }
     }
     let report = ask(&sim.check_cx(), "node/os-settings").await;
-    has_gap(&report, "read settings of the operating system: awk: cannot open ?");
+    has_gap(&report, "read the limits of the running server: awk: cannot open ?");
     assert!(!format!("{report:?}").contains("hunter2"));
 }
 
@@ -883,10 +845,14 @@ async fn no_report_repeats_the_data_in_a_stored_error() {
     unsaved.on_sql("SELECT name FROM system.tables WHERE database = 'system' ...", |_, _| {
         Ok(row(&[("name", json!("backup_log"))]))
     });
-    unsaved.on_sql("SELECT id, any(name) AS name, ...", |_, _| {
-        let (name, status) = (json!("Disk('backups', 'a')"), json!("BACKUP_FAILED"));
-        let ended = [("secs_ago", json!(60)), ("error", json!(ERROR)), ("interrupted", json!(false))];
-        Ok(row(&[[("id", json!("a")), ("name", name), ("status", status)], ended].concat()))
+    unsaved.on_sql("SELECT id, argMax(status, ...) AS status, ...", |_, _| {
+        Ok(row(&[
+            ("id", json!("a")),
+            ("status", json!("BACKUP_FAILED")),
+            ("secs_ago", json!(60)),
+            ("error", json!(ERROR)),
+            ("interrupted", json!(false)),
+        ]))
     });
     for (id, sim) in [
         ("node/backups", unsaved),
@@ -977,51 +943,6 @@ async fn a_version_that_nobody_can_read_is_a_gap() {
     let sim = known_cluster();
     sim.with(|state| state.machine_mut("s2r2").clickhouse.version = "latest".into());
     has_gap(&ask(&sim.check_cx(), "cluster/compatibility-pin").await, "cannot read its version `latest`");
-}
-
-#[tokio::test(start_paused = true)]
-async fn mutations_that_are_well_are_not_counted_as_left_out() {
-    let sim = known_cluster();
-    databases(&sim);
-    sim.on_sql("SELECT m.database AS database, m.table AS table, ...", |_, _| {
-        let columns = [
-            "database",
-            "table",
-            "pending",
-            "oldest_secs",
-            "failing_secs",
-            "failing",
-            "failing_ones",
-            "oldest",
-            "parts_to_do",
-            "reason",
-            "running",
-            "delay_at",
-            "tables",
-        ];
-        let of = |table: &str, failing: u64| {
-            let (one, none) = (json!(["mutation_5.txt", "DELETE WHERE 1"]), json!([]));
-            let failing_ones = if failing > 0 { json!([one]) } else { none };
-            vec![
-                json!("app"),
-                json!(table),
-                json!(1),
-                json!(9000),
-                json!(60),
-                json!(failing),
-                failing_ones,
-                one,
-                json!(1),
-                json!(""),
-                json!(1),
-                json!(500),
-                json!(2),
-            ]
-        };
-        Ok(table(&columns, vec![of("events", 1), of("others", 0)]))
-    });
-    let report = ask(&sim.check_cx(), "node/mutations").await;
-    assert_eq!(findings(&report).len(), 4, "one for each server, and no line that says there are more: {report:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1187,7 +1108,6 @@ async fn a_server_without_the_newest_table_and_setting_is_still_looked_at() {
     let sim = known_cluster();
     databases(&sim);
     sim.on_sql("SELECT m.database AS database, m.table AS table, ...", |_, _| Ok(Rows::default()));
-    sim.on_sql("SELECT name, create_query FROM system.functions ...", |_, _| Ok(Rows::default()));
     sim.on_sql(PLAN, |ask, query| {
         if !query.settings.is_empty() {
             return Err(refused(ask.machine().name(), 115));
@@ -1198,10 +1118,7 @@ async fn a_server_without_the_newest_table_and_setting_is_still_looked_at() {
         let reads = vec![json!({"Node Type": "ReadFromSystemTables"}); query.sql.matches("FROM system.").count()];
         Ok(row(&[("explain", json!(json!([{"Plan": {"Node Type": "Union", "Plans": reads}}]).to_string()))]))
     });
-    for id in ["node/functions", "node/mutations"] {
-        let report = ask(&sim.check_cx(), id).await;
-        assert_eq!(told(&report), Vec::<String>::new(), "{id}: {report:?}");
-    }
+    assert_eq!(told(&ask(&sim.check_cx(), "node/mutations").await), Vec::<String>::new());
 }
 
 /// The logs are tables of the MergeTree family, which filter while they read.

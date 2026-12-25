@@ -67,10 +67,9 @@ mod tests {
         sim.on_sql("SELECT name FROM system.tables WHERE database = 'system' ...", |_, _| {
             Ok(row(&[("name", json!("backup_log"))]))
         });
-        sim.on_sql("SELECT id, any(name) AS name, ...", |_, _| {
+        sim.on_sql("SELECT id, argMax(status, ...) AS status, ...", |_, _| {
             Ok(row(&[
                 ("id", json!("a")),
-                ("name", json!("Disk('backups', 'a')")),
                 ("status", json!("BACKUP_CREATED")),
                 ("secs_ago", json!(3 * 3600)),
                 ("error", json!("")),

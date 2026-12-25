@@ -153,10 +153,10 @@ parameter (`ssm-parameter`) or Secrets Manager (`secrets-manager`). An
 
 ```toml
 [[clusters.prod.silence]]
-check = "node/version"
+check = "node/memory-limit"
 subject = "ch-1-2"                # without it: every node and table
 severity = "warning"              # the worst to accept; "critical" only when you say so
-reason = "The upgrade is planned for January"
+reason = "A larger machine is planned for January"
 ```
 
 ## Safety

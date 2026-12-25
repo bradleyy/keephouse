@@ -43,8 +43,7 @@ use keephouse_core::{NodeId, OLDEST_SUPPORTED, Topology};
 
 pub use gaps::{Gaps, ask_each, look_at_each};
 
-/// Every check there is. `max_backup_age` is how old the newest backup may be. Without it, `node/backups` goes by how
-/// often backups came so far.
+/// Every check there is. `max_backup_age` is how old the newest backup may be, 7 days when it is not given.
 #[must_use]
 pub fn checks(max_backup_age: Option<Duration>) -> Vec<Box<dyn Check>> {
     let mut all = node::checks(max_backup_age);
