@@ -79,7 +79,7 @@ async fn the_simulator_keeps_the_traffic_contract() {
     contract::cloud::all_without_a_load_balancer(&sim, &ClusterName::new("sim"), &request(&sim)).await;
 }
 
-/// Whoever runs the wrong suite hears of it. The other way round, a provider that forgot its load balancers would pass.
+/// Otherwise a provider that forgot its load balancers would pass.
 #[tokio::test(start_paused = true)]
 async fn the_suite_must_fit_the_cluster() {
     let name = ClusterName::new("sim");

@@ -203,9 +203,25 @@ impl Lease for SlowEnd {
     }
 }
 
+/// The shell must never reach a provider itself.
+pub struct Untouched(SimCluster);
+
+impl Default for Untouched {
+    fn default() -> Self {
+        Self(SimCluster::shape(1, 1).build())
+    }
+}
+
+impl Drop for Untouched {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking() || self.0.journal().0.is_empty(), "{}", self.0.journal());
+    }
+}
+
 /// Answers from prepared values. What is not prepared is an error.
 #[derive(Default)]
 pub struct FakeBackend {
+    pub providers: Untouched,
     pub cluster: Arc<Cluster>,
     pub steps: Vec<FakeStep>,
     pub will_not: Vec<String>,
@@ -310,7 +326,7 @@ impl Backend for FakeBackend {
                 clickhouse_cluster: target.config.clickhouse_cluster.clone(),
                 events: live.events,
                 stop: live.stop,
-                ..SimCluster::shape(1, 1).build().op_cx()
+                ..self.providers.0.op_cx()
             },
             node: self.node.clone(),
             resumed: self.resumed,

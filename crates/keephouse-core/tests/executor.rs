@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use keephouse_core::Moment;
 use keephouse_core::error::{Error, Refusal, Result};
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::lease::Lease;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
-use keephouse_core::Moment;
 use keephouse_testkit::SimCluster;
 
 /// Renews until told otherwise.
