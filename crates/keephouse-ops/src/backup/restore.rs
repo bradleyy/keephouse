@@ -703,7 +703,8 @@ impl Restore {
         let (first, here) = tokio::try_join!(read(&task.part.on), read(task.on))?;
         let databases = first.objects.iter().filter(|o| o.key.kind == Kind::Database && !o.hides_secret);
         for database in databases.filter(|o| here.get(&o.key).is_none()) {
-            let create = Query::new(database.for_another_replica()).with_timeout(Duration::from_secs(180));
+            let create = database.for_another_replica().replacen("CREATE DATABASE", "CREATE DATABASE IF NOT EXISTS", 1);
+            let create = Query::new(create).with_timeout(Duration::from_secs(180));
             // Without the mark, the catch-up of migrations could take it for a change made by hand.
             cx.sql.execute(task.on, &create.setting("log_comment", "keephouse:backup")).await?;
         }
