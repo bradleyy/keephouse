@@ -33,7 +33,7 @@ where
     let cluster = LocalCluster::new(name).unwrap().with_prefix(PREFIX).unwrap();
     cluster.down().await.unwrap();
     let result = match cluster.up(shape, version).await {
-        Ok(up) => tokio::spawn(test(cluster.clone(), up.topology)).await,
+        Ok(topology) => tokio::spawn(test(cluster.clone(), topology)).await,
         Err(error) => {
             cluster.down().await.unwrap();
             panic!("up: {error}");
@@ -117,19 +117,6 @@ fn not_sent<T: std::fmt::Debug>(answer: Result<T, Error>, because: &str) {
 fn refused<T: std::fmt::Debug>(answer: Result<T, Error>) -> String {
     let Err(Error::Refused(why)) = answer else { panic!("should be refused, not {answer:?}") };
     why[0].rule.clone()
-}
-
-/// Ask until the answer is `want`. A replica looks only once a minute whether its session with Keeper has ended.
-async fn eventually(node: &Node, query: &str, want: &str) {
-    let deadline = Instant::now() + 2 * MINUTE;
-    loop {
-        let got = sql(node, query).await;
-        if got == want {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{query} on {} is {got:?}, not {want:?}", node.name);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 /// User data for a server of the first shard, with every node of the cluster as its peer.
@@ -220,29 +207,6 @@ async fn the_default_shape_starts_in_one_piece() {
     .await;
 }
 
-#[tokio::test]
-#[ignore = "needs Docker"]
-async fn a_lost_server_gets_clients_when_it_has_the_tables() {
-    let shape = Shape { replicas: 2, ..ONE };
-    on_cluster("lost", shape, DEFAULT_VERSION, async move |cluster, topology| {
-        let (first, second) = (find(&topology, "s1r1"), find(&topology, "s1r2"));
-        let table = "ENGINE = MergeTree ORDER BY x";
-        sql(&first, &format!("CREATE TABLE t (x UInt64) {table}")).await;
-        cluster.kill_with_disk(&second).await.unwrap();
-        let up = cluster.up(shape, DEFAULT_VERSION).await.unwrap();
-        // Clients would hear that there is no such table.
-        assert!(up.kept_out.len() == 1 && up.kept_out["s1r2"].contains("default.t"), "{:?}", up.kept_out);
-        let new = find(&up.topology, "s1r2");
-        assert_ne!(new.id, second.id);
-        assert_eq!((traffic(&first).await, traffic(&new).await), (Traffic::Serving, Traffic::Out));
-        let uuid = sql(&first, "SELECT uuid FROM system.tables WHERE name = 't'").await;
-        sql(&new, &format!("CREATE TABLE t UUID '{uuid}' (x UInt64) {table}")).await;
-        assert_eq!(cluster.up(shape, DEFAULT_VERSION).await.unwrap().kept_out, BTreeMap::new());
-        assert_eq!(traffic(&new).await, Traffic::Serving);
-    })
-    .await;
-}
-
 /// After a reboot of this computer `up` is the only way to start the cluster again.
 #[tokio::test]
 #[ignore = "needs Docker"]
@@ -254,7 +218,7 @@ async fn up_changes_nothing_that_operations_did() {
         let reboot = async || {
             let running = docker(&["ps", "--quiet", "--filter", &format!("name={}-", cluster.network())]);
             docker(&[&["stop"][..], &running.lines().collect::<Vec<_>>()].concat());
-            let topology = cluster.up(shape, DEFAULT_VERSION).await.unwrap().topology;
+            let topology = cluster.up(shape, DEFAULT_VERSION).await.unwrap();
             topology.live().map(|n| (n.id.clone(), n.state)).collect::<Vec<_>>()
         };
         let (on, off) = (NodeState::Running, NodeState::Stopped);
@@ -266,6 +230,14 @@ async fn up_changes_nothing_that_operations_did() {
         assert_eq!(reboot().await, [(k1, on), (first, on), (second, off)].map(|(node, is)| (node.id.clone(), is)));
         Docker.terminate(permit(second)).await.unwrap();
         assert_eq!(reboot().await, [k1, first].map(|node| (node.id.clone(), on)));
+        // Nor does it make a node again that was lost.
+        docker(&["rm", "--force", first.id.as_str()]);
+        assert_eq!(reboot().await, [(k1.id.clone(), on)]);
+
+        // Without its mark this is what a first run leaves that was cut short. There may be rows in it all the same.
+        sh(k1, "rm /var/lib/kh-local/seen/tags/*").await;
+        assert_eq!(refused(cluster.up(shape, DEFAULT_VERSION).await), "local-cluster-unfinished");
+        assert!(container_exists(&k1.id));
     })
     .await;
 }
@@ -297,14 +269,14 @@ async fn a_name_belongs_to_one_cluster() {
         let (up, made) = (other.up(ONE, DEFAULT_VERSION).await, other.status().await.unwrap());
         other.down().await.unwrap();
         assert_eq!((refused(up).as_str(), made), ("cluster-name-taken", vec![]));
-        assert_eq!(cluster.up(ONE, DEFAULT_VERSION).await.unwrap().topology, topology);
+        assert_eq!(cluster.up(ONE, DEFAULT_VERSION).await.unwrap(), topology);
 
         // Neither sees the other when both begin at the same moment, so they look again at the end.
         cluster.down().await.unwrap();
         let both = tokio::join!(cluster.up(ONE, DEFAULT_VERSION), other.up(ONE, DEFAULT_VERSION));
         other.down().await.unwrap();
         for up in <[_; 2]>::from(both) {
-            assert!(up.is_err() || up.unwrap().topology.nodes.len() == 2, "nodes of two clusters in one topology");
+            assert!(up.is_err() || up.unwrap().nodes.len() == 2, "nodes of two clusters in one topology");
         }
     })
     .await;
@@ -488,20 +460,15 @@ async fn terminate_needs_the_right_cluster_and_takes_the_disk() {
         assert!(Docker.topology(cluster.name()).await.unwrap().find(node.id.as_str()).is_none());
         Docker.set_tags(&node.id, &tag(cluster.name().as_str())).await.unwrap();
 
-        // A container of somebody else is out of reach, and so is a node of another local cluster.
+        // A container of somebody else is out of reach.
         let image = node.image.clone().unwrap();
         let name = format!("{PREFIX}stranger");
         let stranger = NodeId::new(docker(&["create", "--name", &name, "--memory", "100m", &image]));
         let as_node = Node { id: stranger.clone(), ..node.clone() };
-        let not_ours =
-            (refused(Docker.terminate(permit(&as_node)).await), cluster.kill_with_disk(&as_node).await.is_err());
+        let not_ours = refused(Docker.terminate(permit(&as_node)).await);
         let still_there = container_exists(&stranger);
         docker(&["rm", "--force", stranger.as_str()]);
-        assert_eq!(not_ours, ("not-a-local-node".to_owned(), true));
-        assert!(still_there);
-        let other = LocalCluster::new("other").unwrap().with_prefix(PREFIX).unwrap();
-        assert!(other.kill_with_disk(&node).await.is_err());
-        assert!(container_exists(&node.id));
+        assert_eq!((not_ours.as_str(), still_there), ("not-a-local-node", true));
 
         assert_eq!(disks_of(&cluster).len(), 2);
         // A permit that is too old is the last thing to be noticed, and changes nothing.
@@ -528,54 +495,28 @@ async fn terminate_needs_the_right_cluster_and_takes_the_disk() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn a_node_leaves_traffic_when_its_queries_have_ended() {
-    on_cluster("traffic", Shape { replicas: 2, ..ONE }, DEFAULT_VERSION, async |cluster, topology| {
+async fn clients_find_the_servers_that_are_in_traffic() {
+    on_cluster("traffic", Shape { replicas: 2, ..ONE }, DEFAULT_VERSION, async |_, topology| {
         let (inside, node) = (find(&topology, "s1r1"), find(&topology, "s1r2"));
-        let reachable = || async { sh(&inside, "getent ahostsv4 clickhouse | cut -d' ' -f1 | sort -u").await };
-        let both = reachable().await;
-        assert_eq!(both.lines().count(), 2, "{both}");
-        let addresses = "{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{$net.IPAddress}}\n{{end}}";
-        let addresses = docker(&["inspect", "--format", addresses, node.id.as_str()]);
-        let address = addresses.lines().find_map(|l| l.strip_prefix(&format!("{} ", cluster.traffic_network())));
-        let address = address.unwrap().to_owned();
-        let query = |rows: u32| {
-            let ask = format!("SELECT count(sleepEachRow(1)) FROM numbers({rows}) SETTINGS max_block_size = 1");
-            let (inside, script) = (inside.clone(), format!("curl -sS --fail -d '{ask}' http://{address}:8123/"));
-            tokio::spawn(async move { Docker.run(&inside, &Script::new("query", script)).await.unwrap() })
-        };
-        let is_running = async || {
-            let count = "SELECT count() FROM system.processes WHERE query LIKE 'SELECT count(sleepEachRow(1))%'";
-            eventually(&node, count, "1").await;
-        };
-
-        let long = query(20);
-        is_running().await;
-        let detach = tokio::spawn({
-            let id = node.id.clone();
-            async move { Docker.detach_traffic(&id, Duration::MAX).await }
-        });
-        let new_client = Script::new("new client", format!("curl -sS -m 5 http://{address}:8123/ping"));
-        while Docker.run(&inside, &new_client).await.unwrap().status != 7 {}
-        assert!(!detach.is_finished(), "refused while the node drains");
-        detach.await.unwrap().unwrap();
-        assert_eq!(long.await.unwrap().stdout, "20\n");
-        assert!(!reachable().await.contains(&address));
-        assert_eq!(traffic(&node).await, Traffic::Out);
-        Docker.attach_traffic(&node.id, MINUTE).await.unwrap();
-        assert_eq!((reachable().await, traffic(&node).await), (both, Traffic::Serving));
-
-        let long = query(60);
-        is_running().await;
-        contract::cloud::a_node_whose_clients_stay_is_draining(&Docker, &node).await;
-        long.abort();
-        sql(&node, "KILL QUERY WHERE query LIKE 'SELECT count(sleepEachRow(1))%' SYNC").await;
+        let reachable =
+            async || sh(&inside, "getent ahostsv4 clickhouse | cut -d' ' -f1 | sort -u").await.lines().count();
+        assert_eq!((reachable().await, traffic(&node).await), (2, Traffic::Serving));
+        Docker.detach_traffic(&node.id, MINUTE).await.unwrap();
+        assert_eq!((reachable().await, traffic(&node).await), (1, Traffic::Out));
 
         // A server that does not answer is not let in.
-        Docker.detach_traffic(&node.id, MINUTE).await.unwrap();
         sh(&node, "systemctl stop clickhouse-server").await;
         let early = Docker.attach_traffic(&node.id, Duration::from_secs(2)).await;
         assert!(matches!(early, Err(Error::Timeout { .. })), "{early:?}");
-        assert!(!reachable().await.contains(&address));
+        assert_eq!((reachable().await, traffic(&node).await), (1, Traffic::Out));
+        sh(&node, "systemctl start clickhouse-server").await;
+        Docker.attach_traffic(&node.id, MINUTE).await.unwrap();
+        assert_eq!((reachable().await, traffic(&node).await), (2, Traffic::Serving));
+
+        // One that stops answering later stays in.
+        sh(&node, "systemctl stop clickhouse-server").await;
+        assert!(matches!(traffic(&node).await, Traffic::Registered(why) if why.contains("8123")));
+        assert_eq!(reachable().await, 2);
     })
     .await;
 }

@@ -385,6 +385,12 @@ impl Backend for FakeBackend {
         }
         self.answer(target, ("make", files, wish), self.made.as_ref()).await
     }
+    async fn local_up(&self, target: &Target, wanted: local::Wanted) -> Result<()> {
+        self.answer(target, ("local up", wanted), Some(&())).await
+    }
+    async fn local_down(&self, target: &Target) -> Result<()> {
+        self.answer(target, "local down", Some(&())).await
+    }
     async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>> {
         self.answer(target, "local status", self.local.as_ref()).await
     }

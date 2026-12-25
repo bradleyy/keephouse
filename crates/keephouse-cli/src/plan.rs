@@ -236,17 +236,6 @@ pub fn title(change: &Change) -> String {
         Change::RepairHosts(files) => {
             format!("bring hosts up to date with the migrations in {}", files.dir.display())
         }
-        Change::LocalUp(wanted) => {
-            let given = [
-                wanted.shards.map(|n| format!(" --shards {n}")),
-                wanted.replicas.map(|n| format!(" --replicas {n}")),
-                wanted.keepers.map(|n| format!(" --keepers {n}")),
-                wanted.version.as_ref().map(|v| format!(" --version {v}")),
-            ];
-            let given: String = given.into_iter().flatten().collect();
-            format!("start it in Docker{}{given}", if given.is_empty() { "" } else { " with" })
-        }
-        Change::LocalDown => "destroy it and its data in Docker".into(),
     }
 }
 

@@ -233,11 +233,11 @@ async fn a_replacement_that_is_killed_again_and_again_keeps_the_disk_and_the_nam
     for version in ["26.3.84.3", "26.8.74.6", "26.12.5.12"] {
         let cluster = LocalCluster::new("operations").unwrap().with_prefix("kh-test-ops-").unwrap();
         cluster.down().await.unwrap();
-        let up = cluster.up(SHAPE, version).await.unwrap();
+        let topology = cluster.up(SHAPE, version).await.unwrap();
         // A task of its own, so that the cluster goes also when it fails.
         let work = {
             let cluster = cluster.clone();
-            async move { replace(&cluster, &up.topology).await }
+            async move { replace(&cluster, &topology).await }
         };
         let result = LocalSet::new().run_until(async { tokio::task::spawn_local(work).await }).await;
         cluster.down().await.unwrap();
@@ -297,12 +297,12 @@ async fn after_an_upgrade_a_new_node_runs_what_its_peers_run() {
     let (old, new) = ("26.3.84.3", "26.8.74.6");
     let cluster = LocalCluster::new("upgraded").unwrap().with_prefix("kh-test-ops-").unwrap();
     cluster.down().await.unwrap();
-    let up = cluster.up(SHAPE, old).await.unwrap();
+    let topology = cluster.up(SHAPE, old).await.unwrap();
     // A task of its own, so that the cluster goes also when it fails.
     let work = {
         let cluster = cluster.clone();
         async move {
-            let before = find(&up.topology, "s1r1");
+            let before = find(&topology, "s1r1");
             let table = format!(
                 "CREATE TABLE t ON CLUSTER {CLICKHOUSE_CLUSTER} (id UInt64)
                  ENGINE = ReplicatedMergeTree('/t/{{shard}}', '{{replica}}') ORDER BY id"

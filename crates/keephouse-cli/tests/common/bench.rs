@@ -7,7 +7,6 @@
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use keephouse_cli::local::Local;
 use keephouse_cli::operations::Operations;
 use keephouse_core::exec::{NodeExec, Script};
 use keephouse_core::{ExitCode, Node, NodeState};
@@ -69,7 +68,7 @@ impl Bench {
     }
 
     pub async fn end(self) {
-        local(self.name, &format!("down --confirm {}", self.name)).await;
+        local(self.name, "down --yes").await;
         assert!(self.cluster.status().await.unwrap().is_empty());
     }
 
@@ -168,8 +167,8 @@ impl Bench {
 
 /// `kh local`, which must succeed.
 async fn local(name: &str, line: &str) -> String {
-    let backend = Operations { local: Local { prefix: Some(prefix()) }, ..Operations::default() };
-    let line = format!("local {line} --cluster {name} --yes");
+    let backend = Operations { prefix: Some(prefix()), ..Operations::default() };
+    let line = format!("local {line} --cluster {name}");
     let ran = Kh { patience: Duration::from_secs(1800), ..Kh::new(&backend) }.run(&line).await;
     println!("$ kh {line}\n{}{}", ran.out, ran.err);
     assert_eq!(ran.code, ExitCode::Ok);

@@ -26,9 +26,10 @@ prod: Migrate { files: Migrations { dir: "migrations", database: None, wait: Non
 prod: RepairHosts(Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
 prod: ("compare", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
 prod: ("compare", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
-local: LocalUp(Wanted { keepers: None, shards: None, replicas: None, version: None })
-local: LocalUp(Wanted { keepers: Some(3), shards: Some(2), replicas: Some(3), version: Some("26.3") })
-prod: LocalDown
+local: ("local up", Wanted { keepers: None, shards: None, replicas: None, version: None })
+local: ("local up", Wanted { keepers: Some(3), shards: Some(2), replicas: Some(3), version: Some("26.3") })
+prod: "local status"
+prod: "local down"
 prod: ("settle", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Verdict { migration: "0002_x", step: Some(3), ruling: Done })
 prod: ("settle", Migrations { dir: "migrations", database: Some("shop"), wait: None, leave_behind: [] }, Verdict { migration: "0002_x", step: None, ruling: NotRun })
 prod: "status"

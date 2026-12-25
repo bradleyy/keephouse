@@ -57,8 +57,7 @@ const OVERHEAD: Duration = Duration::from_secs(30);
 impl NodeExec for Docker {
     /// Giving up on this call does not stop the script; its own time limit does.
     async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
-        let options = if script.own_network { AS_MACHINE_OWNER } else { &[] };
-        run_script_with(options, &node.id, &node.name, script).await
+        run_script(&node.id, &node.name, script).await
     }
 
     async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
@@ -90,15 +89,7 @@ fn not_sent(node: &str, what: &str, why: &str) -> Error {
     Error::NotSent { node: node.to_owned(), message: format!("`{what}`: {why}") }
 }
 
-/// For scripts that change the node's network, or say that they need one of their own. Whoever owns a machine's
-/// surroundings can do that. The other scripts of [`NodeExec::run`] cannot.
-pub(crate) const AS_MACHINE_OWNER: &[&str] = &["--privileged"];
-
 pub(crate) async fn run_script(id: &NodeId, name: &str, script: &Script) -> Result<Output> {
-    run_script_with(&[], id, name, script).await
-}
-
-pub(crate) async fn run_script_with(options: &[&str], id: &NodeId, name: &str, script: &Script) -> Result<Output> {
     let not_sent = |why: &str| not_sent(name, &script.label, why);
     let id = full_id(id).map_err(|error| not_sent(&error.to_string()))?;
     // `timeout 0` would mean no limit at all.
@@ -108,7 +99,9 @@ pub(crate) async fn run_script_with(options: &[&str], id: &NodeId, name: &str, s
     let run_it =
         format!("mark=$3\nunsent() {{ printf '\\n%s %s\\n' \"$mark\" \"{UNSENT}$1\"; exit; }}\n{IS_UP}\n{RUN}");
     let shell = ["/usr/bin/env", "-i", PATH, "/bin/bash", "-c", &run_it, "kh"];
-    let rights: &[&str] = if options == AS_MACHINE_OWNER { &[] } else { &WITHOUT_MOUNTS[..] };
+    // Only a container with all rights can make a network of its own.
+    let (options, rights): (&[&str], &[&str]) =
+        if script.own_network { (&["--privileged"], &[]) } else { (&[], &WITHOUT_MOUNTS) };
     let command = [&["-i", "--user", "root", id], rights, &shell[..], &[&seconds, &length, &mark]].concat();
     let args = [&["exec"], options, &command].concat();
     let timed_out = || Error::Timeout { what: format!("`{}` on {name}", script.label), after: script.timeout };

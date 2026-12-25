@@ -15,8 +15,7 @@
 //! - A Keeper session ends 6 seconds after its server died, and on EC2 after up to 30. A wait that is long enough here
 //!   may be too short there.
 //! - The load balancer is a second network. It looks only when a server joins, and one that stops answering later gets
-//!   clients all the same.
-//! - A detach that was cut short is finished when somebody calls `traffic` or `up`.
+//!   clients all the same. A server that leaves loses its connections at once.
 //! - `docker volume prune --all` leaves the data alone, but forgets which disks there are and which machines are gone.
 //!   No disk can move after that.
 //! - There are no zones, and no protection against stopping or terminating.
@@ -44,5 +43,5 @@ mod traffic;
 mod user_data;
 
 pub use cloud::Docker;
-pub use local::{DEFAULT_VERSION, Health, LocalCluster, LocalNode, Shape, Up, Wanted};
+pub use local::{DEFAULT_VERSION, Health, LocalCluster, LocalNode, Shape, Wanted};
 pub use user_data::{CLICKHOUSE_CLUSTER, user_data};

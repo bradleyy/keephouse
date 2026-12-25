@@ -94,8 +94,6 @@ pub enum Change {
     },
     /// Bring hosts up to date that missed a migration.
     RepairHosts(Migrations),
-    LocalUp(local::Wanted),
-    LocalDown,
 }
 
 /// Where backups are. Their region is in the configuration.
@@ -241,6 +239,10 @@ pub trait Backend: Send + Sync {
 
     /// Draft the migration that is missing, and write it unless `wish.check` is set. The folder may be missing.
     async fn make_migration(&self, target: &Target, files: &Migrations, wish: &Wish) -> Result<Made>;
+
+    async fn local_up(&self, target: &Target, wanted: local::Wanted) -> Result<()>;
+
+    async fn local_down(&self, target: &Target) -> Result<()>;
 
     async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>>;
 }

@@ -323,12 +323,12 @@ pub(crate) async fn is_up(id: &str) -> Result<bool> {
     Ok(run(&["exec", id, "test", "-e", "/run/kh-local/up"], None, USUAL).await?.ok)
 }
 
-/// Destroy the machine `id`, which is `container`, and the disk that dies with it. `any_disk` also takes one
-/// that would outlive it. Callers have checked that they may go.
-pub(crate) async fn destroy(id: &NodeId, container: &Container, seen: &Seen, any_disk: bool) -> Result<()> {
+/// Destroy the machine `id`, which is `container`, and the disk that dies with it. Callers have checked that
+/// they may go.
+pub(crate) async fn destroy(id: &NodeId, container: &Container, seen: &Seen) -> Result<()> {
     let slot = container.slot()?;
     remove(&["rm", "--force"], &[id.as_str()]).await?;
-    let in_slot = seen.slot.as_ref().filter(|slot| any_disk || !slot.keep).and_then(|slot| slot.disk.as_deref());
+    let in_slot = seen.slot.as_ref().filter(|slot| !slot.keep).and_then(|slot| slot.disk.as_deref());
     disk::discard(container.base(), &container.image, slot, in_slot).await
 }
 

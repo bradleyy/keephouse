@@ -44,7 +44,7 @@ pub(crate) async fn run(args: &[&str], stdin: Option<&[u8]>, limit: Duration) ->
 }
 
 /// Start `docker`. It ends when the returned value is dropped.
-pub(crate) fn spawn(args: &[&str], stdin: Stdio) -> Result<Child> {
+fn spawn(args: &[&str], stdin: Stdio) -> Result<Child> {
     Command::new("docker")
         .args(args)
         .env("DOCKER_CLI_HINTS", "false")

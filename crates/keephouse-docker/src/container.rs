@@ -30,9 +30,7 @@ pub(crate) const TAGS: &str = "keephouse.local/tags";
 pub(crate) const SHAPE: &str = "keephouse.local/shape";
 /// The host names that should lead to the node, with spaces between them. Kept with the tags.
 pub(crate) const NAMES: &str = "keephouse.local/names";
-/// The node is on its way out of client traffic: it turns new clients away. Empty when that is over.
-pub(crate) const DRAINING: &str = "keephouse.local/draining";
-/// `up` has let clients in to the server. It does that once, and then leaves the traffic to others.
+/// On every node that `up` has made, once the whole cluster works.
 pub(crate) const OPENED: &str = "keephouse.local/opened";
 /// When the machine had started that was then switched off on purpose. One that went down with the computer
 /// has another start since, or no note.
@@ -126,10 +124,6 @@ impl Seen {
         self.tags.get(NAMES).map_or("", String::as_str).split_whitespace().map(str::to_owned).collect()
     }
 
-    pub fn is_draining(&self) -> bool {
-        self.tags.get(DRAINING).is_some_and(|note| !note.is_empty())
-    }
-
     /// An operation has begun with the node and not ended.
     pub fn in_operation(&self) -> bool {
         self.tags.get(tags::OP_ID).is_some_and(|id| !id.is_empty())
@@ -178,9 +172,8 @@ impl Container {
         self.network_settings.networks.get(self.base())
     }
 
-    /// Where clients reach it. `None` when it is out of traffic, and empty while it does not run.
-    pub fn traffic_address(&self) -> Option<&str> {
-        Some(&self.network_settings.networks.get(&traffic_network(self.base()))?.address)
+    pub fn in_traffic(&self) -> bool {
+        self.network_settings.networks.contains_key(&traffic_network(self.base()))
     }
 
     /// The port on this computer that leads to `port` in the container.
@@ -578,7 +571,7 @@ mod tests {
 
     #[test]
     fn own_notes_are_no_tags_of_the_node() {
-        let own = [(OPENED, "yes"), (DRAINING, "yes"), (NAMES, "h x"), (SWITCHED_OFF, "2026-01-02T00:00:00Z")];
+        let own = [(OPENED, "yes"), (NAMES, "h x"), (SWITCHED_OFF, "2026-01-02T00:00:00Z")];
         let node = container("running").node(&Seen { tags: server(&own), ..Seen::default() }).unwrap();
         assert!(node.tags.keys().all(|key| !key.starts_with(RESERVED)), "{node:#?}");
         assert_eq!(node.tags.len(), server(&[]).len() + 1, "{node:#?}");

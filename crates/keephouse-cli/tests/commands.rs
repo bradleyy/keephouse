@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::{Does, FakeBackend, gap, node, planned, plans};
 use harness::{Kh, NobodyThere, SCREEN, Silent, Stream, keyboard};
 use keephouse_cli::backend::migrate::{Remedy, Undo};
-use keephouse_cli::backend::{Details, Made};
+use keephouse_cli::backend::{Details, Made, local};
 use keephouse_cli::terminal::Look;
 use keephouse_core::lease::lock_path;
 use keephouse_core::plan::Danger;
@@ -167,7 +167,7 @@ async fn without_a_terminal_or_flags_kh_refuses_and_says_which_flags() {
 }
 
 /// Every command that changes something.
-const CHANGES: [&str; 17] = [
+const CHANGES: [&str; 15] = [
     "node replace a",
     "node add --shard 1",
     "node remove a",
@@ -183,8 +183,6 @@ const CHANGES: [&str; 17] = [
     "migrate apply",
     "migrate down a",
     "migrate repair",
-    "local up",
-    "local down",
 ];
 
 #[tokio::test]
@@ -195,7 +193,6 @@ async fn no_command_destroys_anything_without_the_right_name() {
                 _ if on_a_node => "ch-1-2",
                 // The provider has forgotten its machine, so only the operator knows the name.
                 "node remove a" => "a",
-                "local up" | "local down" => "local",
                 _ => "prod",
             };
             for (flags, code) in [
@@ -769,7 +766,8 @@ async fn a_lock_that_stays_behind_is_said() {
 
 #[tokio::test]
 async fn each_command_reaches_the_backend_with_its_values() {
-    let backend = FakeBackend { comparison: Some(common::comparison(vec![])), ..FakeBackend::default() };
+    let backend =
+        FakeBackend { comparison: Some(common::comparison(vec![])), local: Some(vec![]), ..FakeBackend::default() };
     for line in [
         "node replace a --accept-unknown-parts",
         "node remove a --accept-unreplicated-loss",
@@ -796,14 +794,14 @@ async fn each_command_reaches_the_backend_with_its_values() {
         "migrate repair --plan",
         "local up",
         "local up --shards 2 --replicas 3 --keepers 3 --version 26.3",
-        "local down --cluster prod",
+        "local down --cluster prod --yes",
         "migrate settle 0002_x --step 3 --done",
         "migrate settle 0002_x --not-run --database shop",
     ] {
         let ran = Kh::new(&backend).run(line).await;
         assert_eq!(ran.code, ExitCode::Ok, "{line}: {}", ran.err);
     }
-    // These only read, and nobody prepared an answer.
+    // These only read, and nobody prepared an answer that is good news.
     for line in [
         "status",
         "doctor",
@@ -967,12 +965,39 @@ async fn the_database_of_migrations_comes_from_the_config() {
 
 #[tokio::test]
 async fn local_up_says_how_to_use_the_cluster() {
-    let backend = FakeBackend::default().step("up", "Start 3 containers", Danger::Reversible, Does::Works);
-    let ran = Kh { look: SCREEN, ..Kh::new(&backend) }.run("local up --yes").await;
+    let backend = FakeBackend::default();
+    let ran = Kh { look: SCREEN, ..Kh::new(&backend) }.run("local up").await;
     assert_eq!(ran.code, ExitCode::Ok);
     insta::assert_snapshot!(ran.out);
-    let ran = Kh::new(&backend).run("local up --plan").await;
-    assert!(!ran.out.contains("[clusters.local]"), "there is no such cluster yet: {}", ran.out);
-    let ran = Kh::new(&backend).run("local up --plan --shards 2 --version 26.3").await;
-    assert!(ran.out.starts_with("Plan for cluster local: start it in Docker with --shards 2 --version 26.3\n"));
+}
+
+#[tokio::test]
+async fn a_local_cluster_goes_only_after_a_yes() {
+    let local = |name| local::LocalNode {
+        node: node(name, "1"),
+        health: local::Health::Healthy,
+        http_port: None,
+        native_port: None,
+    };
+    let destroyed = r#"{"destroyed":["ch-1-1","ch-1-2"]}"#;
+    for (flags, typed, code, words) in [
+        ("", None, ExitCode::Refused, "then pass --yes"),
+        ("--json", None, ExitCode::Refused, "then pass --yes"),
+        ("", Some("no\n"), ExitCode::Refused, "you did not say yes"),
+        ("--yes --plan", None, ExitCode::Refused, "`kh local down` has no plan to show"),
+        ("", Some("yes\n"), ExitCode::Ok, "with all its data: ch-1-1, ch-1-2."),
+        ("--yes", None, ExitCode::Ok, "with all its data: ch-1-1, ch-1-2."),
+        ("--yes --json", None, ExitCode::Ok, destroyed),
+    ] {
+        let backend = FakeBackend { local: Some(vec![local("ch-1-1"), local("ch-1-2")]), ..FakeBackend::default() };
+        let kh = Kh::new(&backend);
+        let ran = if let Some(typed) = typed { kh.typing(typed) } else { kh }.run(&format!("local down {flags}")).await;
+        assert_eq!(ran.code, code, "{flags} {typed:?}: {}", ran.err);
+        let said = (ran.out + &ran.err).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(words), "{flags} {typed:?}: {said}");
+        let gone = backend.asked.lock().unwrap().iter().any(|asked| asked.contains("local down"));
+        assert_eq!(gone, code == ExitCode::Ok, "{flags} {typed:?}");
+    }
+    let ran = Kh::new(&FakeBackend::default()).run("local up --plan").await;
+    assert_eq!(ran.code, ExitCode::Refused);
 }

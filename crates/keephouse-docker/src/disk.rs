@@ -127,15 +127,8 @@ pub(crate) async fn discard(base: &str, image: &str, slot: &str, disk: Option<&s
     }
 }
 
-/// Run a script next to the slots, in a container of its own.
+/// Run a script in a container of its own that has the volume with the slots at `/slots`.
 async fn in_slots(base: &str, image: &str, script: &str, args: &[&str], stdin: &str) -> Result<String> {
-    let all = beside_slots(base, image, script, args);
-    let done = run(&all.iter().map(String::as_str).collect::<Vec<_>>(), Some(stdin.as_bytes()), USUAL).await?;
-    if done.ok { Ok(String::from_utf8_lossy(&done.stdout).trim().into()) } else { Err(failure(&["run"], done.stderr)) }
-}
-
-/// The arguments of `docker` for that. The volume is at `/slots`.
-pub(crate) fn beside_slots(base: &str, image: &str, script: &str, args: &[&str]) -> Vec<String> {
     let name = format!("{base}-slot-{}", Uuid::new_v4().simple());
     let label = format!("{HELPER}={base}");
     // The label is for `down`: when the cluster goes at this moment, Docker makes the volume once more. Kiri takes the
@@ -150,7 +143,8 @@ pub(crate) fn beside_slots(base: &str, image: &str, script: &str, args: &[&str])
     all.extend(["--user", "root", "--entrypoint", "/bin/bash"]);
     all.extend([image, "-c", script, "kh"]);
     all.extend(args);
-    all.into_iter().map(str::to_owned).collect()
+    let done = run(&all, Some(stdin.as_bytes()), USUAL).await?;
+    if done.ok { Ok(String::from_utf8_lossy(&done.stdout).trim().into()) } else { Err(failure(&["run"], done.stderr)) }
 }
 
 enum SlotChange<'a> {
@@ -251,7 +245,7 @@ pub(crate) async fn attach(id: &NodeId, disk: &str) -> Result<()> {
     let (base, name) = (container.base(), &container.config.hostname);
     check_disk(base, disk).await?;
     let nodes = neighbours(base).await?;
-    let mut others = nodes.iter().filter(|(node, _)| node.id != container.id);
+    let others = nodes.iter().filter(|(node, _)| node.id != container.id);
     if let Some((holder, _)) = others.clone().find(|(node, seen)| node.uses(seen, disk)) {
         return Err(in_use(disk, &holder.config.hostname));
     }
@@ -268,7 +262,7 @@ pub(crate) async fn attach(id: &NodeId, disk: &str) -> Result<()> {
         }
         Some(Slot { disk: Some(_), keep: true }) => {}
         _ => {
-            let others = others.by_ref().map(|(node, _)| node.slot()).collect::<Result<Vec<_>>>()?;
+            let others = others.map(|(node, _)| node.slot()).collect::<Result<Vec<_>>>()?;
             change_slot(&container, &SlotChange::Moved(disk, &others)).await?;
         }
     }

@@ -89,12 +89,9 @@ impl Cloud for Docker {
         traffic::state(id).await
     }
 
-    /// From now on the node turns new clients away, and they go to the next address of the name. The
-    /// connections that are open may finish. `Timeout` means that some did not in time: they were cut off, and
-    /// the node is out of traffic. After any other error nobody knows whether clients are left, and the node may be on
-    /// its way out: it goes when somebody asks for its state and it has none any more. Calling this again waits for that.
-    async fn detach_traffic(&self, id: &NodeId, timeout: Duration) -> Result<()> {
-        traffic::detach(id, timeout).await
+    /// This waits for nobody: open connections are cut off.
+    async fn detach_traffic(&self, id: &NodeId, _timeout: Duration) -> Result<()> {
+        traffic::detach(id).await
     }
 
     /// Waits until ClickHouse answers, as a target group does, and only then lets clients in.
@@ -152,10 +149,10 @@ impl Cloud for Docker {
             )
             .into());
         }
-        notes::write(&container, &seen, notes::End::Removed).await?;
+        notes::write(&container, &seen).await?;
         // Nothing but the destruction itself may come after this line.
         let id = permit.redeem()?;
-        machine::destroy(&id, &container, &seen, false).await
+        machine::destroy(&id, &container, &seen).await
     }
 }
 

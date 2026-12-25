@@ -1,6 +1,5 @@
 //! A whole cluster on this computer.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -15,13 +14,13 @@ use tokio::time::Instant;
 use crate::cloud::{Docker, members};
 use crate::command::{POLL, USUAL, docker, failure, remove, run};
 use crate::container::{
-    BASE, Container, HELPER, HostConfig, OPENED, SHAPE, Seen, TOKEN, Tags, change_tags, exists_for, is_gone, list, one,
+    BASE, Container, HELPER, HostConfig, OPENED, SHAPE, Seen, Tags, change_tags, exists_for, is_gone, list,
     traffic_network,
 };
 use crate::exec::run_script;
-use crate::machine::{NewContainer, destroy, digest, make, neighbours, start, waits_for_start};
+use crate::machine::{NewContainer, digest, make, neighbours, start, waits_for_start};
 use crate::user_data::CLICKHOUSE_CLUSTER;
-use crate::{disk, engine, image, names, notes, traffic, user_data};
+use crate::{disk, engine, image, names, traffic, user_data};
 
 /// The ClickHouse version a local cluster runs unless told otherwise.
 pub const DEFAULT_VERSION: &str = "26.8.74.6";
@@ -76,15 +75,6 @@ pub struct Wanted {
     /// In each shard.
     pub replicas: Option<u32>,
     pub version: Option<String>,
-}
-
-/// What [`LocalCluster::up`] leaves behind.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Up {
-    pub topology: Topology,
-    /// The servers that `up` made and does not let clients in to yet, by name, each with the reason. The next `up`
-    /// looks again.
-    pub kept_out: BTreeMap<String, String>,
 }
 
 /// A cluster of containers on this computer. The object holds only names; Docker holds the state.
@@ -172,57 +162,65 @@ impl LocalCluster {
         traffic_network(&self.network())
     }
 
-    /// Start the cluster, or what is stopped or missing of it, and wait until it works.
+    /// Make the cluster, or start what is stopped of one that is there, and wait until it works.
     ///
-    /// What operations did stays done. Once one has added or removed a node, nothing is missing any more, and a
-    /// machine that was switched off with [`Cloud::stop`] stays off. A server is put into client traffic once, and only
-    /// when it has every table that the others have: see [`Up::kept_out`]. Nodes in the middle of an operation are
-    /// started, but not waited for: they are well only when the operation has been run again.
+    /// It repairs nothing: what is missing stays missing, a server that left client traffic stays out, and a machine
+    /// that was switched off with [`Cloud::stop`] stays off. Nodes in the middle of an operation are started, but not
+    /// waited for: they are well only when the operation has been run again.
     ///
     /// # Errors
-    /// A refusal when the cluster runs with another shape or version, when one with another prefix has this
-    /// name, or when this Docker cannot run nodes.
-    pub async fn up(&self, shape: Shape, version: &str) -> Result<Up> {
+    /// A refusal when the cluster runs with another shape or version, when the run that made it has not come to its
+    /// end, when one with another prefix has this name, or when this Docker cannot run nodes.
+    pub async fn up(&self, shape: Shape, version: &str) -> Result<Topology> {
         if shape.keepers == 0 || shape.shards == 0 || shape.replicas == 0 {
             return Err(Error::Config(format!("a cluster needs at least one of each node, not {shape}")));
         }
         let there = self.containers().await?;
         self.check_same(&there, shape, version)?;
         self.check_name().await?;
-        // A cluster keeps the image it began with. A newer kh has another one for the same version.
-        let image = match there.first() {
-            Some(container) => {
-                engine::check().await?;
-                container.config.image.clone()
-            }
-            None => self.node_image(version).await?,
-        };
-        let base = self.network();
-        self.make_network(&base, &[]).await?;
-        // Without a way out it can never become the route that published ports depend on.
-        self.make_network(&self.traffic_network(), &["--internal"]).await?;
-
-        if !there.is_empty() {
-            try_join_all(there.iter().map(wake)).await?;
+        if there.is_empty() {
+            self.make_nodes(shape, version).await?;
+        } else {
+            engine::check().await?;
+            self.start_nodes().await?;
         }
-        // A change of names may have been interrupted when a node was out of the network.
-        try_join_all(there.iter().map(names::settle)).await?;
-        if !self.is_changed(&there).await? {
-            let all = members_of(shape);
-            let is_there = |member: &&Member| there.iter().any(|c| c.config.labels.get(TOKEN) == Some(&member.token()));
-            let (layout, missing) = (layout_of(&all)?, all.iter().filter(|member| !is_there(member)));
-            try_join_all(missing.map(|member| self.make_node(member, &layout, shape, &image))).await?;
-        }
-        let (busy, nodes): (Vec<_>, Vec<_>) = neighbours(&base)
-            .await?
-            .into_iter()
-            .partition(|(container, seen)| seen.in_operation() || container.switched_off(seen));
+        let nodes = neighbours(&self.network()).await?;
         let deadline = Instant::now() + FORM;
-        try_join_all(nodes.iter().map(|(container, _)| wait_formed(container, deadline))).await?;
-        let kept_out = open(&nodes, &busy).await?;
+        let settled = nodes.iter().filter(|(container, seen)| !seen.in_operation() && !container.switched_off(seen));
+        try_join_all(settled.map(|(container, _)| wait_formed(container, deadline))).await?;
+        if there.is_empty() {
+            open(&nodes).await?;
+        }
         // Another cluster may have taken the name while this one was made.
         self.check_name().await?;
-        Ok(Up { topology: Docker.topology(&self.cluster).await?, kept_out })
+        Docker.topology(&self.cluster).await
+    }
+
+    async fn make_nodes(&self, shape: Shape, version: &str) -> Result<()> {
+        let image = self.node_image(version).await?;
+        self.make_network(&self.network(), &[]).await?;
+        // Without a way out it can never become the route that published ports depend on.
+        self.make_network(&self.traffic_network(), &["--internal"]).await?;
+        let all = members_of(shape);
+        let layout = layout_of(&all)?;
+        try_join_all(all.iter().map(|member| self.make_node(member, &layout, shape, &image))).await.map(drop)
+    }
+
+    /// Start what went down with the computer.
+    async fn start_nodes(&self) -> Result<()> {
+        let nodes = neighbours(&self.network()).await?;
+        if nodes.iter().all(|(container, seen)| made_with(container).is_some() && !seen.tags.contains_key(OPENED)) {
+            let reason = format!("the run that began to make the cluster `{}` has not come to its end", self.cluster);
+            return Err(Refusal::new("local-cluster-unfinished", reason)
+                .with_fix("Wait for it. If it was cut short, remove what it left with `kh local down` and start again")
+                .into());
+        }
+        let off = nodes.iter().filter(|(container, seen)| {
+            (container.stopped() || waits_for_start(container)) && !container.switched_off(seen)
+        });
+        try_join_all(off.map(|(container, _)| start(container))).await?;
+        // A change of names may have been interrupted when a node was out of the network.
+        try_join_all(nodes.iter().map(|(container, _)| names::settle(container))).await.map(drop)
     }
 
     /// The shape and version for [`LocalCluster::up`]. What `wanted` leaves out is what `up` made the cluster
@@ -289,28 +287,8 @@ impl LocalCluster {
         Ok(())
     }
 
-    /// Lose the machine and whatever disk it has, without a permit: the accident that operations have to cope with.
-    ///
-    /// # Errors
-    /// When the node is not part of this cluster.
-    pub async fn kill_with_disk(&self, node: &Node) -> Result<()> {
-        let container = self.member(&node.id).await?;
-        let seen = container.look().await?;
-        notes::write(&container, &seen, notes::End::Lost).await?;
-        destroy(&node.id, &container, &seen, true).await
-    }
-
     async fn containers(&self) -> Result<Vec<Container>> {
         list(&format!("{BASE}={}", self.network())).await
-    }
-
-    async fn member(&self, id: &NodeId) -> Result<Container> {
-        let container = one(id).await?;
-        if container.base() == self.network() {
-            return Ok(container);
-        }
-        let reason = format!("container {id} belongs to {}, not to {}", container.base(), self.network());
-        Err(Refusal::new("wrong-cluster", reason).into())
     }
 
     fn check_same(&self, there: &[Container], shape: Shape, version: &str) -> Result<()> {
@@ -326,18 +304,6 @@ impl LocalCluster {
             }
         }
         Ok(())
-    }
-
-    /// Whether an operation has added or removed nodes since `up` made the cluster.
-    async fn is_changed(&self, there: &[Container]) -> Result<bool> {
-        if there.iter().any(|container| made_with(container).is_none()) {
-            return Ok(true);
-        }
-        // When there is nothing, this is a new cluster, whatever is known of an older one.
-        let Some(began) = there.iter().map(|container| container.created).min() else { return Ok(false) };
-        let notes = notes::read(&format!("{BASE}={}", self.network())).await?;
-        let is_there = |id: &NodeId| there.iter().any(|container| container.id == id.as_str());
-        Ok(notes.iter().any(|note| note.removed_after(began) && !is_there(&note.node.id)))
     }
 
     /// The topology and every permit go by the cluster's name, so nobody else may have it.
@@ -403,84 +369,15 @@ impl LocalCluster {
     }
 }
 
-/// Start a node after the computer was off, or after an `up` that ended too early.
-async fn wake(container: &Container) -> Result<()> {
-    let seen = container.look().await?;
-    if container.switched_off(&seen) {
-        return Ok(());
-    }
-    // Whoever took it out of traffic was cut short. It must not get clients again just because it starts.
-    if seen.is_draining() {
-        traffic::state(&NodeId::new(&container.id)).await?;
-    }
-    if container.stopped() || waits_for_start(container) { start(container).await } else { Ok(()) }
-}
-
-/// Let clients in to each server that `up` has made, once, when it has all tables that there are. Returns the
-/// servers that have to wait, and what for.
-async fn open(nodes: &[(Container, Seen)], busy: &[(Container, Seen)]) -> Result<BTreeMap<String, String>> {
-    let servers = |nodes: &[(Container, Seen)]| {
-        let mut servers = Vec::new();
-        for (container, seen) in nodes {
-            let node = container.node(seen)?;
-            if node.has_role(Role::Server) {
-                servers.push((node, made_with(container).is_some() && !seen.tags.contains_key(OPENED)));
-            }
+/// Let clients in to a new cluster. From then on `up` only starts it.
+async fn open(nodes: &[(Container, Seen)]) -> Result<()> {
+    for (container, seen) in nodes {
+        if container.node(seen)?.has_role(Role::Server) {
+            traffic::attach(&NodeId::new(&container.id), FORM).await?;
         }
-        Ok::<_, Error>(servers)
-    };
-    let (servers, busy) = (servers(nodes)?, servers(busy)?);
-    let new = || servers.iter().chain(&busy).filter(|(_, is_new)| *is_new).map(|(node, _)| node.name.clone());
-    if new().next().is_none() {
-        return Ok(BTreeMap::new());
     }
-    if !busy.is_empty() {
-        let busy: Vec<&str> = busy.iter().map(|(node, _)| node.name.as_str()).collect();
-        let why = format!(
-            "nobody can tell which tables it needs while a server is switched off or an operation is not over: {}",
-            busy.join(", ")
-        );
-        return Ok(new().map(|name| (name, why.clone())).collect());
-    }
-    let tables = try_join_all(servers.iter().map(|(node, _)| tables(node))).await?;
-    let mut kept_out = BTreeMap::new();
-    for ((node, _), own) in servers.iter().zip(&tables).filter(|((_, is_new), _)| *is_new) {
-        if let Some(why) = lacks(own, &tables) {
-            kept_out.insert(node.name.clone(), why);
-            continue;
-        }
-        traffic::attach(&node.id, FORM).await?;
-        change_tags(node.id.as_str(), &Tags::from([(OPENED.into(), "yes".into())])).await?;
-    }
-    Ok(kept_out)
-}
-
-/// What is missing on a server with the tables `own`, when all servers together have `tables`.
-fn lacks(own: &BTreeSet<String>, tables: &[BTreeSet<String>]) -> Option<String> {
-    let name = |table: &String| table.split('\t').take(2).collect::<Vec<_>>().join(".");
-    let missing: BTreeSet<String> = tables.iter().flatten().filter(|table| !own.contains(*table)).map(name).collect();
-    let few: Vec<&str> = missing.iter().take(5).map(String::as_str).collect();
-    let more =
-        if missing.len() > few.len() { format!(" and {} more", missing.len() - few.len()) } else { String::new() };
-    (!missing.is_empty()).then(|| {
-        format!(
-            "another server has tables that this one lacks, or has with another UUID: {}{more}. Create them here with the \
-             same UUID, or drop them where nobody needs them",
-            few.join(", ")
-        )
-    })
-}
-
-/// The tables on a server, by name and id: under the same name it may have another one than its peers.
-async fn tables(node: &Node) -> Result<BTreeSet<String>> {
-    let query = "SELECT database, name, uuid FROM system.tables
-WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') AND NOT is_temporary";
-    let ask = format!("curl -sS --fail -m 30 --data-binary @- http://127.0.0.1:8123/ <<'SQL'\n{query}\nSQL");
-    let output = run_script(&node.id, &node.name, &Script::new("list the tables", ask)).await?;
-    if output.success() {
-        return Ok(output.stdout.lines().map(str::to_owned).collect());
-    }
-    Err(Error::Exec { node: node.name.clone(), status: output.status.to_string(), stderr: output.stderr })
+    let opened = Tags::from([(OPENED.into(), "yes".into())]);
+    try_join_all(nodes.iter().map(|(container, _)| change_tags(&container.id, &opened))).await.map(drop)
 }
 
 /// `None` for a node that was launched later.
@@ -627,18 +524,6 @@ mod tests {
         assert_eq!(names(Shape::default()), ["k1", "s1r1", "s1r2"]);
         assert_eq!(names(LARGE), ["k1", "k2", "k3", "s1r1", "s1r2", "s2r1", "s2r2"]);
         assert_eq!(Shape::from_label(&LARGE.to_label()), Some(LARGE));
-    }
-
-    #[test]
-    fn a_server_lacks_what_any_other_has() {
-        let tables = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<BTreeSet<_>>();
-        let all = [tables(&["d\tt\t1", "d\tu\t2"]), tables(&["d\tt\t9", "d\tu\t2"]), tables(&[])];
-        assert_eq!(lacks(&tables(&["d\tt\t1", "d\tu\t2", "d\tt\t9"]), &all), None);
-        let why = |own: &BTreeSet<String>| lacks(own, &all).unwrap();
-        assert!(why(&all[0]).contains("UUID: d.t. "), "the other one has another `t`: {}", why(&all[0]));
-        assert!(why(&all[2]).contains("UUID: d.t, d.u. "), "{}", why(&all[2]));
-        let many = [(0..7).map(|n| format!("d\tt{n}\t{n}")).collect::<BTreeSet<_>>()];
-        assert!(lacks(&tables(&[]), &many).unwrap().contains("d.t4 and 2 more. "));
     }
 
     #[test]
