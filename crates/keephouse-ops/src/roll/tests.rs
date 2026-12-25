@@ -115,13 +115,9 @@ fn variable(body: &str, name: &str) -> String {
     found.unwrap_or_default().to_owned()
 }
 
-fn survey_of(ask: &Ask, unit: &str) -> String {
+fn survey_of(ask: &Ask) -> String {
     let machine = ask.machine();
     let mut said = String::new();
-    if machine.runs(unit) {
-        let started = if unit == "clickhouse-server" { machine.server_started_at } else { ask.now };
-        said += &format!("age {}\n", (ask.now - started).as_secs());
-    }
     let keeper = if machine.runs("clickhouse-keeper") { "active" } else { "inactive" };
     let binary = match fact(machine, "binary") {
         text if text.is_empty() => machine.clickhouse.version.clone(),
@@ -139,11 +135,6 @@ fn survey_of(ask: &Ask, unit: &str) -> String {
     if machine.files.contains_key(KEEPER_PIN) {
         said += "keeper-pin yes\n";
     }
-    if let Some(file) = machine.files.get(&format!("/run/keephouse/{unit}.goes-on-with")) {
-        let text = String::from_utf8(file.contents.clone()).unwrap();
-        let (run, first) = text.trim().split_once('\n').unwrap();
-        said += &format!("run {run}\ngoes-on-with {first}\n");
-    }
     // More lines, or other values for the ones above. The fact `cut` stops the script before its end.
     said += &fact(machine, "survey");
     if fact(machine, "cut").is_empty() { said + "\nend\n" } else { said }
@@ -157,7 +148,7 @@ fn learn(sim: SimCluster) -> SimCluster {
         }
     });
     for unit in ["clickhouse-server", "clickhouse-keeper"] {
-        sim.on_script(&format!("unit={unit}\n{}", include_str!("survey.sh")), move |ask, _| says(survey_of(ask, unit)));
+        sim.on_script(&format!("unit={unit}\n{}", include_str!("survey.sh")), move |ask, _| says(survey_of(ask)));
     }
     sim.on_script("packages: ...", |ask, script| {
         watch(ask);

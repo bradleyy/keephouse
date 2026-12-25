@@ -55,7 +55,6 @@ mod tables;
 #[cfg(test)]
 mod tests;
 mod trial;
-mod unfinished;
 mod upgrade;
 pub(crate) mod views;
 
@@ -75,7 +74,6 @@ use self::permit::permit;
 use self::survey::{Survey, survey};
 use self::tables::HasTables;
 use self::trial::{PinFile, Trial};
-use self::unfinished::{NoteFirst, progress};
 pub use self::upgrade::{finish_upgrade, resolve, upgrade};
 use self::views::PauseViews;
 use crate::begin::OperationId;
@@ -388,8 +386,7 @@ fn keeper_turn(operation: &OperationId, node: &Node, turn: Turn) -> Vec<Box<dyn 
 
 /// Plan the restart of one node or of all, one at a time.
 ///
-/// A run that stopped half way is continued for a day, also when it left no mark: nodes that it has
-/// restarted are left alone, unless their configuration has changed since.
+/// The nodes that this operation has restarted already are left alone.
 ///
 /// # Errors
 /// [`Error::Refused`] when a restart would lose rows, cut off a shard or start another version, and
@@ -409,8 +406,8 @@ pub async fn restart(cx: &OpCx, operation: &OperationId, request: &Restart) -> R
     refusals.extend(machines_off(&topology, operation));
     refusals.extend(surveys.iter().flat_map(|s| s.refusals(service, operation)));
     refusals.extend(surveys.iter().filter_map(|s| refuse_other_start(s, service)));
-    let progress = progress(&surveys, operation);
-    let (done, left): (Vec<_>, Vec<_>) = surveys.iter().partition(|s| progress.done.contains(&&s.node));
+    let is_done = |s: &Survey| s.stopped_by().as_ref() == Some(operation) && !operation.owns(&s.node);
+    let (done, left): (Vec<_>, Vec<_>) = surveys.iter().partition(|s| is_done(s));
     if service == Service::Server {
         refusals.extend(before_restart(cx, &topology, &left, request.accept_outage).await);
     }
@@ -419,16 +416,6 @@ pub async fn restart(cx: &OpCx, operation: &OperationId, request: &Restart) -> R
     let mut will_not: Vec<_> = permit.will_not.into_iter().collect();
     will_not.extend(left_alone(service));
     let mut steps = Vec::new();
-    let turn = |s: &Survey| {
-        let target = &Target::of(&s.node);
-        let note = NoteFirst::new(target, service, operation, &progress.first);
-        let note = (progress.first != *operation).then(|| BeforeStop::check(target, service, operation, note));
-        let turn = match service {
-            Service::Server => server_turn(operation, &topology, &s.node, Turn::default()),
-            Service::Keeper => keeper_turn(operation, &s.node, Turn::default()),
-        };
-        note.into_iter().chain(turn)
-    };
     if service == Service::Server {
         let left = in_order(permit.left, operation);
         for survey in &left {
@@ -438,26 +425,18 @@ pub async fn restart(cx: &OpCx, operation: &OperationId, request: &Restart) -> R
                 steps.push(BeforeStop::check(&Target::of(&survey.node), service, operation, trial));
             }
         }
-        steps.extend(left.iter().flat_map(|s| turn(s)));
+        steps.extend(left.iter().flat_map(|s| server_turn(operation, &topology, &s.node, Turn::default())));
         will_not.extend(views::told(cx, &left, left.iter().filter_map(|s| s.binary()).min()).await);
         will_not.extend(cut_off(&topology, &surveys));
     } else {
         let left = leader_last(cx, &topology, permit.left, operation).await?;
-        steps.extend(left.iter().flat_map(|s| turn(s)));
+        steps.extend(left.iter().flat_map(|s| keeper_turn(operation, &s.node, Turn::default())));
     }
     steps.extend(permit.rest);
 
     will_not.extend(done.iter().map(|s| {
         let name = &s.node.name;
-        // This very run has stopped it, and stops no service twice.
-        let again = if s.fact("changed").is_some() {
-            ". Its configuration has changed since: restart it afterwards"
-        } else {
-            ""
-        };
-        format!(
-            "Restart {name} again. An earlier run of this command did that, and stopped before it was through{again}"
-        )
+        format!("Restart {name} again. This command did that before it was cut off. Any later change needs a new one")
     }));
     will_not.extend(pin_left(&surveys));
     Ok(Plan { operation: operation.to_string(), steps, will_not })

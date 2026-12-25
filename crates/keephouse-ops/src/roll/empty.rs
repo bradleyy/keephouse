@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use keephouse_core::exec::Script;
 use keephouse_core::plan::{Danger, OpCx, Step, StepState};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Node, NodeState, Refusal, Result};
 use tokio::time::{Instant, sleep};
 
 use super::views::start_paused;
-use super::{MINUTE, SECOND, said};
+use super::{MINUTE, SECOND};
 use crate::begin::OperationId;
 use crate::observe::{Activity, Service, listeners, service_state};
 use crate::steps::{CheckFit, Mark, StopService, Target, halt, reopen, words};
@@ -296,11 +295,6 @@ pub(super) async fn give_back(cx: &OpCx, step: &str, target: &Target, operation:
 pub(super) const NOTE_LABEL: &str = "look which operation was here";
 
 /// Notes are in memory, so they are gone after a reboot.
-pub(super) async fn has_note(cx: &OpCx, node: &Node, path: &str, note: &str) -> Result<bool> {
-    let look = Script::new(NOTE_LABEL, format!("cat {path} 2>/dev/null\nexit 0\n"));
-    Ok(said(cx, node, &look).await?.trim() == note.trim())
-}
-
 pub(super) async fn write_note(cx: &OpCx, node: &Node, path: &str, note: &str) -> Result<()> {
     cx.exec.put_file(node, path, note.as_bytes(), 0o644, "root:root").await
 }

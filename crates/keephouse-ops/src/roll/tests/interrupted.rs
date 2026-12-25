@@ -1,7 +1,5 @@
 //! What a second run does with the traces of the first.
 
-use uuid::{NoContext, Timestamp, Uuid};
-
 use super::*;
 
 /// Kill the command right before this call, and only then break something, so that every later run is
@@ -184,144 +182,25 @@ async fn no_other_server_goes_down_while_the_machine_of_the_first_is_off() {
     }
 }
 
-/// The id of a run that began that many minutes ago.
-fn run_from(minutes_ago: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let began = Timestamp::from_unix(NoContext, now - minutes_ago * 60, 0);
-    format!("restart:servers:{}", Uuid::new_v7(began).simple())
-}
-
-/// Leave the traces of earlier runs: for each server the run that stopped it, the run that this one went
-/// on with, and the minutes since its start.
-fn traces(servers: [(&str, Option<&str>, u64); 4]) -> SimCluster {
-    let sim = shared(NEW);
-    for (node, (run, first, age)) in SERVERS.into_iter().zip(servers) {
-        set(&sim, node, "survey", &format!("age {}", age * 60));
-        sim.with(|state| {
-            let mut write = |name: &str, text: String| {
-                let file = File { contents: text.into(), mode: 0o644, owner: "root:root".into() };
-                state.machine_mut(node).files.insert(format!("/run/keephouse/clickhouse-server.{name}"), file);
-            };
-            write("stopped-by", format!("stopped {run}\nstart 1\n"));
-            if let Some(first) = first {
-                write("goes-on-with", format!("{run}\n{first}\n"));
-            }
-        });
-    }
-    sim
-}
-
+/// The lock keeps the id of a run that was killed, also when no node has a mark.
 #[tokio::test(start_paused = true)]
-async fn a_restart_goes_on_with_an_unfinished_one_and_never_with_a_finished_one() {
+async fn a_restart_that_was_killed_leaves_alone_what_it_has_restarted() {
     let restart = Command::restart(Service::Server, None);
-    let (first, second, third) = (run_from(180), run_from(60), run_from(20));
-    let (first, second, third) = (first.as_str(), second.as_str(), third.as_str());
-    let ancient = run_from(50 * 60);
-    let yesterday = run_from(30 * 60);
-    let (none, new) = (None, Some(first));
-    let cases = [
-        ("one run", [(first, none, 170), (first, none, 160), (first, none, 150), (first, none, 140)], &SERVERS[..]),
-        (
-            "half a run",
-            [(first, none, 170), (first, none, 160), (&ancient, none, 9000), (&ancient, none, 9000)],
-            &SERVERS[2..],
-        ),
-        // The second run has done what the first had left.
-        ("two halves", [(first, none, 170), (first, none, 160), (second, new, 50), (second, new, 40)], &SERVERS[..]),
-        (
-            "two parts",
-            [(first, none, 170), (second, new, 50), (&ancient, none, 9000), (&ancient, none, 9000)],
-            &SERVERS[2..],
-        ),
-        (
-            "three parts",
-            [(first, none, 170), (second, new, 50), (third, new, 10), (&ancient, none, 9000)],
-            &SERVERS[3..],
-        ),
-        ("three thirds", [(first, none, 170), (second, new, 50), (third, new, 10), (third, new, 5)], &SERVERS[..]),
-        // The first run was a whole one, and the second did not go on with anything.
-        ("a new one", [(second, none, 50), (first, none, 170), (first, none, 160), (first, none, 150)], &SERVERS[1..]),
-        (
-            "too old",
-            [(&yesterday, none, 1790), (&yesterday, none, 1780), (&ancient, none, 9000), (&ancient, none, 9000)],
-            &SERVERS[..],
-        ),
-    ];
-    for (what, servers, left) in cases {
-        let sim = traces(servers);
-        restart.run(&sim).await.unwrap();
-        assert_eq!(stops(&sim, 0), left, "{what}");
-    }
-    // The note of the second run is about its own stop. After a later stop it says nothing.
-    let sim = traces([(second, none, 50), (third, none, 10), (third, none, 5), (third, none, 5)]);
-    let old = format!("{second}\n{first}\n");
-    let file = File { contents: old.into(), mode: 0o644, owner: "root:root".into() };
-    sim.with(|state| {
-        state.machine_mut("s1r2").files.insert("/run/keephouse/clickhouse-server.goes-on-with".into(), file);
-    });
-    restart.run(&sim).await.unwrap();
-    assert_eq!(stops(&sim, 0), ["s1r1"]);
-}
-
-/// The clock of the computer that the last run was on is ahead of ours, so its id looks younger than the processes that it
-/// has started. It has restarted all of them, and this is a new command.
-#[tokio::test(start_paused = true)]
-async fn a_restart_after_a_finished_one_from_a_computer_with_another_clock_does_its_work() {
-    let run = run_from(2);
-    let sim = traces([(&run, None, 11), (&run, None, 10), (&run, None, 9), (&run, None, 8)]);
-    Command::restart(Service::Server, None).run(&sim).await.unwrap();
-    assert_eq!(stops(&sim, 0), SERVERS);
-}
-
-/// The whole way. A run that is refused half way gives the lock back, so the next one has another id.
-#[tokio::test(start_paused = true)]
-async fn the_run_after_an_interrupted_one_leaves_a_note_for_the_next() {
-    let restart = Command::restart(Service::Server, None);
-    // On the paused clock every process is older than the last run, as when that run was interrupted.
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    let sim = with(with(shared(NEW), "s2r1", "pending", "async ."), "s2r1", "read-only", "app.gone");
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    assert!(restart.refused(&sim).await.contains(&"back-in-service".to_owned()));
-    set(&sim, "s2r1", "read-only", "");
-    let since = sim.journal().0.len();
-    let will_not = restart.run(&sim).await.unwrap().join("\n");
-    assert_eq!(stops(&sim, since), ["s2r1", "s2r2"]);
-    assert!(will_not.contains("Restart s1r1 again") && will_not.contains("Restart s1r2 again"), "{will_not}");
-    let run = |node: &str| {
-        let note = file(&sim, node, "/run/keephouse/clickhouse-server.stopped-by").unwrap();
-        note.lines().next().unwrap().strip_prefix("stopped ").unwrap().to_owned()
-    };
-    for node in ["s2r1", "s2r2"] {
-        let note = file(&sim, node, "/run/keephouse/clickhouse-server.goes-on-with").unwrap();
-        assert_eq!(note, format!("{}\n{}\n", run(node), run("s1r1")));
-    }
-    assert_ne!(run("s2r1"), run("s1r1"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_second_run_restarts_only_what_is_left_or_has_changed() {
-    let restart = Command::restart(Service::Server, None);
-    let interrupted = || async {
+    let whole = shared(NEW);
+    restart.run(&whole).await.unwrap();
+    let calls = whole.journal().0;
+    let mark = calls.iter().position(|call| call.kind == Kind::SetTags && call.node == "s2r1").unwrap() + 1;
+    for call in [mark, mark + 1] {
         let sim = shared(NEW);
+        killed_before(&sim, &restart, call).await;
+        sleep(MINUTE).await;
+        let since = sim.journal().0.len();
+        let will_not = restart.run(&sim).await.unwrap().join("\n");
+        assert_eq!(stops(&sim, since), ["s2r1", "s2r2"]);
+        assert!(will_not.contains("Restart s1r1 again") && will_not.contains("Restart s1r2 again"), "{will_not}");
+        // That one got through, so this is a new restart.
+        let since = sim.journal().0.len();
         restart.run(&sim).await.unwrap();
-        sim
-    };
-    // On the paused clock every process is older than the last run, as when that run was interrupted.
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    let sim = interrupted().await;
-    let since = sim.journal().0.len();
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    set(&sim, "s1r2", "survey", "changed yes");
-    let will_not = restart.run(&sim).await.unwrap().join("\n");
-    assert_eq!(stops(&sim, since), ["s1r2"]);
-    assert!(will_not.contains("Restart s1r1 again") && !will_not.contains("Restart s1r2 again"), "{will_not}");
-
-    // This run has got through: every process has started since.
-    let sim = interrupted().await;
-    let since = sim.journal().0.len();
-    for node in SERVERS {
-        set(&sim, node, "survey", "age 0");
+        assert_eq!(stops(&sim, since), SERVERS);
     }
-    restart.run(&sim).await.unwrap();
-    assert_eq!(stops(&sim, since), SERVERS);
 }
