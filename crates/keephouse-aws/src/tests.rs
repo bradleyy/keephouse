@@ -6,6 +6,7 @@ mod errors;
 mod exec;
 mod iam;
 mod launch;
+mod moto;
 mod names;
 mod secrets;
 mod steps;
