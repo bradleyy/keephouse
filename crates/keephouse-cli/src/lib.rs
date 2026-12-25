@@ -42,8 +42,9 @@ use args::{
 use backend::backup::{Depth, Kind, Wanted};
 use backend::local::Health;
 use backend::migrate::{Answers, Comparison, FORMAT, Goal, Ruling, What};
-use backend::nodes::{NewRoles, Restart, Service};
-use backend::{Backend, BackupPlace, Change, Live, Migrations, Prepared, Target, Verdict, Wish};
+use backend::{
+    Backend, BackupPlace, Change, Live, Migrations, NewRoles, Prepared, Restart, Service, Target, Verdict, Wish,
+};
 use config::Environment;
 use consent::{Decision, Given};
 use failure::Failure;
@@ -377,7 +378,7 @@ impl App<'_> {
             MigrateCommand::New { name, files } => {
                 self.no_plan("new")?;
                 self.state = MAYBE_WRITTEN;
-                let file = self.reading(backend.new_migration(&files.dir, &name)).await?;
+                let file = self.reading(async { migrations::new(&files.dir, &name) }).await?;
                 let words = format!("Wrote {}", file.display());
                 self.report(&Written { format: FORMAT, file: &file }, |look| render::note(&words, look)).await?;
                 Ok(ExitCode::Ok)
@@ -573,7 +574,7 @@ impl App<'_> {
         struct Checks<'a> {
             checks: &'a [backend::doctor::Listed],
         }
-        let checks = self.backend.checks()?;
+        let checks = inspect::checks();
         self.report(&Checks { checks: &checks }, |look| render::doctor::checks(&checks, look)).await?;
         Ok(ExitCode::Ok)
     }

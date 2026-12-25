@@ -1,16 +1,8 @@
 //! Where the operations plug in. The shell parses, shows, asks and reports; a [`Backend`] knows the cluster.
-//!
-//! The modules below hold what the operations take and answer.
-
-pub mod backup;
-pub mod doctor;
-pub mod local;
-pub mod migrate;
-pub mod nodes;
 
 use std::fmt;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,10 +12,32 @@ use keephouse_core::config::ClusterConfig;
 use keephouse_core::event::EventSink;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::plan::{OpCx, Plan, StopFlag};
-use keephouse_core::{ClusterName, Error, Node, Result};
+use keephouse_core::{ClusterName, Node, Result};
+pub use keephouse_docker as local;
+pub use keephouse_ops::backup;
+pub use keephouse_ops::observe::Service;
+pub use keephouse_ops::roll::Restart;
+pub use keephouse_ops::scale::NewRoles;
 use serde::{Serialize, Serializer};
 
-use nodes::{NewRoles, Restart, Service};
+pub mod doctor {
+    pub use keephouse_doctor::report::{Checked, Counts, Listed, Outcome, Problem, Report, Silenced, Unchecked};
+    pub use keephouse_doctor::status::{
+        ClusterStatus, Difference, DiskStatus, Health, KeeperHealth, KeeperStatus, NodeStatus, Probe, ServerStatus,
+        ShardStatus, TableStatus,
+    };
+}
+
+pub mod migrate {
+    pub use keephouse_migrate::action::Rewrites;
+    pub use keephouse_migrate::catchup::report::{Cause, Comparison, Gap, Outstanding, Remedy, What};
+    pub use keephouse_migrate::generate::{Answers, Draft, DraftStep, Question};
+    pub use keephouse_migrate::report::{
+        CheckReport, Cost, FORMAT, Holder, MigrationStatus, Plan, PlannedMigration, PlannedStep, Problem, State,
+        Status, Stopped, Unchecked, Undo, Wait,
+    };
+    pub use keephouse_migrate::{Direction, Goal, Route, Ruling, StepId};
+}
 
 /// The cluster a command works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,101 +198,56 @@ fn as_text<S: Serializer>(version: &Version, serializer: S) -> std::result::Resu
     serializer.collect_str(version)
 }
 
-/// The operations behind the commands. A method that is not written yet says so and fails.
+/// The operations behind the commands. Tests put prepared answers in their place.
 #[async_trait]
 pub trait Backend: Send + Sync {
     /// Look at the cluster and plan `change`, to show it. Must not change anything and must not take the lock: the
     /// operator may read the plan for an hour, or want nothing but the plan.
-    async fn prepare(&self, _target: &Target, _change: &Change, _live: Live) -> Result<Prepared> {
-        not_built()
-    }
+    async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared>;
 
-    /// Take the lock, then look at the cluster and plan `change` again. The shell calls this once the operator has
-    /// agreed to what `prepare` planned, which is `shown`. It runs the new plan if that is the same, and otherwise
-    /// refuses. `shown` is for what `prepare` has settled and a second look would settle in another way, such as a name
-    /// that is a moment.
+    /// Take the lock, then look at the cluster and plan `change` again, once the operator has agreed to `shown`. The
+    /// shell runs the new plan if that is the same, and otherwise refuses. `shown` holds what a second look would settle
+    /// in another way, such as a name that is a moment.
     ///
-    /// The shell gives the lock back with `cx.lease.release()`, whatever becomes of the plan, unless a step may still
-    /// be running on its node. When this fails after it took the lock, it has to give it back itself. After a Ctrl-C
-    /// the shell sets `live.stop` and waits for the answer, so while this waits for another holder of the lock it
-    /// should look at that flag. The lease of a migration takes its lock when the first step starts, and the engine
-    /// compares its plan with the files once more then.
-    async fn begin(&self, _target: &Target, _change: &Change, _shown: &Prepared, _live: Live) -> Result<Prepared> {
-        not_built()
-    }
+    /// The shell gives the lock back with `cx.lease.release()`, unless a step may still be running on its node. When this
+    /// fails after it took the lock, it has to give it back itself. After a Ctrl-C the shell sets `live.stop` and waits
+    /// for the answer, so whoever waits for the lock here should look at that flag. The lease of a migration takes its
+    /// lock when the first step starts, and the engine compares its plan with the files once more then.
+    async fn begin(&self, target: &Target, change: &Change, shown: &Prepared, live: Live) -> Result<Prepared>;
 
-    async fn status(&self, _target: &Target) -> Result<doctor::ClusterStatus> {
-        not_built()
-    }
-
-    fn checks(&self) -> Result<Vec<doctor::Listed>> {
-        not_built()
-    }
+    async fn status(&self, target: &Target) -> Result<doctor::ClusterStatus>;
 
     /// `wanted` names checks or groups of them. Empty is every check. A name that fits none is an error.
-    async fn doctor(&self, _target: &Target, _wanted: &[String]) -> Result<doctor::Report> {
-        not_built()
-    }
+    async fn doctor(&self, target: &Target, wanted: &[String]) -> Result<doctor::Report>;
 
-    async fn backups(&self, _target: &Target, _place: &BackupPlace) -> Result<backup::Catalogue> {
-        not_built()
-    }
+    async fn backups(&self, target: &Target, place: &BackupPlace) -> Result<backup::Catalogue>;
 
     async fn verify_backup(
         &self,
-        _target: &Target,
-        _place: &BackupPlace,
-        _backup: &str,
-        _depth: backup::Depth,
-    ) -> Result<backup::Report> {
-        not_built()
-    }
+        target: &Target,
+        place: &BackupPlace,
+        backup: &str,
+        depth: backup::Depth,
+    ) -> Result<backup::Report>;
 
     /// What `goal` would run. A plan with refusals is an answer here, and an error of [`Backend::prepare`].
     ///
     /// Here and below a folder that is missing or empty is refused with the rule `no-files`: in a deployment it was
     /// forgotten.
-    async fn plan_migrations(
-        &self,
-        _target: &Target,
-        _files: &Migrations,
-        _goal: &migrate::Goal,
-    ) -> Result<migrate::Plan> {
-        not_built()
-    }
+    async fn plan_migrations(&self, target: &Target, files: &Migrations, goal: &migrate::Goal)
+    -> Result<migrate::Plan>;
 
-    async fn migrations(&self, _target: &Target, _files: &Migrations) -> Result<migrate::Status> {
-        not_built()
-    }
+    async fn migrations(&self, target: &Target, files: &Migrations) -> Result<migrate::Status>;
 
-    async fn check_migrations(&self, _target: &Target, _files: &Migrations) -> Result<migrate::CheckReport> {
-        not_built()
-    }
+    async fn check_migrations(&self, target: &Target, files: &Migrations) -> Result<migrate::CheckReport>;
 
     /// How the hosts are now. The shell also asks this after [`Change::RepairHosts`], to see what is left.
-    async fn compare_hosts(&self, _target: &Target, _files: &Migrations) -> Result<migrate::Comparison> {
-        not_built()
-    }
+    async fn compare_hosts(&self, target: &Target, files: &Migrations) -> Result<migrate::Comparison>;
 
-    async fn settle_migration(&self, _target: &Target, _files: &Migrations, _verdict: &Verdict) -> Result<()> {
-        not_built()
-    }
-
-    /// Write an empty migration file and return its path. The folder may be missing.
-    async fn new_migration(&self, _dir: &Path, _name: &str) -> Result<PathBuf> {
-        not_built()
-    }
+    async fn settle_migration(&self, target: &Target, files: &Migrations, verdict: &Verdict) -> Result<()>;
 
     /// Draft the migration that is missing, and write it unless `wish.check` is set. The folder may be missing.
-    async fn make_migration(&self, _target: &Target, _files: &Migrations, _wish: &Wish) -> Result<Made> {
-        not_built()
-    }
+    async fn make_migration(&self, target: &Target, files: &Migrations, wish: &Wish) -> Result<Made>;
 
-    async fn local_status(&self, _target: &Target) -> Result<Vec<local::LocalNode>> {
-        not_built()
-    }
-}
-
-pub(crate) fn not_built<T>() -> Result<T> {
-    Err(Error::Other("this version of kh cannot do that yet. Nothing was looked at or changed".into()))
+    async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>>;
 }

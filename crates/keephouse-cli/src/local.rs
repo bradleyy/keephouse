@@ -13,9 +13,9 @@ use keephouse_docker::{Docker, LocalCluster, LocalNode, Shape};
 use keephouse_keeper::KeeperClient;
 use keephouse_server::{Credentials, ExecSql};
 
-use crate::backend::{Backend, Change, Live, Prepared, Target, not_built};
+use crate::backend::{Change, Live, Prepared, Target};
 
-/// Carries out [`Change::LocalUp`] and [`Change::LocalDown`], and nothing else.
+/// Clusters in Docker.
 #[derive(Debug, Clone, Default)]
 pub struct Local {
     /// Stands at the front of all names in Docker, in place of `kh-`.
@@ -30,11 +30,9 @@ impl Local {
             None => Ok(cluster),
         }
     }
-}
 
-#[async_trait]
-impl Backend for Local {
-    async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared> {
+    /// The plan of [`Change::LocalUp`] or [`Change::LocalDown`].
+    pub(crate) async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared> {
         let cluster = self.cluster(&target.cluster)?;
         let mut will_not = vec!["Touch anything outside Docker on this computer".to_owned()];
         let step: Box<dyn Step> = match change {
@@ -48,7 +46,7 @@ impl Backend for Local {
                 will_not.push("Remove the images it made. Other clusters with this version use them too".into());
                 Box::new(Destroy { cluster, nodes, done: AtomicBool::new(false) })
             }
-            _ => return not_built(),
+            other => unreachable!("not a change of the local cluster: {other:?}"),
         };
         let exec = Arc::new(Docker);
         let credentials = Credentials::new(&target.config.user, None)?;
@@ -71,12 +69,7 @@ impl Backend for Local {
         })
     }
 
-    /// Without a lock: that would be in the cluster's Keeper, which does not run before or after.
-    async fn begin(&self, target: &Target, change: &Change, _shown: &Prepared, live: Live) -> Result<Prepared> {
-        self.prepare(target, change, live).await
-    }
-
-    async fn local_status(&self, target: &Target) -> Result<Vec<LocalNode>> {
+    pub(crate) async fn status(&self, target: &Target) -> Result<Vec<LocalNode>> {
         self.cluster(&target.cluster)?.status().await
     }
 }

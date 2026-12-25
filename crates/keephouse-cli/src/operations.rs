@@ -1,7 +1,5 @@
 //! The backend of the `kh` program.
 
-use std::path::{Path, PathBuf};
-
 use async_trait::async_trait;
 use keephouse_core::Result;
 use keephouse_core::event::Silent;
@@ -65,7 +63,8 @@ impl Backend for Operations {
 
     async fn begin(&self, target: &Target, change: &Change, shown: &Prepared, live: Live) -> Result<Prepared> {
         match change {
-            Change::LocalUp(_) | Change::LocalDown => self.local.begin(target, change, shown, live).await,
+            // Without a lock: that would be in the cluster's Keeper, which does not run before or after.
+            Change::LocalUp(_) | Change::LocalDown => self.local.prepare(target, change, live).await,
             Change::Migrate { files, .. } | Change::RepairHosts(files) => {
                 self.migrate(target, files, change, live).await
             }
@@ -75,10 +74,6 @@ impl Backend for Operations {
 
     async fn status(&self, target: &Target) -> Result<doctor::ClusterStatus> {
         inspect::status(&self.reach(target).await?, target).await
-    }
-
-    fn checks(&self) -> Result<Vec<doctor::Listed>> {
-        Ok(inspect::checks())
     }
 
     async fn doctor(&self, target: &Target, wanted: &[String]) -> Result<doctor::Report> {
@@ -127,16 +122,12 @@ impl Backend for Operations {
         migrations::settle(&self.reach_for(target, files).await?, target, files, &set, verdict).await
     }
 
-    async fn new_migration(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        migrations::new(dir, name)
-    }
-
     async fn make_migration(&self, target: &Target, files: &Migrations, wish: &Wish) -> Result<Made> {
         let declared = migrations::declared(files, wish)?;
         migrations::make(&self.reach_for(target, files).await?, target, files, &declared, wish).await
     }
 
     async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>> {
-        self.local.local_status(target).await
+        self.local.status(target).await
     }
 }

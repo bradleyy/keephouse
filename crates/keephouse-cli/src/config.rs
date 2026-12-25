@@ -9,7 +9,7 @@ use keephouse_core::config::{Access, ClusterConfig, Config, Provider};
 use keephouse_core::{ClusterName, Error, Result};
 use keephouse_docker::CLICKHOUSE_CLUSTER;
 
-use crate::backend::nodes::NewRoles;
+use crate::backend::NewRoles;
 use crate::backend::{Change, Target};
 use crate::ops::one_role;
 
