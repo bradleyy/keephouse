@@ -325,10 +325,9 @@ Example:
         of: Of,
     },
 
-    /// Check that a backup is complete, and say what that proves
+    /// Check that every object of a backup is there
     #[command(after_help = "\
-Exits with 2 when the backup is damaged, and with 1 when --contents cannot read a table.
-ClickHouse reads only those of the MergeTree family in a backup.
+Exits with 2 when the backup is damaged. Only a restore proves that it can be read.
 
 Example:
   kh backup verify 20261224T014327Z-full --location s3://my-bucket/clickhouse")]
@@ -336,9 +335,6 @@ Example:
         /// Backup name, from `kh backup list`
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         backup: String,
-        /// Read every table and compare it with its checksums. Takes as long as a restore
-        #[arg(long)]
-        contents: bool,
         #[command(flatten)]
         at: At,
         #[command(flatten)]

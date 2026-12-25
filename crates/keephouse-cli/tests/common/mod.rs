@@ -456,14 +456,8 @@ impl Backend for FakeBackend {
     async fn backups(&self, target: &Target, place: &BackupPlace) -> Result<backup::Catalogue> {
         self.answer(target, ("backups", place), self.catalogue.as_ref()).await
     }
-    async fn verify_backup(
-        &self,
-        target: &Target,
-        place: &BackupPlace,
-        name: &str,
-        depth: backup::Depth,
-    ) -> Result<backup::Report> {
-        self.answer(target, ("verify", place, name, depth), self.verified.as_ref()).await
+    async fn verify_backup(&self, target: &Target, place: &BackupPlace, name: &str) -> Result<backup::Report> {
+        self.answer(target, ("verify", place, name), self.verified.as_ref()).await
     }
     async fn plan_migrations(
         &self,

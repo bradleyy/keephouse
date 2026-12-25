@@ -74,7 +74,7 @@ pub use place::{Kind, Place};
 pub use prune::prune;
 pub use restore::{Wanted, restore};
 use store::Store;
-pub use verify::{Depth, Report, verify};
+pub use verify::{NO_PROOF, Report, verify};
 
 /// The kind for [`crate::begin::begin`] that goes with [`create()`]. The subject is from [`next_name`].
 pub const CREATE: &str = "backup";

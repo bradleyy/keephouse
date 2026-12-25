@@ -224,13 +224,7 @@ pub trait Backend: Send + Sync {
         not_built()
     }
 
-    async fn verify_backup(
-        &self,
-        _target: &Target,
-        _place: &BackupPlace,
-        _backup: &str,
-        _depth: backup::Depth,
-    ) -> Result<backup::Report> {
+    async fn verify_backup(&self, _target: &Target, _place: &BackupPlace, _backup: &str) -> Result<backup::Report> {
         not_built()
     }
 

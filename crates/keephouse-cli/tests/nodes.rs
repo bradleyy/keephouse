@@ -112,7 +112,6 @@ async fn every_command_works_on_real_nodes() {
     let backup = said.lines().find_map(|line| line.strip_prefix("Backup: ")).unwrap();
     assert!(bench.done("backup list").await.contains(backup));
     bench.done(&format!("backup verify {backup}")).await;
-    bench.done(&format!("backup verify {backup} --contents")).await;
     let server = bench.servers().await.remove(0);
     bench.sql(&server, "DROP DATABASE shop ON CLUSTER '{cluster}' SYNC").await;
     bench.done(&format!("backup restore {backup} --yes")).await;

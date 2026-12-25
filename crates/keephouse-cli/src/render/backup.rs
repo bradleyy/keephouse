@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::{Page, Tone, list, size};
-use crate::backend::backup::{Backup, Catalogue, Kind, Report};
+use crate::backend::backup::{Backup, Catalogue, Kind, NO_PROOF, Report};
 use crate::terminal::Look;
 
 /// A backup for scripts. The JSON of [`Backup`] itself is what lies in the bucket, with what keephouse needs to find
@@ -80,7 +80,8 @@ pub fn report(report: &Report, look: Look) -> String {
     let (tone, state) = if report.is_sound() { (Tone::Good, "no damage found") } else { (Tone::Danger, "damaged") };
     page.line(tone, &format!("Backup {name} of cluster {cluster}: {state}"));
     list(&mut page, Tone::Danger, "Problems:", &report.problems);
-    list(&mut page, Tone::Plain, "This shows:", &report.proves());
-    list(&mut page, Tone::Plain, "This does not show:", &report.does_not_prove());
+    if report.is_sound() {
+        page.line(Tone::Plain, NO_PROOF);
+    }
     page.finish()
 }

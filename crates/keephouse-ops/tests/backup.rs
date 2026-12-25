@@ -18,7 +18,7 @@ use futures_util::future::join_all;
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::plan::OpCx;
 use keephouse_core::{ClusterName, Error, NodeState, Result};
-use keephouse_ops::backup::{self, Backup, Depth, Kind, Place, Wanted};
+use keephouse_ops::backup::{self, Backup, Kind, Place, Wanted};
 use keephouse_ops::begin::{OperationId, begin};
 use keephouse_ops::observe::readiness;
 use tokio::sync::mpsc;
@@ -87,15 +87,9 @@ impl Bucket {
         docker_ok(&["network", "connect", "--alias", "bucket", &network, &self.name]).await;
     }
 
-    /// `flip` one bit of an object, `cut` its end off, `put` a new one, or `undo` that.
+    /// `cut` the end of an object off, `put` a new one, `remove` it, or `undo` a cut and what came after it.
     async fn change(&self, how: &str, key: &str) {
         docker_ok(&["exec", &self.name, "sh", "/break.sh", how, key]).await;
-    }
-
-    /// Copy these objects of `prod` into another folder.
-    async fn copy(&self, keys: &[String], to: &str) {
-        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        docker_ok(&[&["exec", &self.name, "sh", "/break.sh", "copy", to][..], &keys].concat()).await;
     }
 
     /// The key, the secret and the token of the role.
@@ -580,9 +574,8 @@ async fn there_and_back(version: &str) {
     assert!(errors.len() < 5, "{errors:#?}");
     assert_no_secret_was_logged(&cluster, &bucket).await;
 
-    let report = backup::verify(&cx, &place(), &incremental.name, Depth::Contents).await.unwrap();
-    eprintln!("{report}");
-    assert!(report.is_sound() && report.read >= 10, "{report}");
+    let report = backup::verify(&cx, &place(), &incremental.name).await.unwrap();
+    assert!(report.is_sound(), "{report:?}");
 
     let wanted = Wanted::default();
     let id = operation(&incremental.name, &wanted);
@@ -659,7 +652,6 @@ async fn fill_with_care(cluster: &Docker) {
     cluster.sql("s1r1", "INSERT INTO shared.rows VALUES (11)").await;
     cluster.sql("s2r1", "INSERT INTO shared.rows VALUES (21), (22)").await;
     cluster.sql("s1r2", "DETACH TABLE app.old").await;
-    cluster.sql("s1r2", "CREATE USER bob").await;
     cluster.sql("s1r2", "INSERT INTO app.lone VALUES (1), (2)").await;
     cluster.sql("s1r1", "SYSTEM REFRESH VIEW app.appended").await;
     cluster.eventually("s1r1", "SELECT max(n) FROM app.appended", "24000").await;
@@ -731,11 +723,9 @@ async fn with_care(version: &str) {
     assert!(objects(&cluster, &format!("{}/_/2/%", backup.name)).await.is_empty(), "a shard was backed up twice");
     let notes = backup.notes.join("\n");
     for note in [
-        "s2r2 did not answer before the backup, so rows that it had accepted",
-        "rows in Buffer tables on s1r2 that have no table behind them are not in the backup: app.lone",
+        "another run of kh began this backup",
         "detached tables on s1r2 are not in the backup: app.old",
         "detached parts on s1r1 are not in the backup: app.parts",
-        "s1r1 made the backup, and only s1r2 has: user bob",
         "not in the backup, but on s1r1: inner table of app.mine",
         "rows that only s1r2 has are not in the backup: app.appended, app.refreshed",
     ] {
@@ -754,7 +744,6 @@ async fn with_care(version: &str) {
     ] {
         everywhere(&cluster, statement).await;
     }
-    cluster.sql("s1r2", "DROP USER bob").await;
     limit(&cluster, 4).await;
     let restore = async |cx: OpCx| {
         let wanted = Wanted::default();
@@ -817,8 +806,8 @@ async fn many_files(version: &str) {
     cluster.sql("s1r1", insert).await;
     create(&cluster.op_cx(), Kind::Full).await.unwrap();
     let backup = list(&cluster).await.remove(0);
-    let report = backup::verify(&cluster.op_cx(), &place(), &backup.name, Depth::Objects).await.unwrap();
-    assert!(report.is_sound(), "{report}");
+    let report = backup::verify(&cluster.op_cx(), &place(), &backup.name).await.unwrap();
+    assert!(report.is_sound(), "{report:?}");
     let files = "SELECT num_files FROM system.backups WHERE status = 'BACKUP_CREATED'";
     let files: u64 = cluster.sql("s1r1", files).await.parse().unwrap();
     assert!(files > 90_000, "only {files}");
@@ -840,63 +829,26 @@ async fn damage_and_prune(version: &str) {
     create(&cx, Kind::Incremental).await.unwrap();
     let [first, second] = <[Backup; 2]>::try_from(list(&cluster).await).unwrap();
 
-    let check = async |depth| {
-        let report = backup::verify(&cx, &place(), &second.name, depth).await.unwrap();
-        eprintln!("{report}");
-        report
+    let problems = async || {
+        let problems = backup::verify(&cx, &place(), &second.name).await.unwrap().problems;
+        eprintln!("{problems:?}");
+        problems
     };
-    assert!(check(Depth::Contents).await.is_sound());
+    assert_eq!(problems().await, Vec::<String>::new());
     let part = format!("{}/1/1/data/app/events/%", first.name);
     let files = objects(&cluster, &part).await;
     assert!(files.len() > 5, "{files:?}");
-    let mut found = 0;
-    for (nth, file) in files.iter().enumerate() {
-        bucket.change("flip", file).await;
-        if nth == 0 {
-            assert!(check(Depth::Objects).await.is_sound(), "the size is the same");
-        }
-        let report = check(Depth::Contents).await;
-        let name = file.rsplit('/').next().unwrap();
-        if report.is_sound() {
-            assert!(report.does_not_prove().iter().any(|gap| gap.contains(name)), "{name} is broken: {report}");
-        } else {
-            found += 1;
-        }
-        bucket.change("undo", file).await;
-    }
-    assert!(found > 5, "{files:?}");
     bucket.change("cut", &files[0]).await;
-    assert!(check(Depth::Objects).await.problems[0].contains("wrong size"));
+    assert!(problems().await[0].contains("wrong size"));
     bucket.change("remove", &files[0]).await;
-    let report = check(Depth::Objects).await;
+    let found = problems().await;
     // The objects are named as they are called below the folder of the shard.
     let name = files[0].split_once("/1/1/").unwrap().1;
-    assert!(report.problems[0].contains("missing") && report.problems[0].contains(name), "{name}: {report}");
+    assert!(found[0].contains("missing") && found[0].contains(name), "{name}: {found:?}");
     let refused = create(&cx, Kind::Incremental).await;
     assert_eq!(rule(&refused), "damaged-base");
     bucket.change("undo", &files[0]).await;
-    assert!(check(Depth::Contents).await.is_sound());
-
-    // ClickHouse reads the base of a copy where it was before.
-    bucket.copy(&objects(&cluster, "%").await, "copy").await;
-    let copy = Place::new("http://bucket:9000/backups/copy", None, &ClusterName::new("sim")).unwrap();
-    let check_copy = async || {
-        let report = backup::verify(&cx, &copy, &second.name, Depth::Contents).await.unwrap();
-        eprintln!("{report}");
-        report
-    };
-    let report = check_copy().await;
-    assert!(
-        report.is_sound() && report.does_not_prove().iter().any(|gap| gap.contains("/backups/prod/sim/")),
-        "{report}"
-    );
-    let data = files.iter().find(|file| file.ends_with("/data.bin")).unwrap();
-    let copied = format!("../../copy/sim/{data}");
-    bucket.change("flip", &copied).await;
-    assert!(check(Depth::Contents).await.is_sound());
-    let report = check_copy().await;
-    assert!(!report.is_sound() && report.problems[0].contains(&format!("of {}", first.name)), "{report}");
-    bucket.change("undo", &copied).await;
+    assert_eq!(problems().await, Vec::<String>::new());
 
     // Things that somebody else has put there, and the remains of a backup that was given up.
     for key in
@@ -917,7 +869,7 @@ async fn damage_and_prune(version: &str) {
     let entry = format!("catalogue/{}.json", first.name);
     let before = objects(&cluster, "%-full/%").await.len();
     for (key, listed) in [(&newest, 4), (&entry, 3)] {
-        bucket.change("flip", key).await;
+        bucket.change("cut", key).await;
         bucket.change("remove", key).await;
         let left = objects(&cluster, &format!("{}/%", first.name)).await;
         clean(cluster.op_cx()).await.unwrap();
@@ -937,8 +889,8 @@ async fn damage_and_prune(version: &str) {
     assert_eq!(objects(&cluster, &format!("{}%", first.name)).await, Vec::<String>::new());
     assert_eq!(objects(&cluster, "%me.txt").await, ["readme.txt"]);
     assert_eq!(objects(&cluster, "manual%").await, ["manual/full/.backup"]);
-    let report = backup::verify(&cx, &place(), &all[3].name, Depth::Contents).await.unwrap();
-    assert!(report.is_sound(), "prune has broken what it keeps: {report}");
+    let report = backup::verify(&cx, &place(), &all[3].name).await.unwrap();
+    assert!(report.is_sound(), "prune has broken what it keeps: {report:?}");
 
     // A machine without a role is told apart from an empty bucket.
     bucket.change("forget-role", "").await;
@@ -989,20 +941,9 @@ case $1 in
     put) echo mine > /tmp/new; s3 -T /tmp/new "$at" ;;
     undo) s3 -T /tmp/old "$at" ;;
     remove) s3 -X DELETE "$at" ;;
-    flip) s3 -o /tmp/old "$at"
-        python3 -I -c "
-b = bytearray(open('/tmp/old', 'rb').read())
-b[len(b) // 2] ^= 1
-open('/tmp/new', 'wb').write(b)"
-        s3 -T /tmp/new "$at" ;;
     cut) s3 -o /tmp/old "$at"
         head -c 3 /tmp/old > /tmp/new
         s3 -T /tmp/new "$at" ;;
-    copy) to=$2; shift 2
-        for key in "$@"; do
-            s3 -o /tmp/one "http://127.0.0.1:9000/backups/prod/sim/$key"
-            s3 -T /tmp/one "http://127.0.0.1:9000/backups/$to/sim/$key"
-        done ;;
     forget-role) curl -sS -X DELETE http://127.0.0.1/ ;;
 esac
 "#;

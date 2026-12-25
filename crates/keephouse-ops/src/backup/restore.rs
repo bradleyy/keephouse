@@ -135,7 +135,7 @@ fn will_not(wanted: &Wanted) -> Vec<String> {
         "Keep clients away. They see tables that are empty or half full until it has finished".to_owned(),
         "Hold back tables that work by themselves, such as Kafka tables, which start as soon as they are there".into(),
         "Wait for refreshable views. They start at once too, and are computed anew at the end".into(),
-        "Check every byte of the backup first. `kh backup verify` can".into(),
+        "Check every byte of the backup first".into(),
         "Change or delete tables that are there already, also when the backup does not have them".into(),
         "Put the rows of a table that is not replicated on more than one server of each shard".into(),
     ];

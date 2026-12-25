@@ -816,7 +816,6 @@ async fn each_command_reaches_the_backend_with_its_values() {
         "backup list --location s3://b/x",
         "backup list --location s3://b/x --from-cluster old",
         "backup verify old --location s3://b/x",
-        "backup verify old --location s3://b/x --contents",
         "migrate new x --dir ch",
         "migrate make --schema /dev/null",
         "migrate make x --schema /dev/null --renamed a=b --renamed c.d=e --dropped f --check",

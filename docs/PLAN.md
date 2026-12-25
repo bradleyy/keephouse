@@ -225,7 +225,7 @@ kh upgrade <version> [--keeper] [--downgrade] [--accept-outage]
 kh upgrade --finish            end an upgrade; there is no way back after it
 kh abandon                     give up an operation that stopped part way; it takes nothing back
 kh backup create [--incremental]
-kh backup list|verify [--contents]|restore [--table a.b]...|prune --keep <count>
+kh backup list|verify|restore [--table a.b]...|prune --keep <count>
 kh migrate new|make|plan|apply|down|status|check|repair|settle
 kh local up|down|status        a cluster in Docker
 ```

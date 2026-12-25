@@ -39,7 +39,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use args::{
     At, BackupCommand, Cli, Command, Dir, Files, Global, LocalCommand, MigrateCommand, NodeCommand, Of, Patience,
 };
-use backend::backup::{Depth, Kind, Wanted};
+use backend::backup::{Kind, Wanted};
 use backend::local::Health;
 use backend::migrate::{Answers, Comparison, FORMAT, Goal, Ruling, What};
 use backend::nodes::{NewRoles, Restart, Service};
@@ -311,12 +311,7 @@ impl App<'_> {
         #[derive(Serialize)]
         struct Verified<'a> {
             backup: render::backup::Saved<'a>,
-            contents: bool,
             problems: &'a [String],
-            tables_read: usize,
-            not_read: &'a [String],
-            proves: Vec<String>,
-            does_not_prove: Vec<String>,
         }
         let backend = self.backend;
         let target = self.target()?;
@@ -335,24 +330,12 @@ impl App<'_> {
                 self.report(&backups, |look| render::backup::catalogue(&catalogue, look)).await?;
                 Ok(success_unless(!catalogue.unreadable.is_empty()))
             }
-            BackupCommand::Verify { backup, contents, at, of } => {
+            BackupCommand::Verify { backup, at, of } => {
                 let place = place(&target, at, Some(of))?;
-                let depth = if contents { Depth::Contents } else { Depth::Objects };
-                let report = self.reading(backend.verify_backup(&target, &place, &backup, depth)).await?;
-                let verified = Verified {
-                    backup: (&report.backup).into(),
-                    contents,
-                    problems: &report.problems,
-                    tables_read: report.read,
-                    not_read: &report.not_read,
-                    proves: report.proves(),
-                    does_not_prove: report.does_not_prove(),
-                };
+                let report = self.reading(backend.verify_backup(&target, &place, &backup)).await?;
+                let verified = Verified { backup: (&report.backup).into(), problems: &report.problems };
                 self.report(&verified, |look| render::backup::report(&report, look)).await?;
-                // ClickHouse can never open its own tables in a backup, such as that of the users. If that counted, no
-                // check of a whole backup would succeed.
-                let is_unread = report.not_read.iter().any(|table| !table.starts_with("system."));
-                Ok(if report.is_sound() { success_unless(is_unread) } else { ExitCode::Findings })
+                Ok(if report.is_sound() { ExitCode::Ok } else { ExitCode::Findings })
             }
             BackupCommand::Restore { backup, tables, into_tables_with_rows, at, of, consent } => {
                 let wanted = Wanted { tables, into_tables_with_rows };

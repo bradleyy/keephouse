@@ -29,8 +29,6 @@ pub(super) const ENTRIES: &str = "SELECT name, entry FROM (
 
 pub(super) const WRITE: &str = "INSERT INTO FUNCTION s3({url:String}, 'RawBLOB', 'text String') SELECT {text:String}";
 
-pub(super) const READ: &str = "SELECT text FROM s3({url:String}, 'RawBLOB', 'text String')";
-
 pub(super) const ATTEMPTS: &str =
     "SELECT toUInt32OrZero(splitByChar('/', rest)[1]) AS number, toBool(max(rest = concat(toString(number), '/.backup'))) AS complete
     FROM (SELECT substring(_path, {from:UInt64}) AS rest FROM s3({url:String}, 'One'))
@@ -44,8 +42,7 @@ pub(super) const ATTEMPTS: &str =
 /// whole list once for each of them, which takes 18 GB of memory for 10,000 files.
 pub(super) const CHECK: &str = "WITH head AS (
         SELECT substring(raw, 1, position(raw, '<contents>')) AS text, extract(text, '<uuid>([^<]*)</uuid>') AS uuid,
-            extract(text, '<base_backup_uuid>([^<]*)</base_backup_uuid>') AS base_uuid,
-            decodeXMLComponent(extract(text, '<base_backup>([^<]*)</base_backup>')) AS base
+            extract(text, '<base_backup_uuid>([^<]*)</base_backup_uuid>') AS base_uuid
         FROM s3({manifest:String}, 'RawBLOB', 'raw String')
     ),
     files AS (
@@ -68,7 +65,7 @@ pub(super) const CHECK: &str = "WITH head AS (
         FROM s3({url:String}, 'One')
     )
     SELECT (SELECT any(uuid) FROM head) AS uuid, (SELECT any(base_uuid) FROM head) AS base_uuid,
-        (SELECT any(base) FROM head) AS base, sum(l.files) AS files, sum(l.total) AS total_bytes,
+        sum(l.files) AS files, sum(l.total) AS total_bytes,
         sum(l.bytes) AS stored_bytes, countIf(l.bytes > 0 AND s.here = 0) AS missing,
         countIf(l.bytes > 0 AND s.here = 1 AND s.bytes != l.bytes) AS wrong_size,
         groupArrayIf(3)(l.object, l.bytes > 0 AND s.here = 0) AS missing_examples,
@@ -77,10 +74,10 @@ pub(super) const CHECK: &str = "WITH head AS (
 
 /// What a backup of one shard has: tables, views, and tables of the database `system` for users,
 /// rights and functions.
-pub(super) const CONTENTS: &str = r"SELECT database, name, countIf(is_part) AS parts, toBool(max(is_data)) AS has_data FROM (
+pub(super) const CONTENTS: &str = r"SELECT database, name, toBool(max(is_data)) AS has_data FROM (
         SELECT splitByChar('/', file) AS p, decodeURLComponent(p[2]) AS database,
             decodeURLComponent(if(p[1] = 'metadata', replaceRegexpOne(p[3], '\\.sql$', ''), p[3])) AS name,
-            p[1] = 'data' AS is_data, is_data AND length(p) = 5 AND p[5] = 'count.txt' AS is_part
+            p[1] = 'data' AS is_data
         FROM (
             SELECT decodeXMLComponent(arrayJoin(extractAll(raw, '<name>([^<]*)</name>'))) AS file
             FROM s3({manifest:String}, 'RawBLOB', 'raw String')
@@ -109,22 +106,10 @@ pub(super) struct Attempt {
     pub complete: bool,
 }
 
-/// What was known when an attempt began. It is written before, because `kh` may not live to see the end.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Start {
-    /// The server that makes the backup.
-    pub server: String,
-    /// What this attempt cannot have, one sentence each.
-    pub notes: Vec<String>,
-}
-
 #[derive(Debug, Deserialize)]
 pub(super) struct Checked {
     pub uuid: String,
     pub base_uuid: String,
-    /// Where ClickHouse found the base, as in `S3('address')`. In a copied bucket that is still the old
-    /// place.
-    pub base: String,
     pub files: u64,
     pub total_bytes: u64,
     pub stored_bytes: u64,
@@ -157,7 +142,6 @@ impl Checked {
 pub(super) struct Item {
     pub database: String,
     pub name: String,
-    pub parts: u64,
     pub has_data: bool,
 }
 
@@ -300,22 +284,6 @@ impl<'a> Store<'a> {
             answer => answer,
         }
         .map_err(explain)
-    }
-
-    /// Say how the attempt in this folder begins.
-    pub async fn add_start(&self, folder: &str, start: &Start) -> Result<()> {
-        self.write(&format!("{folder}.json"), start).await
-    }
-
-    /// How it began, or `None` when nothing there says so.
-    pub async fn start(&self, folder: &str) -> Result<Option<Start>> {
-        #[derive(Deserialize)]
-        struct Object {
-            text: String,
-        }
-        let query = Self::query(READ).param("url", self.place.url(&format!("{folder}.json")));
-        let found = self.ask::<Object>(query.setting("s3_ignore_file_doesnt_exist", 1)).await?;
-        Ok(found.first().and_then(|object| serde_json::from_str(&object.text).ok()))
     }
 
     /// The folders of one shard in a backup.

@@ -90,16 +90,10 @@ impl Backend for Operations {
         keephouse_ops::backup::list(&self.reach(target).await?.op_cx(target, quietly()), &place).await
     }
 
-    async fn verify_backup(
-        &self,
-        target: &Target,
-        place: &BackupPlace,
-        name: &str,
-        depth: backup::Depth,
-    ) -> Result<backup::Report> {
+    async fn verify_backup(&self, target: &Target, place: &BackupPlace, name: &str) -> Result<backup::Report> {
         let place = ops::place(target, place)?;
         let cx = self.reach(target).await?.op_cx(target, quietly());
-        keephouse_ops::backup::verify(&cx, &place, name, depth).await
+        keephouse_ops::backup::verify(&cx, &place, name).await
     }
 
     async fn plan_migrations(&self, target: &Target, files: &Migrations, goal: &Goal) -> Result<Plan> {
