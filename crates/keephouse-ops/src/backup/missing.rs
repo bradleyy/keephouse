@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::{Query, ident};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Node, NodeState, Result};
 use keephouse_schema::{Difference, Inventory, Key, Kind, Secrets, diff};
 use keephouse_server::system;
@@ -246,13 +246,6 @@ pub(super) fn version(text: &str) -> Vec<u32> {
 
 pub(super) fn table(database: &str, name: &str) -> String {
     format!("{}.{}", ident(database), ident(name))
-}
-
-pub(super) fn few(names: &[String]) -> String {
-    const SHOWN: usize = 5;
-    let more = names.len().saturating_sub(SHOWN);
-    let shown = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
-    if more == 0 { shown } else { format!("{shown} and {more} more") }
 }
 
 /// An answer of a server is cut when it is too long, and then nobody could read the entry.

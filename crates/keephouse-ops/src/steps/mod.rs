@@ -67,7 +67,7 @@ pub use checks::{CheckFit, CheckRemovable};
 pub use data::{CopySchema, ForgetReplica, WaitComplete};
 pub use ddl::WaitDdl;
 pub use drain::{CloseListeners, Flush, HandOver, WaitQuiet};
-pub(crate) use drain::{HANDED_OVER, reopen, waiting};
+pub(crate) use drain::{HANDED_OVER, lost_inserts, reopen, waiting};
 pub use keeper::{AddKeeper, MoveLeadership, RemoveKeeper};
 pub use keeper_list::{Change, UpdateLists};
 pub use lists::UpdateClusterLists;

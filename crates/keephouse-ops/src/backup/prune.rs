@@ -7,11 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use keephouse_core::event::Event;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, size};
 use keephouse_core::{Error, OLDEST_SUPPORTED, Refusal, Result};
 use keephouse_server::system;
 
-use super::catalogue::{Backup, Catalogue, size};
+use super::catalogue::{Backup, Catalogue};
 use super::job::jobs_on;
 use super::machine::delete;
 use super::missing::version;

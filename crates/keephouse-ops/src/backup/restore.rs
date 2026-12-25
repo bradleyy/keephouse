@@ -11,6 +11,7 @@ use keephouse_core::event::Event;
 use keephouse_core::exec::Script;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
 use keephouse_core::sql::{Query, ident, literal};
+use keephouse_core::text::few;
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Role, Topology};
 use keephouse_schema::{Inventory, Key, Kind, Secrets, copy_only, lost_parts};
 use keephouse_server::system;
@@ -19,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::catalogue::{Backup, Shard};
 use super::job::{Ended, Job, Statement, follow, jobs, start, without_limit};
-use super::missing::{few, owner, table, version};
+use super::missing::{owner, table, version};
 use super::place::Place;
 use super::store::{Item, PERMISSION, Store, failed, running};
 use super::verify::damage;

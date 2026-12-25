@@ -10,7 +10,7 @@ use keephouse_core::exec::Script;
 use keephouse_core::guard::{RemovalPolicy, permit_data_loss_of};
 use keephouse_core::plan::{Danger, OpCx, Step, StepState};
 use keephouse_core::sql::{Query, ident, literal};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Topology};
 use keephouse_server::system;
 use serde::Deserialize;
@@ -309,7 +309,7 @@ impl WaitQuiet {
             self.patience.as_secs() / 60,
             busy.len(),
             node.name,
-            busy.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            few(busy)
         );
         let refusal = Refusal::new("still-busy", reason);
         Err(halt(&self.id, refusal.with_fix("Wait for these queries or cancel them, then run the command again")))
@@ -452,7 +452,7 @@ pub(crate) const FLUSH_ERRORS: &str = "SELECT DISTINCT concat(database, '.', tab
      extract(exception, '\\\\(([A-Z_]+)\\\\)'), ')') AS why FROM system.asynchronous_insert_log \
      WHERE status = 'FlushError' AND flush_time >= now() - {secs:UInt64} ORDER BY why LIMIT 10";
 
-async fn lost_inserts(cx: &OpCx, node: &Node) -> Result<u64> {
+pub(crate) async fn lost_inserts(cx: &OpCx, node: &Node) -> Result<u64> {
     #[derive(Deserialize)]
     struct Lost {
         n: u64,

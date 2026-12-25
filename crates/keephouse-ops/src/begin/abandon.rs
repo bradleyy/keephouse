@@ -300,12 +300,6 @@ impl OpenPorts {
     fn new(target: Target) -> Self {
         Self { id: format!("open-ports:{}", target.name()), target }
     }
-
-    async fn node(&self, cx: &OpCx) -> Result<Node> {
-        let topology = cx.cloud.topology(&cx.cluster).await?;
-        let node = self.target.find(&topology)?;
-        node.cloned().ok_or_else(|| Error::NotFound(format!("machine `{}`", self.target.name())))
-    }
 }
 
 #[async_trait]
@@ -323,12 +317,12 @@ impl Step for OpenPorts {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        let ports = listeners(cx.exec.as_ref(), &self.node(cx).await?).await?;
+        let ports = listeners(cx.exec.as_ref(), &self.target.get(cx).await?).await?;
         Ok(if ports.closed().next().is_none() { StepState::Done } else { StepState::Ready })
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
-        reopen(cx, &self.id, &self.node(cx).await?).await
+        reopen(cx, &self.id, &self.target.get(cx).await?).await
     }
 }
 

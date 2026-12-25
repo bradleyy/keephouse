@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::super::create::{CLOCK, DATABASES, GONE, MAY_READ_COLLECTIONS, PATCHES, SPECIAL};
-use super::super::flush::{LOST, PASS_ON, WAITING};
+use super::super::flush::{PASS_ON, WAITING};
 use super::super::job::JOBS;
 use super::super::machine::{CHECK_LABEL, DELETE_LABEL};
 use super::super::missing::{DETACHED_PARTS, STUCK};
@@ -28,6 +28,7 @@ use super::super::restore::{BEFORE_LABEL, DETACHED, ELSEWHERE, REFRESHED};
 use super::super::store::{
     ATTEMPTS, CHECK, CONTENTS, ENTRIES, FOLDERS, NEEDS_PERMISSION, PERMISSION, READ, STRANGE_BASES, WRITE,
 };
+use crate::steps::LOST_INSERTS;
 use crate::testing::{get, set, teach};
 
 const URL: &str = "https://bucket.s3.eu-west-1.amazonaws.com/x/sim/";
@@ -601,7 +602,7 @@ fn teach_ways(sim: &SimCluster, world: &Arc<Mutex<World>>) {
         Ok(rows(&["database", "name"], waiting.map(|(d, t, _)| vec![json!(d), json!(t)]).collect()))
     });
     // The fact `lost-inserts` is how many could not be written so far.
-    sim.on_sql(LOST, |ask, _| {
+    sim.on_sql(LOST_INSERTS, |ask, _| {
         let lost =
             ask.machine().files.get("/sim/lost-inserts").map(|file| String::from_utf8_lossy(&file.contents).parse());
         Ok(rows(&["n"], vec![vec![json!(lost.map_or(0u64, |lost| lost.unwrap()))]]))

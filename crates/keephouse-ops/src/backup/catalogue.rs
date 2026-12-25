@@ -3,7 +3,7 @@
 use std::fmt;
 
 use jiff::Timestamp;
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, size};
 use serde::{Deserialize, Serialize};
 
 use super::place::{Kind, parse_name};
@@ -122,17 +122,6 @@ impl Catalogue {
     }
 }
 
-pub(super) fn size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
-    let mut unit = 0;
-    let (mut whole, mut tenth) = (bytes, 0);
-    while whole >= 1000 && unit + 1 < UNITS.len() {
-        (whole, tenth) = (whole / 1000, whole % 1000 / 100);
-        unit += 1;
-    }
-    if unit == 0 { format!("{whole} B") } else { format!("{whole}.{tenth} {}", UNITS[unit]) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,14 +144,5 @@ mod tests {
         let lost = Backup::new("20261224T014327Z-incremental", "sim", Kind::Incremental, Timestamp::UNIX_EPOCH);
         let text = serde_json::to_string(&lost).unwrap();
         assert!(Backup::parse(&lost.name, &text).is_err(), "an incremental backup without a base");
-    }
-
-    #[test]
-    fn sizes_are_short() {
-        for (bytes, text) in
-            [(0, "0 B"), (999, "999 B"), (1234, "1.2 kB"), (84_200_000, "84.2 MB"), (u64::MAX, "18446744.0 TB")]
-        {
-            assert_eq!(size(bytes), text);
-        }
     }
 }

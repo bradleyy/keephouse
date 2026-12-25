@@ -5,8 +5,9 @@ use std::fmt;
 use keephouse_core::Result;
 use keephouse_core::event::Event;
 use keephouse_core::plan::OpCx;
+use keephouse_core::text::size;
 
-use super::catalogue::{Backup, Shard, size};
+use super::catalogue::{Backup, Shard};
 use super::machine::{Read, read_table};
 use super::place::Place;
 use super::store::{Item, Store};

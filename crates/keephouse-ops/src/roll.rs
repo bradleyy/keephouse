@@ -65,7 +65,7 @@ use std::time::Duration;
 use keephouse_bootstrap::Version;
 use keephouse_core::exec::Script;
 use keephouse_core::plan::{OpCx, Plan, Step};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Role, Topology};
 use keephouse_server::system;
 use tokio::time::{Instant, sleep};
@@ -301,10 +301,10 @@ async fn outage(cx: &OpCx, topology: &Topology, surveys: &[&Survey]) -> Result<V
             let alone: Vec<_> =
                 tables.iter().filter(|t| keeps_rows_alone(t)).map(|t| format!("{}.{}", t.database, t.name)).collect();
             if !alone.is_empty() {
-                let shown = alone.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                 let reason = format!(
-                    "{} tables on {name} do not replicate, so nobody can read them meanwhile: {shown}",
-                    alone.len()
+                    "{} tables on {name} do not replicate, so nobody can read them meanwhile: {}",
+                    alone.len(),
+                    few(&alone)
                 );
                 refusals.push(
                     Refusal::new("unreplicated-data", reason)
