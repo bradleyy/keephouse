@@ -144,8 +144,8 @@ database, rustango's next `dbmigrate make` writes a `drop_table` for it.
 
 `clickhouse make` compares the declared tables with what the migration files lead to, in a throwaway database, and
 writes the next file. Read it before you apply it: it says what a change costs and what it deletes. If a column is gone
-and a new one is there, it asks whether that is the same one: answer with `--renamed page_view.url=path` or `--dropped
-page_view.url`. Tables that no file of `make` has created are left alone.
+and a new one is there, it writes nothing until you say whether that is the same one, with `--renamed
+page_view.url=path` or `--dropped page_view.url`. Tables that no file of `make` has created are left alone.
 
 | Field | Column |
 |---|---|

@@ -6,19 +6,19 @@ Plan for cluster prod: bring hosts up to date with the migrations in migrations
 Database: shop, on ch-1-1:9000, ch-1-2:9000
 
 ch-1-2:9000
-  - The host joined after the migrations had run and has no table events
-    Runs: CREATE TABLE shop.events
-      (
-          `id` UInt64
-      )
-      ENGINE = MergeTree
-      ORDER BY id
-  - The table old is left over
-    Runs: DROP TABLE shop.old
+  - shop.events is missing on ch-1-2:9000: the host joined after the migrations
+    had run
+    Runs: CREATE TABLE shop.events (`id` UInt64) ENGINE = MergeTree ORDER BY id
+          SETTINGS index_granularity = 8192
+  - shop.old is still on ch-1-2:9000, and a migration dropped it: the host was
+    away and missed this: 0004_drop, step 1
+    Runs: DROP TABLE `shop`.`old` SYNC
     This deletes data for good.
 ch-2-1:9000
-  - The table facts lacks rows
-    Left to you: Copy the rows from ch-1-1:9000
+  - shop.facts does not replicate. It is empty on ch-2-1:9000 and has 1200 rows
+    on ch-1-1:9000: the host joined after the migrations had run
+    Left to you: keephouse never runs a step that changes rows a second time. If
+                 this host needs the rows, copy them
 
 Not known to be up to date:
   - ch-2-2:9000: connection refused

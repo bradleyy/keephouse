@@ -24,8 +24,8 @@ BACKUP                        SIZE     NEEDS                  CLICKHOUSE
 20261224T020000Z-incremental  1.5 GiB  20261223T020000Z-full  26.8.74.6
 
 What is not in them:
-  - 20261223T020000Z-full: The table app.log has no backup, because it is in
-    memory
+  - 20261223T020000Z-full: rows that only s1r2 has are not in the backup:
+    app.log
 ```
 
 ## What is in a backup

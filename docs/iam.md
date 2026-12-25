@@ -17,6 +17,7 @@ not let it.
 | `keephouse:shard`, `keephouse:replica` | servers | the macros `shard` and `replica` of the server |
 | `keephouse:keeper-id` | members of Keeper | the number of the member |
 | `keephouse:host` | machines | the host name that the other nodes use for this one |
+| `Name` | machines | what `kh` calls the node, such as `s1r1`. Without it, the instance id |
 | `keephouse:disk` | disks, except the root disk | `data`, or `other` when it holds no ClickHouse or Keeper data. A machine without any `data` disk needs `other` on its root disk |
 
 The machines run the SSM agent, and have `bash`, coreutils and `openssl`.

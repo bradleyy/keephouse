@@ -80,9 +80,9 @@ kh migrate settle MIGRATION --done|--not-run    say what is true when nobody els
 | Exit code | |
 |---|---|
 | 0 | done |
-| 1 | failed before the first step, or something could not be checked |
+| 1 | failed before the first step, or a host could not be asked, or a host is still behind after `repair` |
 | 2 | `check` found problems |
-| 65 | refused before changing anything |
+| 65 | refused before changing anything, or a wrong command line |
 | 69 | another run or a node operation has the lock |
 | 75 | stopped at a step. Once the reason is gone, the same command goes on from there |
 
@@ -95,13 +95,14 @@ Plan for cluster prod: run the pending migrations in migrations
 Database: shop, on ch-1-1:9000, ch-1-2:9000
 
   1. 0002_add_sku
-     - line 3: ALTER TABLE events ADD COLUMN sku String
+     - line 3: alter table events: add column sku
      Undo: kh migrate down 0002_add_sku
   2. 0003_retype
-     - line 3: ALTER TABLE events MODIFY COLUMN sku LowCardinality(String)
+     - line 3: alter table page_views: modify column path
        Writes columns again: 2000000 rows, 1.5 GiB, needs 1.5 GiB free and has
        1.0 TiB.
-       Queries go on meanwhile.
+       Reads and writes go on meanwhile. Later changes of this table wait until
+       it is done
      Undo: only by hand, because the file has no `-- down` part
 ```
 
@@ -154,16 +155,15 @@ hosts, shows what it would do, and asks:
 
 ```text
 ch-1-2:9000
-  - The host joined after the migrations had run and has no table events
-    Runs: CREATE TABLE shop.events
-      (
-          `id` UInt64
-      )
-      ENGINE = MergeTree
-      ORDER BY id
+  - shop.events is missing on ch-1-2:9000: the host joined after the migrations
+    had run
+    Runs: CREATE TABLE shop.events (`id` UInt64) ENGINE = MergeTree ORDER BY id
+          SETTINGS index_granularity = 8192
 ch-2-1:9000
-  - The table facts lacks rows
-    Left to you: Copy the rows from ch-1-1:9000
+  - shop.facts does not replicate. It is empty on ch-2-1:9000 and has 1200 rows
+    on ch-1-1:9000: the host joined after the migrations had run
+    Left to you: keephouse never runs a step that changes rows a second time. If
+                 this host needs the rows, copy them
 ```
 
 - It creates what is missing, from the definition on another host.
@@ -302,66 +302,57 @@ GRANT SELECT ON system.* TO migrator;
 
 ## Another language or framework
 
-Ruby on Rails, Laravel, Go or anything else can use `kh` as a program. Keep the SQL files in your repository, and run
-them when you deploy:
+Ruby on Rails, Laravel, Go or anything else can run `kh` as a program. Keep the SQL files in your repository, and
+apply them when you deploy:
 
 ```sh
 bin/rails db:migrate && kh migrate apply --yes
 ```
 
-`kh` does not know the migrations of your framework, so the order between the two is yours to choose. It finds the
-servers through [`kh.toml`](../README.md#configuration): machines on AWS by their tags, or a cluster from `kh local up`.
-It takes no plain addresses. A Rust program can give them, with the crate
-[`keephouse-migrate`](../crates/keephouse-migrate/src/lib.rs), which is the engine behind all of this and has an example
-at its top.
+`kh` does not know the migrations of your framework, so you choose the order between the two. It finds the servers
+through [`kh.toml`](../README.md#configuration): machines on AWS by their tags, or a cluster from `kh local up`. It
+takes no plain addresses. A Rust program can give them to the crate
+[`keephouse-migrate`](../crates/keephouse-migrate/src/lib.rs), the engine behind all of this. There is an example at
+its top.
 
-**Let your models write the files.** Print the tables that you want as JSON, and `kh migrate make` writes the migration
-that is missing. For example `schema.json`:
+**Let your models write the files.** Print the tables that you want as JSON, for example as `schema.json`:
 
 ```json
-{
-  "format": 1,
-  "tables": [
-    {
-      "name": "events",
-      "columns": [
-        {"name": "id", "type": "UInt64"},
-        {"name": "at", "type": "DateTime", "default": "now()"},
-        {"name": "sku", "type": "LowCardinality(String)"}
-      ],
-      "engine": "ReplicatedMergeTree",
-      "order_by": ["sku", "id"]
-    }
-  ]
-}
+{"format": 1, "tables": [{
+  "name": "events",
+  "columns": [
+    {"name": "id", "type": "UInt64"},
+    {"name": "at", "type": "DateTime", "default": "now()"},
+    {"name": "sku", "type": "LowCardinality(String)"}
+  ],
+  "engine": "ReplicatedMergeTree",
+  "order_by": ["sku", "id"]
+}]}
 ```
 
 ```sh
-kh migrate make --schema schema.json            # write the next file. Read it before you apply it
+kh migrate make --schema schema.json            # writes the next file. Read it before you apply it
 kh migrate make --schema schema.json --check    # in CI: exits with 65 if a file is missing
 ```
 
-`--schema -` reads standard input. If a column is gone and another one is new, `make` asks whether that is a rename:
-answer with `--renamed events.sku=code` or `--dropped events.sku`. All keys are in
-[schema.md](../crates/keephouse-migrate/src/generate/schema.md).
+`make` compares in throwaway databases on one of your servers, and needs [rights](#for-make) for that. If a column is
+gone and another one is new, it stops: run it again with `--renamed events.sku=code` or `--dropped events.sku`.
+`--schema -` reads standard input. All keys are in [schema.md](../crates/keephouse-migrate/src/generate/schema.md).
 
-**Read the answers.** With `--json`, `plan`, `status` and `check` print one object. This is a plan, with line breaks
-added:
+**Read the answers.** Go by the [exit code](#commands) first. With `--json`, `plan`, `status` and `check` print one
+object. This is a plan, with line breaks added and the fingerprint cut short:
 
 ```json
 {"format":1,"cluster":"main","database":"shop","hosts":["ch-1-1:9000","ch-1-2:9000"],"direction":"up",
  "migrations":[{"id":"0002_add_sku","file":"migrations/0002_add_sku.sql","resumes":false,"steps":[
-   {"step":1,"line":3,"title":"ALTER TABLE events ADD COLUMN sku String","fingerprint":"a1","route":{"route":"once"},
+   {"step":1,"line":3,"title":"alter table events: add column sku","fingerprint":"8def7e9d","route":{"route":"once"},
     "rewrites":"nothing","undo":"down","destroys":false,"unsettled":false}]}],
  "refusals":[],"warnings":[]}
 ```
 
-- `status` gives each migration a `state`: `applied`, `pending`, `partly`, `file-changed` or `file-missing`.
-- `check` has `findings`, and in `unchecked` what it could not look at.
-- `apply`, `down` and `repair` print one line for each event.
-- An error is a line with the event `error` and with `message`, `refusals`, `next` (what to do) and `exit_code`.
+`apply` prints a line for each event. The last one is `plan-finished`, or `error` with `message`, `refusals`, `next`
+(what to do) and `exit_code`. Without either, the run was cut off.
 
-Go by the [exit code](#commands) first. Fields and events may be added within a `format`, so ignore what you do not
-know. The commands of rustango, Cot and Django print the engine's own events: `started`, `migration-started`,
-`step-started`, `step-waiting`, `step-finished`, `migration-finished`, `waiting-for-lock`, `warning`, and at the end
-`finished` or `failed`.
+The fields of these objects are in [report.rs](../crates/keephouse-migrate/src/report.rs), and so are the events that the
+commands of rustango and Cot print, from `started` to `finished` or `failed`. New fields and events may come without a
+new `format`, so ignore what you do not know.

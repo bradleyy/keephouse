@@ -288,9 +288,9 @@ the one that renames.
 is what the line `format = 1` is for. Leave it as it is. If you edit a migration after it has run, `migrate` refuses
 until you restore the file.
 
-**A new sorting key**, another engine or partition, and another type of a column in a key need [a copy of the
-table](../../docs/migrations.md#rebuilds). It runs while the table is in use. The old one stays as `..._before_...`
-until you drop it.
+**A new sorting key**, another engine or partition, another type of a column in a key, and a few settings such as
+`index_granularity` need [a copy of the table](../../docs/migrations.md#rebuilds). It runs while the table is in use.
+The old one stays as `..._before_...` until you drop it.
 
 ### Deploy
 
@@ -342,7 +342,8 @@ clickhouse settle MIGRATION --done     say what is true when nobody else can tel
 
 All of them take `--json` and `--leave-behind HOST`. `plan`, `repair` and `settle` take `--wait SECONDS`. `repair` shows
 what it would do and asks; `--plan` stops there, `--yes` does not ask, and `--confirm DATABASE` agrees to deleting data
-as well.
+as well. The [exit codes](../../docs/migrations.md#commands) are those of `kh migrate`, but a wrong command line exits
+with 2.
 
 ### Rights
 
