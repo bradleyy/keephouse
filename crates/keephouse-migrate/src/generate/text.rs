@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use keephouse_core::sql::literal;
-use keephouse_sql::{TokenKind, Tokens, split};
+use keephouse_sql::{TokenKind, Tokens};
 
 /// These words stand here in this very case. The server writes its keywords in capitals, so `ttl` is a
 /// column.
@@ -83,23 +83,53 @@ pub(super) fn moved(text: &str, from: &str, to: Option<&str>) -> String {
     edited(text, names(&words, from, to).into_iter().chain(strings).collect())
 }
 
+/// Where a table may stand in a query that the server printed, and whether it may also be a column, as
+/// after IN.
+fn table_places(words: &Tokens<'_>) -> Vec<(usize, bool)> {
+    let before = |at: usize, by: usize| at.checked_sub(by).map_or("", |at| words.text(at));
+    let mut found = Vec::new();
+    // Whether the last clause is a FROM or JOIN: here, and around each open bracket.
+    let mut in_from = vec![false];
+    for at in 0..words.len() {
+        let previous = before(at, 1);
+        let here = in_from.last().copied().unwrap_or_default();
+        let clause = match words.text(at) {
+            "FROM" | "JOIN" => Some(!matches!(previous, "ARRAY" | "DISTINCT" | "FILL")),
+            "SELECT" | "ON" | "USING" | "PREWHERE" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "QUALIFY" | "ORDER"
+            | "LIMIT" | "SETTINGS" => Some(false),
+            _ => None,
+        };
+        match (words.text(at), clause) {
+            ("(", _) => in_from.push(here),
+            (")", _) => drop(in_from.pop()),
+            (_, Some(clause)) => {
+                in_from.pop();
+                in_from.push(clause);
+            }
+            _ if previous == "IN" => found.push((at, true)),
+            _ if previous == "(" && before(at, 2) == "IN" => {
+                // `IN (a.b, 1)` holds values.
+                found.extend((words.text(at + 3) == ")").then_some((at, true)));
+            }
+            _ if here && matches!(previous, "FROM" | "JOIN" | "," | "(") => found.push((at, false)),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The edits that move the tables that a query reads. `from` may be any name, also that of a table or an
 /// alias, so only its place says that a word is the database.
 pub(super) fn tables(query: &str, from: &str, to: &str) -> Vec<(Range<usize>, String)> {
     let words = Tokens::of(query);
     let is_from = |at: usize| words.name(at).as_deref() == Some(from);
     let is_pair = |at: usize| is_from(at) && words.text(at + 1) == ".";
-    let statements = split(query).unwrap_or_default();
-    let sources = statements.first().map(|statement| statement.describe().reads.sources).unwrap_or_default();
     // Something else has the same name, a table or an alias. Then `id IN (ev.b)` may mean its column.
     let has_twin = (0..words.len()).any(|at| is_from(at) && words.text(at + 1) != ".");
-    let is_table = |at: usize| {
-        let start = words.span(at..at + 1).start;
-        sources.iter().any(|source| source.at.start == start && (source.certain || !has_twin))
-    };
-    let found: Vec<(usize, String)> = (0..words.len())
-        .filter(|at| is_pair(*at) && is_table(*at))
-        .filter_map(|at| Some((at, words.name(at + 2)?)))
+    let found: Vec<(usize, String)> = table_places(&words)
+        .into_iter()
+        .filter(|(at, may_be_column)| is_pair(*at) && !(*may_be_column && has_twin))
+        .filter_map(|(at, _)| Some((at, words.name(at + 2)?)))
         .collect();
     // `database.table.column` means the same without the database, and a file is written without it.
     let columns = (0..words.len()).filter(|at| {
@@ -228,13 +258,12 @@ mod tests {
                 "SELECT 1 FROM new.a WHERE id IN new.b UNION ALL SELECT ev.id FROM new.c"
             }),
             (
-                "SELECT 1 FROM cluster('c', ev.a) AS x, remote(ev.b, 'ev.c') JOIN ev.d USING (id)",
-                // The first argument is an address or a cluster.
-                "SELECT 1 FROM cluster('c', new.a) AS x, remote(ev.b, 'ev.c') JOIN new.d USING (id)",
+                "SELECT 1 FROM cluster('c', ev.a) AS x, remote('ev.b', 'ev.c') JOIN ev.d USING (id)",
+                "SELECT 1 FROM cluster('c', new.a) AS x, remote('ev.b', 'ev.c') JOIN new.d USING (id)",
             ),
             // The server puts brackets around the name.
-            ("SELECT id IN (ev.b), in(1, ev.c) FROM ev.a WHERE id IN (ev.b)", {
-                "SELECT id IN (new.b), in(1, new.c) FROM new.a WHERE id IN (new.b)"
+            ("SELECT id IN (ev.b), ev.n FROM ev.a WHERE id IN (ev.b)", {
+                "SELECT id IN (new.b), ev.n FROM new.a WHERE id IN (new.b)"
             }),
             ("SELECT id FROM ev.a AS ev WHERE id IN (ev.list)", "SELECT id FROM new.a AS ev WHERE id IN (ev.list)"),
             ("SELECT id FROM ev.ev WHERE id IN (ev.list)", "SELECT id FROM new.ev WHERE id IN (ev.list)"),

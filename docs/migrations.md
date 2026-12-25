@@ -110,9 +110,10 @@ What is sent where, and why:
   refused then or makes them twice. Otherwise they go through ON CLUSTER.
 - An INSERT, UPDATE or DELETE that reads other tables waits until the replicas it reads from have fetched what was there
   when it began to wait. If one does not catch up, the step stops with `replica-behind` and nothing was sent.
-  This looks at the tables that the statement and the views in it name. It does not see what a function written in SQL, a
-  row policy or a view behind the target reads, nor that a dictionary was loaded before the rows came. After such a
-  change, put the INSERT into a migration of its own and apply that once the replicas have caught up.
+  This looks at the tables that the statement and the views in it name. A column with the name of a table counts too, and
+  with `merge()` or `remote()` every table does. It does not see what a function written in SQL, a row policy or a view
+  behind the target reads, nor that a dictionary was loaded before the rows came. After such a change, put the INSERT
+  into a migration of its own and apply that once the replicas have caught up.
 - UPDATE and DELETE get the extra condition `AND 'keephouse:...' != ''`. It is always true, and lets keephouse find
   their mutation later.
 

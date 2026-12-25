@@ -1,3 +1,5 @@
+OPTIMIZE TABLE shop.t PARTITION 1 FINAL DEDUPLICATE BY a, b;
+OPTIMIZE TABLE t ON CLUSTER c FINAL;
 INSERT INTO t (a, `values`, format) VALUES (1, 'a;b', $$c;d$$), (2, 'e''; f', '\\;');
 INSERT INTO t VALUES (1), -- one;
  (2) /* two; */;

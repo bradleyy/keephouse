@@ -17,7 +17,7 @@ use keephouse_core::keeper::{Keeper, Member, MemberRole, MemberStatus, Versioned
 use keephouse_core::lease::{Holder, KeeperLease, Lease};
 use keephouse_core::plan::StopFlag;
 use keephouse_core::{Node, NodeId};
-use keephouse_keeper::{KeeperClient, KeeperError, Presence, caught_up, observe, wait_caught_up, wait_member};
+use keephouse_keeper::{KeeperClient, KeeperError, caught_up, observe, wait_caught_up};
 use keephouse_testkit::{SimCluster, contract};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -237,6 +237,32 @@ fn image(version: &str) -> String {
 fn server_image(version: &str) -> String {
     let flavor = if version == "26.12" { "-ubuntu" } else { "" };
     format!("clickhouse/clickhouse-server:{version}{flavor}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Presence {
+    Present,
+    Absent,
+}
+
+/// Until the member list has, or no longer has, this member. `via` are nodes to ask, in turn. A reply to a
+/// change is no proof, and neither is what the member says about itself.
+async fn wait_member(keeper: &dyn Keeper, via: &[Node], id: u32, want: Presence, patience: Duration) -> Result<()> {
+    let seen = async {
+        loop {
+            for node in via {
+                if let Ok(members) = keeper.members(node).await {
+                    if members.iter().any(|m| m.id == id) == (want == Presence::Present) {
+                        return;
+                    }
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let what = format!("Keeper member {id} to be {want:?}");
+    tokio::time::timeout(patience, seen).await.map_err(|_| Error::Timeout { what, after: patience })
 }
 
 /// Ask for a member until the list has it: a new Keeper needs a moment to start, and Keeper can drop a request

@@ -10,8 +10,8 @@ use common::{As, Cluster, Dies, NEWEST, Remembers};
 use keephouse_core::sql::{Query, Sql as _};
 use keephouse_core::{Error, Node};
 use keephouse_schema::{
-    Completeness, Difference, Inventory, Key, Kind, LostParts, Report, Secrets, Stored, copy, copy_only, diff,
-    lost_parts, observe_removal, prove_complete,
+    Completeness, Difference, Inventory, Kind, Left, LostParts, Report, Secrets, Stored, copy, diff, lost_parts,
+    observe_removal, prove_complete,
 };
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -59,10 +59,8 @@ async fn inventories(cluster: &Cluster) -> Vec<Inventory> {
     all
 }
 
-/// Everything that differs, except that some tables do not replicate.
 async fn drift(cluster: &Cluster) -> Vec<String> {
-    let found = diff(&inventories(cluster).await).drift.into_iter();
-    found.filter(|d| !matches!(d.difference, Difference::NotReplicated { .. })).map(|d| d.to_string()).collect()
+    diff(&inventories(cluster).await).iter().map(ToString::to_string).collect()
 }
 
 async fn every_kind_of_object_reaches_an_empty_node(images: [&'static str; 2]) {
@@ -81,7 +79,7 @@ async fn every_kind_of_object_reaches_an_empty_node(images: [&'static str; 2]) {
 
     let lost_before = lost_parts(&cluster, &source).await.unwrap();
     let report = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
-    assert!(report.is_complete(), "{report}");
+    assert!(report.is_complete(), "{report:?}");
     assert_eq!(drift(&cluster).await, [""; 0]);
 
     assert_eq!(cluster.value(&target, RIGHTS).await, cluster.value(&source, RIGHTS).await);
@@ -127,16 +125,13 @@ async fn every_kind_of_object_reaches_an_empty_node(images: [&'static str; 2]) {
     }
     assert_eq!(copied.objects.iter().any(|object| object.key.kind == Kind::Handler), images == NEWEST);
 
-    // The data follows, and only what does not replicate stays behind.
+    // The data follows.
     let proof = prove_complete(&cluster, &target, std::slice::from_ref(&source), &lost_before, Duration::from_secs(60));
     let proof = proof.await;
-    assert!(proof.is_complete(), "{proof}");
-    assert!(proof.tables.len() > 10, "{proof}");
+    assert!(proof.is_complete(), "{proof:?}");
+    assert!(proof.tables.len() > 10, "{proof:?}");
     cluster.until(&target, "SELECT count() FROM db1.src", "1000").await;
     cluster.until(&target, "SELECT count() FROM rep.t", "1").await;
-    let mut alone: Vec<String> = report.rows_not_copied.iter().map(ToString::to_string).collect();
-    alone.sort();
-    assert_eq!(alone, ["table db1.nested_local", "table db1.z_join"]);
 
     // Both views were there before the queue handed out its first message.
     let readers = "SELECT toString(arraySort(dependencies_table)) FROM system.tables WHERE name = 'kafka_in_keeper'";
@@ -158,7 +153,7 @@ async fn every_kind_of_object_reaches_an_empty_node(images: [&'static str; 2]) {
         let marks = format!("SELECT toString(groupUniqArray(log_comment)) FROM system.query_log WHERE {what}");
         assert_eq!(cluster.value(node, &marks).await, "['keephouse:schema']", "{what}");
     }
-    let shown = format!("{report}{report:?}{copied:?}{}", serde_json::to_string(&copied).unwrap());
+    let shown = format!("{report:?}{copied:?}{}", serde_json::to_string(&copied).unwrap());
     assert!(logs.contains("two_passwords") && queries.contains("SELECT"), "the logs are not where they should be");
     for secret in SECRETS {
         for (place, text) in [("server log", &logs), ("query log", &queries), ("report", &shown)] {
@@ -170,7 +165,7 @@ async fn every_kind_of_object_reaches_an_empty_node(images: [&'static str; 2]) {
     cluster.stop(&target.name).await;
     cluster.restart(&target.name).await;
     let again = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
-    assert!(again.is_complete(), "{again}");
+    assert!(again.is_complete(), "{again:?}");
     assert_eq!(again.applied, ["CREATE TABLE memory_db.t (`a` UInt64) ENGINE = Memory"]);
 }
 
@@ -195,14 +190,14 @@ async fn two_replica_sets_with_one_name_are_found(images: [&'static str; 2]) {
     assert!(found[0].starts_with("table shadow.t: the replicas do not share their rows"), "{found:?}");
 
     let report = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
-    assert!(report.applied.is_empty() && report.left.len() == 1, "{report}");
-    assert!(report.left[0].reason.contains("do not share their rows"), "{report}");
+    assert!(report.applied.is_empty() && report.left.len() == 1, "{report:?}");
+    assert!(report.left[0].reason.contains("do not share their rows"), "{report:?}");
     assert_eq!(cluster.value(&target, "SELECT count() FROM shadow.t").await, "20");
 
     let peers = std::slice::from_ref(&source);
     let proof = prove_complete(&cluster, &target, peers, &LostParts::new(), Duration::ZERO).await;
-    let Completeness::Incomplete { reasons } = &proof.tables[0].state else { panic!("{proof}") };
-    assert!(reasons[0].contains("does not share its rows with s01r1"), "{proof}");
+    let Completeness::Incomplete { reasons } = &proof.tables[0].state else { panic!("{proof:?}") };
+    assert!(reasons[0].contains("does not share its rows with s01r1"), "{proof:?}");
 
     // The one peer has one of the two tables, so it cannot replace the source.
     let removal = observe_removal(&cluster, &source, &[target]).await.unwrap();
@@ -229,7 +224,7 @@ async fn shards_that_share_replica_names_are_kept_apart(images: [&'static str; 2
 
     let peers = std::slice::from_ref(&first);
     let proof = prove_complete(&cluster, &second, peers, &LostParts::new(), Duration::from_secs(30)).await;
-    assert!(proof.is_complete() && proof.tables.len() == 1, "{proof}");
+    assert!(proof.is_complete() && proof.tables.len() == 1, "{proof:?}");
 
     // r1 of shard 01 has nothing that r2 lacks. What r1 of shard 02 has must not be counted.
     let removal = observe_removal(&cluster, &first, std::slice::from_ref(&second)).await.unwrap();
@@ -329,8 +324,8 @@ async fn a_node_that_missed_ddl_is_repaired(images: [&'static str; 2]) {
     let report = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
     // The two things nobody may do for the operator, and the one thing that is only reported.
     let left: Vec<String> = report.left.iter().map(|left| left.key.to_string()).collect();
-    assert_eq!(left, ["table db.local", "table db.logs"], "{report}");
-    assert!(report.left[1].reason.contains("a new table could read again what the old one has read"), "{report}");
+    assert_eq!(left, ["table db.local", "table db.logs"], "{report:?}");
+    assert!(report.left[1].reason.contains("a new table could read again what the old one has read"), "{report:?}");
     let mut found = drift(&cluster).await;
     found.retain(|d| !d.starts_with("table db.local: differs") && !d.starts_with("table db.logs: differs"));
     assert_eq!(found, ["table db.dropped: missing on s01r1, exists on s01r2"]);
@@ -351,9 +346,9 @@ async fn a_node_that_missed_ddl_is_repaired(images: [&'static str; 2]) {
     cluster.run(&target, "ALTER TABLE db.local ADD COLUMN v UInt64").await;
     cluster.run(&target, "DROP TABLE db.logs SYNC").await;
     let made = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
-    assert!(made.is_complete() && made.applied.len() == 1, "{made}");
+    assert!(made.is_complete() && made.applied.len() == 1, "{made:?}");
     let again = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
-    assert!(again.is_complete() && again.applied.is_empty(), "{again}");
+    assert!(again.is_complete() && again.applied.is_empty(), "{again:?}");
 }
 
 /// A user who may not see everything gets a refusal, not a short list.
@@ -406,18 +401,13 @@ async fn a_partial_view_and_hidden_secrets_are_refused(images: [&'static str; 2]
     let exists = "SELECT count() FROM system.tables WHERE database = 'db'";
     assert_eq!(cluster.value(&target, exists).await, "0");
 
-    // That does not stop what has no password in it.
-    let table = Key { kind: Kind::Table, database: Some("db".into()), name: "hidden".into() };
-    let report = copy_only(&remembers, &source, &target, Secrets::Send, &[table].into()).await.unwrap();
-    assert!(report.is_complete() && report.applied.len() == 1, "{report}");
-    assert_eq!(report.rows_not_copied.len(), 1, "{report}");
-    assert_eq!(cluster.value(&target, exists).await, "1");
     // Whether two hidden passwords are the same stays unknown without reading them, and that is said.
     let report = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
-    assert!(report.is_complete() && !report.to_string().contains("of named collection nc"), "{report}");
+    let is_unknown = |report: &Report| report.not_compared.iter().any(|key| key.to_string() == "named collection nc");
+    assert!(report.is_complete() && !is_unknown(&report), "{report:?}");
     let report = copy(&remembers, &source, &target, Secrets::Send).await.unwrap();
-    assert!(report.is_complete() && report.applied.is_empty(), "{report}");
-    assert!(report.to_string().contains("Not compared: the password or other hidden value of named collection nc"));
+    assert!(report.is_complete() && report.applied.is_empty(), "{report:?}");
+    assert!(is_unknown(&report), "{report:?}");
 }
 
 /// A new machine under the name of the old one, as after a replacement.
@@ -438,22 +428,22 @@ async fn a_new_machine_with_an_old_name_says_what_is_in_the_way(images: [&'stati
         INSERT INTO rep.t VALUES (1)").await;
     let report = copy(&cluster, &source, &target, Secrets::Avoid).await.unwrap();
     // The one table whose disk the target does not have is reported, and stops nothing else.
-    assert_eq!(report.left.len(), 1, "{report}");
-    assert!(report.left[0].reason.contains("only_here"), "{report}");
+    assert_eq!(report.left.len(), 1, "{report:?}");
+    assert!(report.left[0].reason.contains("only_here"), "{report:?}");
     cluster.run(&source, "DROP TABLE db.elsewhere SYNC").await;
 
     // Dropped without SYNC, a table is still there for a while.
     cluster.run(&target, "DROP TABLE db.t").await;
     let report = copy(&cluster, &source, &target, Secrets::Avoid).await.unwrap();
-    assert_eq!(report.left.len(), 1, "{report}");
-    assert!(report.left[0].fix.as_ref().is_some_and(|fix| fix.contains("without SYNC")), "{report}");
+    assert_eq!(report.left.len(), 1, "{report:?}");
+    assert!(report.left[0].fix.as_ref().is_some_and(|fix| fix.contains("without SYNC")), "{report:?}");
 
     cluster.replace(&target).await;
     let report = copy(&cluster, &source, &target, Secrets::Avoid).await.unwrap();
     let left: Vec<String> = report.left.iter().map(|left| left.key.to_string()).collect();
-    assert_eq!(left, ["database rep", "table db.t"], "{report}");
+    assert_eq!(left, ["database rep", "table db.t"], "{report:?}");
     for left in &report.left {
-        assert!(left.fix.as_ref().is_some_and(|fix| fix.contains("DROP")), "{report}");
+        assert!(left.fix.as_ref().is_some_and(|fix| fix.contains("DROP")), "{report:?}");
     }
     // Keeper gives up on the old machine when its session ends.
     cluster.until(&source, "SELECT toUInt64(active_replicas) FROM system.replicas WHERE database = 'db'", "1").await;
@@ -462,9 +452,9 @@ async fn a_new_machine_with_an_old_name_says_what_is_in_the_way(images: [&'stati
     cluster.run(&source, "SYSTEM DROP DATABASE REPLICA 'r2' FROM SHARD '01' FROM DATABASE rep").await;
     cluster.run(&source, "SYSTEM DROP REPLICA 'r2'").await;
     let report = copy(&cluster, &source, &target, Secrets::Avoid).await.unwrap();
-    assert!(report.is_complete(), "{report}");
+    assert!(report.is_complete(), "{report:?}");
     let proof = prove_complete(&cluster, &target, &[source], &LostParts::new(), Duration::from_secs(60)).await;
-    assert!(proof.is_complete() && proof.tables.len() == 2, "{proof}");
+    assert!(proof.is_complete() && proof.tables.len() == 2, "{proof:?}");
 }
 
 /// What nodes keep in Keeper arrives by itself, if both are set up that way.
@@ -503,15 +493,15 @@ async fn objects_in_keeper_are_not_copied(images: [&'static str; 2]) {
     let report = copy(&cluster, &source, &same, Secrets::Avoid).await.unwrap();
     // The table comes with its database, and what is in Keeper is there already.
     let created: Vec<&str> = report.applied.iter().filter(|s| s.starts_with("CREATE")).map(String::as_str).collect();
-    assert_eq!(created[0], "CREATE ROLE by_hand IN `local_directory`", "{report}");
+    assert_eq!(created[0], "CREATE ROLE by_hand IN `local_directory`", "{report:?}");
     let created: Vec<Option<&str>> = created.iter().map(|s| s.split(' ').nth(2)).collect();
-    assert_eq!(created, ["by_hand", "`db`", "`rep`", "db.t_local"].map(Some), "{report}");
-    assert!(report.is_complete(), "{report}");
+    assert_eq!(created, ["by_hand", "`db`", "`rep`", "db.t_local"].map(Some), "{report:?}");
+    assert!(report.is_complete(), "{report:?}");
     cluster.until(&same, "SELECT count() FROM system.tables WHERE database = 'rep'", "1").await;
     // A user moved to local files would miss every later change.
     let report = copy(&cluster, &source, &other, Secrets::Send).await.unwrap();
-    assert_eq!(report.left.len(), 1, "{report}");
-    assert!(report.left[0].reason.contains("s01r3 has no such storage"), "{report}");
+    assert_eq!(report.left.len(), 1, "{report:?}");
+    assert!(report.left[0].reason.contains("s01r3 has no such storage"), "{report:?}");
 }
 
 /// The statement in `… run X there …` or `… run X on s01r2`.
@@ -558,7 +548,7 @@ async fn a_distributed_table_is_replaced_without_losing_a_row(images: [&'static 
     };
     let (inserted, report) = tokio::join!(cluster.execute(&target, &insert), later);
     inserted.unwrap();
-    assert!(report.is_complete(), "{report}");
+    assert!(report.is_complete(), "{report:?}");
     cluster.until(&source, "SELECT uniqExact(id) FROM db.t", "40").await;
     assert_eq!(cluster.value(&target, leftovers).await, "0");
 
@@ -579,7 +569,7 @@ async fn a_distributed_table_is_replaced_without_losing_a_row(images: [&'static 
             assert!(refusals[0].fix.as_ref().unwrap().contains("Run the same command again"), "{refusals:?}");
             assert_eq!(dies.in_vain.load(Ordering::Relaxed), 1);
             let report = copy_all().await;
-            assert!(report.is_complete(), "after {after}: {report}");
+            assert!(report.is_complete(), "after {after}: {report:?}");
         }
         assert_eq!(cluster.value(&target, leftovers).await, "0", "after {after}");
         cluster.until(&source, &format!("SELECT count() FROM db.t WHERE id = {}", 1000 + after), "1").await;
@@ -598,15 +588,15 @@ async fn a_distributed_table_is_replaced_without_losing_a_row(images: [&'static 
     cluster.shell(&target, &damage).await;
     for _ in 0..2 {
         let report = copy_all().await;
-        assert_eq!(report.left.len(), 1, "{report}");
-        assert_eq!(report.left[0].key.name, "d.keephouse", "{report}");
-        assert!(report.left[0].reason.contains("damaged files with rows it never sent"), "{report}");
-        assert!(report.left[0].fix.as_ref().unwrap().contains("system.distribution_queue"), "{report}");
+        assert_eq!(report.left.len(), 1, "{report:?}");
+        assert_eq!(report.left[0].key.name, "d.keephouse", "{report:?}");
+        assert!(report.left[0].reason.contains("damaged files with rows it never sent"), "{report:?}");
+        assert!(report.left[0].fix.as_ref().unwrap().contains("system.distribution_queue"), "{report:?}");
     }
     assert_eq!(cluster.shell(&target, &format!("{files} | wc -l")).await, "1");
     cluster.shell(&target, &format!("{files} -delete")).await;
     let report = copy_all().await;
-    assert!(report.is_complete(), "{report}");
+    assert!(report.is_complete(), "{report:?}");
     assert_eq!(cluster.value(&target, leftovers).await, "0");
 }
 
@@ -650,7 +640,7 @@ async fn rights_follow_the_source(images: [&'static str; 2]) {
     cluster.run(&source, "GRANT SELECT ON pay.* TO analyst").await;
     let report = copy_all().await;
     assert_eq!(report.applied, ["GRANT SELECT ON pay.* TO analyst"]);
-    assert!(report.is_complete() && same().await, "{report}");
+    assert!(report.is_complete() && same().await, "{report:?}");
     // This one cannot be sent without lifting another. The operator chooses the moment.
     cluster.script(&source, "REVOKE SELECT ON pay.* FROM analyst").await;
     assert!(copy_all().await.is_complete());
@@ -658,7 +648,7 @@ async fn rights_follow_the_source(images: [&'static str; 2]) {
         .script(&source, "GRANT SELECT ON *.* TO analyst WITH GRANT OPTION; REVOKE SELECT ON pay.* FROM analyst")
         .await;
     let report = copy_all().await;
-    assert!(report.applied.is_empty() && report.left.len() == 1, "{report}");
+    assert!(report.applied.is_empty() && report.left.len() == 1, "{report:?}");
     let by_hand = report.left[0].fix.as_ref().unwrap();
     let by_hand = by_hand.split_once("run there ").unwrap().1.rsplit_once("; and then").unwrap().0;
     assert_eq!(cluster.value(&target, may_read).await, "1");
@@ -679,15 +669,15 @@ async fn rights_follow_the_source(images: [&'static str; 2]) {
         )
         .await;
     let report = copy_all().await;
-    assert!(report.applied.is_empty() && !report.is_complete(), "{report}");
-    assert_eq!(report.left.len(), 4, "{report}");
-    let extra: Vec<String> = report.extra.iter().map(|extra| extra.key.to_string()).collect();
-    assert_eq!(extra, ["table db.t2"], "{report}");
-    for left in report.left.iter().chain(&report.extra) {
+    assert!(report.applied.is_empty() && !report.is_complete(), "{report:?}");
+    assert_eq!(report.left.len(), 4, "{report:?}");
+    // The table just stays.
+    cluster.run(&target, "DROP TABLE db.t2 SYNC").await;
+    for left in &report.left {
         cluster.script(&target, advice(left.fix.as_ref().unwrap())).await;
     }
     let report = copy_all().await;
-    assert!(report.is_complete() && report.applied.is_empty() && report.extra.is_empty(), "{report}");
+    assert!(report.is_complete() && report.applied.is_empty(), "{report:?}");
     assert!(same().await);
 
     // No statement reaches a role once a user has its name.
@@ -699,8 +689,8 @@ async fn rights_follow_the_source(images: [&'static str; 2]) {
         .await;
     let before = cluster.value(&target, RIGHTS).await;
     let report = copy_all().await;
-    assert!(report.applied.is_empty() && report.left.len() == 1, "{report}");
-    assert!(report.to_string().contains("role admin: its rights differ, and s01r2 has a user of the same name"));
+    assert!(report.applied.is_empty() && report.left.len() == 1, "{report:?}");
+    assert!(report.left[0].reason.contains("s01r2 has a user of the same name"), "{report:?}");
     assert_eq!(cluster.value(&target, RIGHTS).await, before);
     let found = drift(&cluster).await;
     assert_eq!(found, ["GRANT SELECT ON db.* TO admin (the role): missing on s01r2, exists on s01r1"]);
@@ -708,7 +698,7 @@ async fn rights_follow_the_source(images: [&'static str; 2]) {
         cluster.run(node, "ALTER ROLE admin RENAME TO admins").await;
     }
     let report = copy_all().await;
-    assert!(report.is_complete() && same().await, "{report}");
+    assert!(report.is_complete() && same().await, "{report:?}");
 }
 
 /// A role called like the user must not get the user's rights when the user cannot be created.
@@ -728,8 +718,9 @@ async fn a_user_that_cannot_be_created_gives_its_rights_to_nobody(images: [&'sta
         .await;
     let report = copy(&cluster, &source, &target, Secrets::Avoid).await.unwrap();
     let left: Vec<String> = report.left.iter().map(|left| left.key.to_string()).collect();
-    assert!(report.applied.is_empty() && left.contains(&"user admin".to_owned()), "{report}");
-    assert!(report.to_string().contains("user admin could not be created, so it was not sent"), "{report}");
+    assert!(report.applied.is_empty() && left.contains(&"user admin".to_owned()), "{report:?}");
+    let is_unsent = |left: &Left| left.reason.contains("user admin could not be created, so it was not sent");
+    assert!(report.left.iter().any(is_unsent), "{report:?}");
     let rights = "SELECT (SELECT count() FROM system.grants WHERE role_name = 'admin')
         + (SELECT count() FROM system.role_grants WHERE role_name = 'admin')";
     assert_eq!(cluster.value(&target, rights).await, "0");
@@ -778,12 +769,12 @@ async fn tables_that_were_renamed_are_found_again(images: [&'static str; 2]) {
         .await;
     let report = copy_all().await;
     // A table with that name may have rows, so nobody but the operator removes it.
-    assert_eq!(report.left.len(), 1, "{report}");
-    assert!(report.left[0].reason.contains("s01r2 has a table with this name"), "{report}");
-    assert!(report.applied.iter().all(|text| text.starts_with("RENAME") || text.starts_with("EXCHANGE")), "{report}");
+    assert_eq!(report.left.len(), 1, "{report:?}");
+    assert!(report.left[0].reason.contains("s01r2 has a table with this name"), "{report:?}");
+    assert!(report.applied.iter().all(|text| text.starts_with("RENAME") || text.starts_with("EXCHANGE")), "{report:?}");
     cluster.run(&target, advice(report.left[0].fix.as_ref().unwrap())).await;
     let report = copy_all().await;
-    assert!(report.is_complete() && report.extra.is_empty(), "{report}");
+    assert!(report.is_complete(), "{report:?}");
     assert_eq!(drift(&cluster).await, [""; 0]);
     // The rows went with their tables.
     let rows = "SELECT toString(tuple((SELECT any(id) FROM db.a), (SELECT any(id) FROM db.b),
@@ -817,7 +808,7 @@ async fn a_secret_that_differs_is_noticed_in_every_place(images: [&'static str; 
     }
     let differing = async || {
         let mut found = Vec::new();
-        for drift in diff(&inventories(&cluster).await).drift {
+        for drift in diff(&inventories(&cluster).await) {
             assert!(matches!(drift.difference, Difference::HiddenValue { .. }), "{drift}");
             found.push(drift.key.to_string());
         }
@@ -831,7 +822,7 @@ async fn a_secret_that_differs_is_noticed_in_every_place(images: [&'static str; 
     let report = copy(&cluster, &source, &target, Secrets::Send).await.unwrap();
     let by_hand: Vec<&str> =
         expected.iter().copied().filter(|name| ["database elsewhere", "handler h"].contains(name)).collect();
-    assert_eq!(report.left.iter().map(|left| left.key.to_string()).collect::<Vec<_>>(), by_hand, "{report}");
+    assert_eq!(report.left.iter().map(|left| left.key.to_string()).collect::<Vec<_>>(), by_hand, "{report:?}");
     assert_eq!(differing().await, by_hand);
     assert!(!format!("{report:?}").contains("-secret"), "{report:?}");
 }
@@ -853,20 +844,19 @@ async fn a_setting_that_may_not_be_changed_stops_no_copy(images: [&'static str; 
     let table = "SET allow_suspicious_low_cardinality_types = 1;
         CREATE TABLE db.t (id LowCardinality(UInt64)) ENGINE = MySQL('nowhere:3306', 'd', 't', 'u', 'mysql-secret')";
     cluster.script(&source, table).await;
-    let key = Key { kind: Kind::Table, database: Some("db".into()), name: "t".into() };
     let copy = async |user: &str| {
         let sql = As(&cluster, user, "pw");
-        copy_only(&sql, &source, &target, Secrets::Send, &[key.clone()].into()).await.unwrap()
+        copy(&sql, &source, &target, Secrets::Send).await.unwrap()
     };
     // This user may not open the one that it takes, and hears what the server said about the table.
     let report = copy("strict").await;
     assert!(
         report.left.len() == 1 && report.left[0].reason.contains("SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY"),
-        "{report}"
+        "{report:?}"
     );
     assert!(!format!("{report:?}").contains("mysql-secret"), "{report:?}");
     let report = copy("ops").await;
-    assert!(report.is_complete() && report.applied.len() == 1, "{report}");
+    assert!(report.is_complete() && report.applied.len() == 1, "{report:?}");
     assert_eq!(cluster.value(&target, "SELECT count() FROM system.tables WHERE database = 'db'").await, "1");
 }
 
@@ -892,9 +882,9 @@ async fn an_older_server_is_read_but_not_changed() {
     let images = ["clickhouse/clickhouse-server:25.8", "clickhouse/clickhouse-keeper:25.8"];
     let cluster = Cluster::start(images, &[("01", "r1"), ("01", "r2")]).await;
     cluster.run(&cluster.nodes[0], "CREATE ROLE only_there").await;
-    let found = diff(&inventories(&cluster).await);
-    assert_eq!(found.drift.len(), 1, "{found}");
-    assert!(found.notes.iter().any(|note| note.contains("only 26.3 and newer are tested")), "{found}");
+    let found = inventories(&cluster).await;
+    assert_eq!(diff(&found).len(), 1);
+    assert!(found[0].notes.iter().any(|note| note.contains("only 26.3 and newer are tested")), "{:?}", found[0].notes);
     let refused = copy(&cluster, &cluster.nodes[0], &cluster.nodes[1], Secrets::Avoid).await;
     let Err(Error::Refused(refusals)) = refused else { panic!("{refused:?}") };
     assert_eq!(refusals[0].rule, "old-server");

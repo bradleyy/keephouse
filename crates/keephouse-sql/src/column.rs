@@ -1,15 +1,14 @@
-//! Definitions of columns, and TTL rules.
+//! Definitions of columns, TTL rules and assignments.
 
 use crate::cursor::Cursor;
+use crate::expression::value;
 use crate::lexer::TokenKind;
-use crate::name::Name;
-use crate::reads::{Scope, Until, Walker};
 
 /// A column as CREATE TABLE, ADD COLUMN or MODIFY COLUMN states it. Texts are as they are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     /// The parts of a nested column are joined by dots.
-    pub name: Name,
+    pub name: String,
     /// `None` if the statement does not say, as in `MODIFY COLUMN a DEFAULT 1`. The column can still
     /// become `Nullable` through [`Self::null`] or a `DEFAULT NULL`.
     pub type_name: Option<String>,
@@ -33,33 +32,6 @@ pub enum DefaultKind {
     Alias,
     Ephemeral,
     AutoIncrement,
-}
-
-/// One rule of a `TTL`. A table can have several.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TtlRule {
-    pub kind: TtlKind,
-    /// When the rule applies, as it is written.
-    pub expression: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TtlKind {
-    /// Deletes rows, all or those that a WHERE picks.
-    Delete,
-    ToDisk,
-    ToVolume,
-    Recompress,
-    /// Replaces rows by one for each group.
-    GroupBy,
-}
-
-/// Moves past one value and returns its text. An alias or keyword ends it.
-pub(crate) fn value(c: &mut Cursor<'_>) -> Option<String> {
-    let start = *c;
-    Walker::default().expressions(c, &Scope::default(), Until::Value);
-    let text = c.slice(c.since(&start));
-    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn at_clause(c: &Cursor<'_>) -> bool {
@@ -121,7 +93,7 @@ pub(crate) fn column(c: &mut Cursor<'_>) -> Option<Column> {
         ("EPHEMERAL", DefaultKind::Ephemeral),
         ("AUTO_INCREMENT", DefaultKind::AutoIncrement),
     ];
-    let mut found = Column { name: c.column_name()?, type_name: None, null: None, default: None, ttl: None };
+    let mut found = Column { name: c.dotted_name()?, type_name: None, null: None, default: None, ttl: None };
     // `ALTER COLUMN a TYPE String`, but `TYPE` may also be the type's own name.
     let mut ahead = *c;
     if ahead.keywords("TYPE") && ahead.peek().is_some_and(|t| t.kind != TokenKind::Comma) && !at_clause(&ahead) {
@@ -156,7 +128,7 @@ pub(crate) fn column(c: &mut Cursor<'_>) -> Option<Column> {
         } else if c.keywords("COLLATE") {
             c.identifier_or_string()?;
         } else if c.keywords("AFTER") {
-            c.column_name()?;
+            c.dotted_name()?;
         } else if c.keywords("REMOVE") {
             c.identifier()?;
         } else if c.keywords("MODIFY SETTING") || c.keywords("RESET SETTING") {
@@ -179,44 +151,25 @@ pub(crate) fn columns(group: &Cursor<'_>) -> Option<Vec<Column>> {
     group.list().into_iter().filter(is_column).map(read).collect()
 }
 
-/// Moves past the rules after the word TTL. `None` if one of them is not understood.
-pub(crate) fn ttl(c: &mut Cursor<'_>) -> Option<Vec<TtlRule>> {
-    let mut rules = Vec::new();
+/// Whether a rule after MODIFY TTL deletes rows. The others take them to another disk or pack them better.
+/// Also true if one is not understood.
+pub(crate) fn ttl_deletes(mut c: Cursor<'_>) -> bool {
     loop {
-        let expression = value(c)?;
-        let kind = if c.keywords("TO DISK") || c.keywords("TO VOLUME") {
-            let is_disk = c.previous().is_some_and(|t| c.text(t).eq_ignore_ascii_case("DISK"));
+        value(&mut c);
+        if c.keywords("TO DISK") || c.keywords("TO VOLUME") {
             c.keywords("IF EXISTS");
-            c.string()?;
-            if is_disk { TtlKind::ToDisk } else { TtlKind::ToVolume }
-        } else if c.keywords("RECOMPRESS CODEC") {
-            c.skip();
-            TtlKind::Recompress
-        } else if c.keywords("GROUP BY") {
-            value(c)?;
-            while c.sign(",") {
-                value(c)?;
-            }
-            TtlKind::GroupBy
-        } else {
-            c.keywords("DELETE");
-            TtlKind::Delete
-        };
-        if c.keywords("WHERE") {
-            value(c)?;
+        } else if !c.keywords("RECOMPRESS CODEC") {
+            return true;
         }
-        if c.keywords("SET") {
-            assignments(c)?;
-        }
-        rules.push(TtlRule { kind, expression });
+        c.skip();
         if !c.sign(",") {
-            return Some(rules);
+            return c.peek().is_some();
         }
     }
 }
 
 /// Moves past `a = 1, b = 2` and returns the names.
-pub(crate) fn assignments(c: &mut Cursor<'_>) -> Option<Vec<Name>> {
+pub(crate) fn assignments(c: &mut Cursor<'_>) -> Option<Vec<String>> {
     let mut names = Vec::new();
     loop {
         let mut ahead = *c;
@@ -224,7 +177,7 @@ pub(crate) fn assignments(c: &mut Cursor<'_>) -> Option<Vec<Name>> {
         if !names.is_empty() && !ahead.sign(",") {
             return Some(names);
         }
-        let name = ahead.column_name();
+        let name = ahead.dotted_name();
         match name.filter(|_| ahead.sign("=")) {
             Some(name) => names.push(name),
             None if names.is_empty() => return None,

@@ -7,9 +7,7 @@
 use std::fmt;
 
 use keephouse_core::sql::literal;
-use keephouse_sql::{
-    AlterCommand, AlterKind, CreateAs, DefaultKind, Description, Kind, Object, ObjectName, Statement, Tokens, TtlKind,
-};
+use keephouse_sql::{AlterCommand, AlterKind, DefaultKind, Description, Kind, Object, ObjectName, Statement, Tokens};
 use serde::{Deserialize, Serialize};
 
 /// The database that holds the ledger.
@@ -270,16 +268,10 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
     if let Some((name, _)) = statement.parameters().first() {
         return Err(format!("nothing gives the parameter `{name}` a value; write the value itself"));
     }
-    if found.temporary {
-        return Err("a temporary table is gone when the statement ends".into());
-    }
-    let targets: Vec<Name> = found.targets.iter().filter_map(plain).collect();
+    let targets: Vec<Name> = found.targets.iter().map(plain).collect();
     for target in &targets {
-        let database = target.database.as_deref().unwrap_or(&target.name);
-        if [OWN_DATABASE, "system", "information_schema"].iter().any(|d| database.eq_ignore_ascii_case(d))
-            && (target.database.is_some() || works_on_a_database(found.kind))
-        {
-            return Err(format!("the database `{database}` is not for migrations to change"));
+        if target.database.is_some() || works_on_a_database(found.kind) {
+            may_change(target.database.as_ref().unwrap_or(&target.name))?;
         }
     }
     // Settings of a new table are another matter.
@@ -295,7 +287,7 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
         let (Kind::Create(Object::Table), [table], false) = (found.kind, targets.as_slice(), found.or_replace) else {
             return Err("`-- rebuild` goes above a CREATE TABLE that says what the table should look like".into());
         };
-        if is_filled(&found) {
+        if found.is_filled {
             return Err("a rebuild keeps the rows of the table; remove AS SELECT".into());
         }
         return Ok(Meaning {
@@ -328,13 +320,13 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
         }
         Kind::Rename(object) => {
             let from = single(&targets, "rename")?;
-            let to = found.new_names.iter().find_map(plain).ok_or("the new name is not a plain name")?;
+            let to = found.new_names.first().map(plain).ok_or("this RENAME has no new name")?;
             let thing = if object == Object::Database { Thing::Database } else { Thing::Table };
             quiet(Action::Rename { thing, from, to })
         }
         Kind::Exchange(_) => {
             let first = single(&targets, "exchange")?;
-            let second = found.new_names.iter().find_map(plain).ok_or("the second name is not a plain name")?;
+            let second = found.new_names.first().map(plain).ok_or("this EXCHANGE has no second name")?;
             quiet(Action::Exchange { first, second })
         }
         Kind::Alter(Object::Table) => {
@@ -367,8 +359,16 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
             rewrites: Rewrites::Table,
             destroys: found.deduplicate,
         }),
-        Kind::System => quiet(run(None, Reach::Host, true)),
-        Kind::Attach(_) | Kind::Detach(_) => {
+        Kind::System => {
+            // Each command names its tables in its own way, also as `'database.name'`.
+            let words = Tokens::of(statement.text);
+            for name in (1..words.len()).filter_map(|at| words.name(at).or_else(|| words.string(at))) {
+                may_change(name.split('.').next().unwrap_or_default())?;
+            }
+            quiet(run(None, Reach::Host, true))
+        }
+        Kind::Temporary => Err("a temporary table is gone when the statement ends".into()),
+        Kind::Attach | Kind::Detach => {
             Err("a detached table disappears from the system tables, so nobody could check this step. Use CREATE, \
                  DROP or RENAME"
                 .into())
@@ -397,16 +397,11 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
 const NO_SECRETS: &str = "statements about users and named collections hold passwords, which do not belong in migration \
                           files. Create them another way";
 
-/// `AS SELECT` that also inserts, and `CLONE AS`.
-fn is_filled(found: &Description) -> bool {
-    matches!(found.create_as, Some(CreateAs::Query | CreateAs::Clone(_)))
-}
-
 fn create(object: Object, found: &Description, targets: &[Name]) -> Result<Meaning, String> {
     if matches!(object, Object::User | Object::NamedCollection) {
         return Err(NO_SECRETS.into());
     }
-    if object == Object::Table && is_filled(found) {
+    if found.is_filled {
         return Err("CREATE TABLE ... AS SELECT can stop half way and leave some of the rows. Create the table, then \
                     fill it with an INSERT in a statement of its own"
             .into());
@@ -422,7 +417,7 @@ fn create(object: Object, found: &Description, targets: &[Name]) -> Result<Meani
         let action = Action::Run { table: None, reach: Reach::Host, harmless: true, known: true };
         return Ok(Meaning { action, rewrites: Rewrites::Nothing, destroys: false });
     };
-    let [name] = targets else { return Err("the name of the new object is not a plain name".into()) };
+    let [name] = targets else { return Err("this CREATE has no name".into()) };
     let name = name.clone();
     let holds_data = object == Object::Table;
     let (action, destroys) = if found.or_replace {
@@ -442,6 +437,13 @@ fn thing(object: Object) -> Option<Thing> {
     }
 }
 
+fn may_change(database: &str) -> Result<(), String> {
+    if [OWN_DATABASE, "system", "information_schema"].iter().any(|kept| database.eq_ignore_ascii_case(kept)) {
+        return Err(format!("the database `{database}` is not for migrations to change"));
+    }
+    Ok(())
+}
+
 fn works_on_a_database(kind: Kind) -> bool {
     matches!(
         kind,
@@ -453,18 +455,8 @@ fn works_on_a_database(kind: Kind) -> bool {
     )
 }
 
-/// `None` for a name that is a bound parameter. Those are refused before.
-pub(crate) fn plain(object: &ObjectName) -> Option<Name> {
-    use keephouse_sql::Name::Plain;
-    let database = match &object.database {
-        None => None,
-        Some(Plain(database)) => Some(database.clone()),
-        Some(_) => return None,
-    };
-    match &object.name {
-        Plain(name) => Some(Name { database, name: name.clone() }),
-        _ => None,
-    }
+pub(crate) fn plain(object: &ObjectName) -> Name {
+    Name { database: object.database.clone(), name: object.name.clone() }
 }
 
 /// Commands that must not share a statement, because the server treats them differently.
@@ -552,11 +544,7 @@ fn destroys(command: &AlterCommand) -> bool {
         | A::ReplacePartition
         | A::MaterializeTtl
         | A::Execute => true,
-        // Other rules take rows to another disk or pack them better.
-        A::ModifyTtl => {
-            let deletes = |kind| matches!(kind, TtlKind::Delete | TtlKind::GroupBy);
-            command.ttl.as_ref().is_none_or(|rules| rules.iter().any(|rule| deletes(rule.kind)))
-        }
+        A::ModifyTtl => command.ttl_deletes,
         A::ModifyColumn => command.column.as_ref().is_none_or(|column| column.ttl.is_some()),
         _ => false,
     }
@@ -648,7 +636,7 @@ pub(crate) fn unsteady_columns(sql: &str) -> Vec<String> {
                 && default.expression.as_deref().is_some_and(is_unsteady)
         })
     });
-    unsteady.filter_map(plain_name).collect()
+    unsteady.filter_map(|command| command.name).collect()
 }
 
 fn commands(sql: &str) -> Vec<AlterCommand> {
@@ -656,16 +644,9 @@ fn commands(sql: &str) -> Vec<AlterCommand> {
     statements.first().map(|statement| statement.describe().commands).unwrap_or_default()
 }
 
-fn plain_name(command: AlterCommand) -> Option<String> {
-    match command.name? {
-        keephouse_sql::Name::Plain(name) => Some(name),
-        keephouse_sql::Name::Parameter(_) => None,
-    }
-}
-
 /// The column that an ALTER writes into all parts.
 pub(crate) fn materialized_column(sql: &str) -> Option<String> {
-    commands(sql).into_iter().find(|command| command.kind == AlterKind::MaterializeColumn).and_then(plain_name)
+    commands(sql).into_iter().find(|command| command.kind == AlterKind::MaterializeColumn)?.name
 }
 
 fn mutate(statement: &Statement<'_>, table: Name) -> Result<Action, String> {
@@ -677,14 +658,11 @@ fn mutate(statement: &Statement<'_>, table: Name) -> Result<Action, String> {
 
 fn change(command: &AlterCommand) -> Result<Change, String> {
     use AlterKind as A;
-    let plain = |name: &Option<keephouse_sql::Name>| match name {
-        Some(keephouse_sql::Name::Plain(name)) => Ok(name.clone()),
-        _ => Err("this command does not name what it changes".to_owned()),
-    };
+    let named = |name: &Option<String>| name.clone().ok_or("this command does not name what it changes");
     let add =
-        |part| Ok::<_, String>(Change::Add { part, name: plain(&command.name)?, if_needed: command.if_not_exists });
+        |part| Ok::<_, String>(Change::Add { part, name: named(&command.name)?, if_needed: command.if_not_exists });
     let remove =
-        |part| Ok::<_, String>(Change::Remove { part, name: plain(&command.name)?, if_needed: command.if_exists });
+        |part| Ok::<_, String>(Change::Remove { part, name: named(&command.name)?, if_needed: command.if_exists });
     Ok(match command.kind {
         A::AddColumn => add(Part::Column)?,
         A::AddIndex => add(Part::Index)?,
@@ -692,7 +670,7 @@ fn change(command: &AlterCommand) -> Result<Change, String> {
         A::DropColumn => remove(Part::Column)?,
         A::DropIndex => remove(Part::Index)?,
         A::DropProjection => remove(Part::Projection)?,
-        A::RenameColumn => Change::Rename { from: plain(&command.name)?, to: plain(&command.new_name)? },
+        A::RenameColumn => Change::Rename { from: named(&command.name)?, to: named(&command.new_name)? },
         _ => Change::Redefine,
     })
 }
@@ -741,8 +719,7 @@ fn words(name: impl fmt::Debug) -> String {
 
 /// What the statement does, in a few words, without any value from it.
 pub(crate) fn title(found: &Description, rebuild: bool) -> String {
-    let named =
-        |names: &[ObjectName]| names.iter().filter_map(plain).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    let named = |names: &[ObjectName]| names.iter().map(|n| plain(n).to_string()).collect::<Vec<_>>().join(", ");
     let targets = named(&found.targets);
     let title = match found.kind {
         Kind::Create(object) if rebuild => format!("rebuild {} {targets}", words(object)),
@@ -754,8 +731,8 @@ pub(crate) fn title(found: &Description, rebuild: bool) -> String {
         Kind::Exchange(object) => format!("exchange {} {targets} and {}", words(object), named(&found.new_names)),
         Kind::Alter(object) => {
             let commands = found.commands.iter().map(|command| match &command.name {
-                Some(keephouse_sql::Name::Plain(name)) => format!("{} {name}", words(command.kind)),
-                _ => words(command.kind),
+                Some(name) => format!("{} {name}", words(command.kind)),
+                None => words(command.kind),
             });
             format!("alter {} {targets}: {}", words(object), commands.collect::<Vec<_>>().join(", "))
         }
@@ -816,6 +793,9 @@ mod tests {
             ("INSERT INTO t VALUES ({a:UInt8})", "parameter `a`"),
             ("DROP TABLE keephouse.migrations", "not for migrations"),
             ("DROP DATABASE keephouse", "not for migrations"),
+            ("SYSTEM STOP FETCHES keephouse.migrations", "not for migrations"),
+            ("SYSTEM DROP REPLICA 'r1' FROM DATABASE keephouse", "not for migrations"),
+            ("SYSTEM STOP MERGES system.query_log", "not for migrations"),
             ("TRUNCATE ALL TABLES FROM db", "one table"),
             ("INSERT INTO t SELECT 1 SETTINGS max_threads = 1, distributed_foreground_insert = 0", "keephouse sets it"),
             ("INSERT INTO t SETTINGS insert_deduplication_token = 'x' SELECT 1", "keephouse sets it"),

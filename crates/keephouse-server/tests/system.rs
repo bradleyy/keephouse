@@ -159,11 +159,6 @@ async fn tables_and_parts(lab: &Lab) {
     let sent = system::tables(sql, node).await.unwrap();
     assert!(!sent.iter().any(|t| t.name == "distributed" && t.may_hold_unreplicated_rows()), "{sent:?}");
     lab.run(&["ALTER TABLE eng.merge_tree DROP PARTITION 7"]).await;
-
-    let parts = system::parts(sql, node).await.unwrap();
-    let parts = parts.iter().find(|p| p.table == "merge_tree").unwrap();
-    assert_eq!((parts.partitions, parts.parts, parts.max_parts_in_partition, parts.rows), (2, 3, 2, 3));
-    assert!(parts.bytes_on_disk > 0);
 }
 
 async fn replication(lab: &Lab) {
@@ -342,20 +337,6 @@ async fn things_that_went_wrong(lab: &Lab) {
     assert_eq!((task.cluster.as_str(), task.host.as_str(), task.exception_code), ("main", "localhost", 493));
     assert!(task.statement.starts_with("CREATE USER ops") && !format!("{task:?}").contains("hunter2"), "{task:?}");
 
-    lab.fail("SELECT * FROM eng.nowhere").await;
-    let errors = system::errors(sql, node).await.unwrap();
-    let error = errors.iter().find(|e| e.name == "UNKNOWN_TABLE").unwrap();
-    assert!(error.code == 60 && error.count > 0 && error.last_secs_ago < 60 && !error.is_remote, "{error:?}");
-    // ClickHouse has the words of the failed statement there, whether it was a secret or not.
-    let said = Query::new("SELECT count() FROM system.errors WHERE last_error_message LIKE '%eng.nowhere%'");
-    assert_eq!(sql.query(node, &said).await.unwrap().rows, [[serde_json::json!(1)]]);
-    assert!(!format!("{errors:?}").contains("nowhere"), "{errors:?}");
-    let remote = "SELECT * FROM remote('localhost', view(SELECT throwIf(number = 0) FROM numbers(1)))";
-    let remote = Query::new(remote).setting("prefer_localhost_replica", 0);
-    assert!(sql.query(node, &remote).await.is_err());
-    let errors = system::errors(sql, node).await.unwrap();
-    assert!(errors.iter().any(|e| e.code == 395 && e.is_remote), "{errors:?}");
-
     // ClickHouse counts memory in steps of 4 MB.
     let slow = "SELECT sum(sleepEachRow(0.1)), length(groupArray(repeat('hunter2', 100000))) FROM numbers(50)
         SETTINGS max_block_size = 1";
@@ -392,7 +373,6 @@ async fn users_and_what_they_see(lab: &Lab) {
     let blind = lab.connect("blind");
     assert_eq!(system::tables(&blind, node).await.unwrap(), []);
     assert_eq!(system::replicas(&blind, node).await.unwrap(), []);
-    assert!(system::parts(&blind, node).await.unwrap().iter().all(|p| p.database == "system"));
     assert_eq!(system::tables(&lab.connect("partial"), node).await.unwrap(), []);
     assert!(!system::tables(&lab.connect("by_role"), node).await.unwrap().is_empty());
 
@@ -476,32 +456,6 @@ async fn users_and_what_they_see(lab: &Lab) {
     lab.run(&["CREATE TABLE eng.newer (a UInt8) ENGINE = Memory"]).await;
     assert_eq!(system::tables(&odd, node).await.unwrap().len(), before.len() + 1);
     lab.run(&["DROP TABLE eng.newer SYNC", "DROP USER odd"]).await;
-
-    let digests = system::access_digests(sql, node).await.unwrap();
-    let of = |kind, name: &str| digests.iter().filter(|d| d.kind == kind && d.name == name).count();
-    for (kind, name) in [
-        (system::AccessKind::User, "by_role"),
-        (system::AccessKind::UserGrants, "by_role"),
-        (system::AccessKind::Role, "reader"),
-        (system::AccessKind::RoleGrants, "reader"),
-    ] {
-        assert_eq!(of(kind, name), 1, "{kind:?} {name}: {digests:?}");
-    }
-    // The same user made again, as on another node, looks the same although its id is new.
-    lab.run(&["DROP USER by_role", "DROP ROLE reader", "CREATE ROLE reader", "GRANT SELECT ON *.* TO reader"]).await;
-    lab.run(&["CREATE USER by_role", "GRANT reader TO by_role"]).await;
-    assert_eq!(system::access_digests(sql, node).await.unwrap(), digests);
-    for (change, kind) in [
-        ("GRANT INSERT ON eng.* TO by_role", system::AccessKind::UserGrants),
-        ("ALTER USER by_role HOST LOCAL", system::AccessKind::User),
-        ("GRANT INSERT ON eng.* TO reader", system::AccessKind::RoleGrants),
-    ] {
-        let before = system::access_digests(sql, node).await.unwrap();
-        lab.run(&[change]).await;
-        let after = system::access_digests(sql, node).await.unwrap();
-        let changed: Vec<_> = after.iter().filter(|d| !before.contains(d)).map(|d| d.kind).collect();
-        assert_eq!(changed, [kind], "{change}");
-    }
 }
 
 /// The same answers must come through the node.
@@ -510,8 +464,6 @@ async fn through_the_node(lab: &Lab) {
     let exec = ExecSql::new(Arc::new(DockerExec::default()), ops());
     assert_eq!(system::tables(&exec, node).await.unwrap(), system::tables(&lab.sql, node).await.unwrap());
     assert_eq!(system::clusters(&exec, node).await.unwrap(), system::clusters(&lab.sql, node).await.unwrap());
-    let digests = system::access_digests(&lab.sql, node).await.unwrap();
-    assert_eq!(system::access_digests(&exec, node).await.unwrap(), digests);
     assert_eq!(system::replicas(&exec, node).await.unwrap().len(), 2);
     assert!(system::sees_every_table(&exec, node).await.unwrap());
 }

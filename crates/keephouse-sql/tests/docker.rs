@@ -9,7 +9,7 @@ use std::process::Command;
 
 use common::server::{NEWEST, Server, VERSIONS, clickhouse, docker, evaluate, finish};
 use common::{BEFORE_ROWS, SCRIPTS, is_known, parse_version, script};
-use keephouse_sql::{Kind, Name, RewriteError, Tokens, split};
+use keephouse_sql::{Kind, Tokens, split};
 use serde_json::{Value, json};
 
 #[test]
@@ -97,7 +97,7 @@ fn servers_accept_every_rewrite() {
 fn descriptions_match_the_syntax_tree() {
     const CLUSTER: &str = "it's `a` \"b\" \\ {c}";
     let mut described = Vec::new();
-    for script in ["alter", "create", "drop", "data", "system"].map(script) {
+    for script in ["alter", "create", "drop", "data"].map(script) {
         for statement in split(&script).unwrap() {
             // The server prints no tree for rows.
             if statement.inline_data.is_some() || !is_known(&script, statement.span.start, NEWEST) {
@@ -105,11 +105,10 @@ fn descriptions_match_the_syntax_tree() {
             }
             let description = statement.describe();
             let printable = match description.kind {
-                Kind::Create(o) | Kind::Attach(o) | Kind::Drop(o) => {
+                Kind::Create(o) | Kind::Drop(o) => {
                     !["Function", "NamedCollection", "Workload", "Resource"].contains(&format!("{o:?}").as_str())
                 }
-                Kind::Undrop => false,
-                Kind::System => !statement.text.contains("INSTRUMENT"),
+                Kind::Undrop | Kind::Attach | Kind::Detach | Kind::Temporary | Kind::Other => false,
                 Kind::Insert => {
                     !description.targets.is_empty()
                         && statement.text.contains("SELECT")
@@ -145,22 +144,9 @@ fn descriptions_match_the_syntax_tree() {
             let text = value.as_str().or(value["name"].as_str())?;
             Some(text.to_owned()).filter(|t| !t.is_empty())
         };
-        let plain = |name: &Name| match name {
-            Name::Plain(name) => Some(name.clone()),
-            Name::Parameter(_) => None,
-        };
-        if description.targets.len() == 1 && old["type"] != "RenameQuery" || description.kind == Kind::System {
-            let named: Vec<_> = (description.targets.iter())
-                .flat_map(|t| t.database.iter().chain([&t.name]))
-                .filter_map(plain)
-                .collect();
-            let mut printed = vec![&old["database"], &old["table"], &old["target_function"]];
-            // `SYSTEM FLUSH LOGS a, b.c`
-            for table in old["tables"].as_array().into_iter().flatten() {
-                printed.extend([&table["database"], &table["table"]]);
-            }
-            let printed: Vec<_> = printed.into_iter().filter_map(name).collect();
-            assert_eq!(printed, named, "{sql}");
+        if let ([target], true) = (description.targets.as_slice(), old["type"] != "RenameQuery") {
+            let printed: Vec<_> = [&old["database"], &old["table"]].into_iter().filter_map(name).collect();
+            assert_eq!(printed, target.database.iter().chain([&target.name]).cloned().collect::<Vec<_>>(), "{sql}");
         }
         if let Some(exists) = old["if_not_exists"].as_bool().filter(|_| description.commands.is_empty()) {
             assert_eq!(exists, description.if_not_exists, "{sql}");
@@ -184,29 +170,6 @@ fn descriptions_match_the_syntax_tree() {
                     || (ours.ends_with("freeze") && kind.starts_with(&ours));
                 assert!(same, "{sql}: {kind} is not {ours}");
             }
-        }
-    }
-}
-
-/// Tries the clause between all words of the SYSTEM commands that are said not to take it.
-#[test]
-#[ignore = "needs Docker"]
-fn servers_refuse_the_clause_where_we_do() {
-    let script = script("system");
-    for version in VERSIONS {
-        let mut rows = Vec::new();
-        for statement in split(&script).unwrap() {
-            let refused = statement.with_on_cluster("other") == Err(RewriteError::NoSuchClause);
-            if refused && is_known(&script, statement.span.start, version) {
-                let sql = statement.text;
-                let ends = sql.match_indices(' ').map(|(i, _)| i).chain([sql.len()]);
-                rows.extend(ends.map(|i| [&sql[..i], " ON CLUSTER other", &sql[i..]].concat()));
-            }
-        }
-        assert!(rows.len() > 30, "only {} on {version}", rows.len());
-        let rows: Vec<Value> = rows.iter().enumerate().map(|(id, sql)| json!({"id": id, "old": sql})).collect();
-        for (sent, printed) in rows.iter().zip(evaluate(version, "formatQuerySingleLineOrNull(old) AS old", &rows)) {
-            assert!(printed["old"].is_null(), "ClickHouse {version} takes {sent}");
         }
     }
 }
@@ -349,7 +312,7 @@ fn the_server_refuses_the_clause_when_it_runs() {
         ("INSERT INTO t VALUES (1)", "", "Syntax error"),
     ] {
         let refused = split(sql).unwrap()[0].with_on_cluster("c");
-        assert!(matches!(refused, Err(RewriteError::Refused(_))), "{sql}: {refused:?}");
+        assert!(refused.is_err(), "{sql}: {refused:?}");
         // The clause goes after the name, which is the fourth word if there is a `TEMPORARY`.
         let words = if sql.contains("TEMPORARY") { 4 } else { 3 };
         let at = sql.match_indices(' ').nth(words - 1).map_or(sql.len(), |(at, _)| at);

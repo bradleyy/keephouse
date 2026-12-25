@@ -3,22 +3,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use keephouse_sql::{Kind, Object, Source, SourceKind, Tokens, split};
+use keephouse_sql::{Kind, Object, Tokens, split};
 
-use crate::action::{Action, Name, Reach, plain};
+use crate::action::{Action, Name, Reach};
 use crate::cluster::{Look, Sight};
 
 /// `database.table`
 type Table = (String, String);
 
-/// What a statement reads, or what a view or another table without rows of its own leads to. Where no
-/// database is named, it is that of the connection or of the view.
+/// What a statement may read: every table whose name is in its text, also when the word stands for a
+/// column there. One too many costs a wait, but one too few loses rows.
 #[derive(Debug, Default)]
 pub(crate) struct Sources {
-    tables: Vec<Name>,
-    /// Any table there may be one: `merge('db', '^x')`.
-    databases: Vec<Option<String>>,
-    /// Nobody can say which tables it reads, so it may be any.
+    /// All names and strings in the text, cut at their dots.
+    words: BTreeSet<String>,
+    /// It may also read tables that the text does not name.
     any: bool,
     /// A materialized view without a target has its rows in a table that the server names.
     inner: bool,
@@ -26,94 +25,108 @@ pub(crate) struct Sources {
     elsewhere: bool,
 }
 
+/// How functions and engines begin that may read a table which the text does not name.
+const UNNAMED: [&str; 7] = ["cluster", "eval", "merge", "prometheus", "remote", "timeseries", "traceview"];
+
+/// How table functions begin that read none, except through a query or name in their arguments. Any other after
+/// FROM or JOIN may, also those that a later version adds.
+const NAMED: &str = "arrowflight azure bigquery cosn deltalake dict elasticsearch executable file format fuzz gcs \
+    generat hdfs hive hudi iceberg input jdbc loop mongodb mssql mysql null numbers obfuscate odbc oracle oss paimon \
+    postgresql primes redis s3 sqlite sqlstandardvalues url values view ytsaurus zeros";
+
+/// Without a word like these a statement reads nothing.
+fn can_read(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    // `notIn` and `inIgnoreSet` are functions.
+    ["select", "from", "in", "ignoreset"].iter().any(|end| word.ends_with(end))
+        || ["dict", "joinget"].iter().any(|start| word.starts_with(start))
+}
+
+fn parts(name: &str) -> impl Iterator<Item = String> {
+    name.split('.').map(str::to_owned)
+}
+
 impl Sources {
     /// Empty when the statement reads no table on the server that is told.
     pub fn of(sql: &str, action: &Action) -> Self {
-        match action {
-            Action::Insert { .. } | Action::Mutate { .. } | Action::Run { reach: Reach::Table, .. } => Self::all(sql),
-            // `MOVE PARTITION 1 TO TABLE u` takes what is there.
-            Action::Run { table, reach: Reach::Parts, harmless: false, .. } => {
-                let mut found = Self::all(sql);
-                found.tables.extend(table.clone());
-                found
-            }
-            _ => Self::default(),
-        }
-    }
-
-    fn all(sql: &str) -> Self {
-        let mut found = Self::default();
-        let Some(description) = split(sql).ok().and_then(|all| Some(all.first()?.describe())) else {
-            return Self { any: true, elsewhere: true, ..found };
+        // `MOVE PARTITION 1 TO TABLE u` takes what is there.
+        let moved = match action {
+            Action::Insert { .. } | Action::Mutate { .. } | Action::Run { reach: Reach::Table, .. } => None,
+            Action::Run { table, reach: Reach::Parts, harmless: false, .. } => table.as_ref(),
+            _ => return Self::default(),
         };
-        for place in description.reads.unclear {
-            if let Some(database) = merged(&sql[place.clone()]) {
-                found.databases.push(database);
-            } else if let Some(table) = loaded(&sql[place]) {
-                found.tables.push(table);
-            } else {
-                (found.any, found.elsewhere) = (true, true);
-            }
+        let mut found = Self::all(sql);
+        // There are always words, except in a text that could not be split.
+        if !found.words.is_empty() && !found.words.iter().any(|word| can_read(word)) {
+            found = Self::default();
         }
-        found.inner = description.kind == Kind::Create(Object::MaterializedView) && description.to.is_none();
-        let is_remote = |source: &Source| source.kind == SourceKind::RemoteTable;
-        // With parallel replicas, each replica counts only the parts that it has.
-        let is_shared = ["parallel_replicas", "parallel_reading_from_replicas"].iter().any(|name| sql.contains(name));
-        found.elsewhere |= is_shared || description.reads.sources.iter().any(is_remote);
-        let names = description.reads.sources.iter().map(|source| &source.name).chain(&description.to);
-        for object in names {
-            // A parameter has no value here.
-            match plain(object) {
-                Some(name) => found.tables.push(name),
-                None => found.any = true,
-            }
+        if let Some(table) = moved {
+            found.words.extend(table.database.iter().chain([&table.name]).flat_map(|name| parts(name)));
         }
         found
     }
 
+    fn all(sql: &str) -> Self {
+        let mut found = Self::default();
+        let statements = split(sql).unwrap_or_default();
+        let Some(statement) = statements.first() else { return Self { any: true, elsewhere: true, ..found } };
+        let rows = statement.inline_data.as_ref().map_or(statement.text.len(), |rows| rows.start);
+        let mut words = Vec::new();
+        found.read(&statement.text[..rows], &mut words);
+        let description = statement.describe();
+        // What it writes to is there once more if it is read too.
+        for part in description.targets.iter().flat_map(|target| parts(&target.name)) {
+            if let Some(at) = words.iter().position(|word| *word == part) {
+                words.swap_remove(at);
+            }
+        }
+        found.words = words.into_iter().collect();
+        found.inner = description.kind == Kind::Create(Object::MaterializedView) && description.to.is_none();
+        // With parallel replicas, each replica counts only the parts that it has.
+        let is_shared = ["parallel_replicas", "parallel_reading_from_replicas"].iter().any(|name| sql.contains(name));
+        found.elsewhere |= found.any || is_shared;
+        found
+    }
+
+    fn read(&mut self, sql: &str, words: &mut Vec<String>) {
+        let tokens = Tokens::of(sql);
+        for at in 0..tokens.len() {
+            let string = tokens.string(at);
+            if let Some(sql) = &string {
+                // The query of a dictionary, or the value of `additional_table_filters`.
+                self.read(sql, words);
+            }
+            let Some(name) = string.or_else(|| tokens.name(at)) else { continue };
+            words.extend(parts(&name));
+            let (name, next) = (name.to_ascii_lowercase(), tokens.text(at + 1));
+            let calls = |starts: &[&str]| next == "(" && starts.iter().any(|start| name.starts_with(start));
+            let is_table = at > 0 && ["FROM", "JOIN"].iter().any(|word| tokens.at(at - 1, word));
+            self.elsewhere |= calls(&["distributed"]);
+            self.any |= if calls(&["dict", "joinget"]) {
+                // The name of the dictionary may be an expression.
+                tokens.string(at + 2).is_none() || !matches!(tokens.text(at + 3), "," | ")")
+            } else if calls(&["clickhouse"]) {
+                // The table of a dictionary may be on another server, or in a named collection.
+                tokens.find(at + 2, |n| tokens.at(n, "HOST") || tokens.at(n, "NAME")) < tokens.len()
+            } else {
+                (calls(&UNNAMED) && name != "mergetree")
+                    || (is_table && next == "(" && !NAMED.split(' ').any(|start| name.starts_with(start)))
+                    || (name == "profile" && next.starts_with('='))
+                    || tokens.at(at, "Identifier }")
+            };
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.databases.is_empty() && !self.any
+        self.words.is_empty() && !self.any
     }
 
     fn lead_to(&self, database: &str, (of, table): &Table) -> bool {
-        let is_there = |name: &Option<String>| name.as_deref().unwrap_or(database) == of;
+        let names = |name: &str| name.split('.').all(|part| self.words.contains(part));
         self.any
-            || self.databases.iter().any(is_there)
-            || self.tables.iter().any(|name| name.name == *table && is_there(&name.database))
+            || ((of == database || names(of)) && names(table))
             || (self.inner && of == database && table.starts_with(".inner"))
     }
-}
-
-/// The database in `merge('db', '^x')` or `ENGINE = Merge(db, '^x')`. The outer `None` stands for one
-/// that the text does not tell, and for anything else.
-fn merged(place: &str) -> Option<Option<String>> {
-    let tokens = Tokens::of(place);
-    let open = tokens.find(0, |at| tokens.text(at) == "(");
-    if !tokens.at(open.checked_sub(1)?, "MERGE") {
-        return None;
-    }
-    match tokens.list(open + 1..tokens.len() - 1).as_slice() {
-        [_] => Some(None),
-        [database, _] if tokens.at(database.start, "currentDatabase ( )") => Some(None),
-        [database, _] if database.len() == 1 => {
-            Some(Some(tokens.string(database.start).or_else(|| tokens.name(database.start))?))
-        }
-        _ => None,
-    }
-}
-
-/// The table in `SOURCE(CLICKHOUSE(TABLE 't' DB 'd'))` of a dictionary, unless there is more to it: a query
-/// instead, a condition that may hold one, or another server.
-fn loaded(place: &str) -> Option<Name> {
-    let tokens = Tokens::of(place);
-    let value = |key: &str| {
-        let at = tokens.find(4, |at| tokens.at(at, key)) + 1;
-        tokens.string(at).or_else(|| tokens.name(at))
-    };
-    let is_plain = tokens.at(0, "SOURCE ( CLICKHOUSE (")
-        && value("HOST").is_none_or(|host| ["localhost", "127.0.0.1"].contains(&host.as_str()))
-        && ["NAME", "WHERE"].iter().all(|key| value(key).is_none());
-    Some(Name { database: value("DB"), name: value("TABLE").filter(|_| is_plain)? })
 }
 
 /// What each host has still to fetch, and where else a table may lead.
@@ -301,39 +314,56 @@ mod tests {
         ];
         let way = |(engine, t, sql): (&str, &str, &str)| ("way", engine.to_owned(), json!(["d", t, sql]).to_string());
         let sight = Sight::fake(ways.into_iter().map(way));
-        let every = vec!["d..inner_id.1", "d.a", "d.id", "d.x.y", "d.x1", "e.a", "e.x1"];
+        let every = "d..inner_id.1 d.a d.id d.x.y d.x1 e.a e.x1";
         for (sql, expected, asks_others) in [
-            ("INSERT INTO t SELECT id, 'a' FROM numbers(9) AS a", vec![], false),
-            ("INSERT INTO t WITH a AS (SELECT 1 AS id) SELECT id FROM a", vec![], false),
-            ("INSERT INTO t SELECT 1 WHERE 2 IN a", vec!["d.a"], false),
-            ("INSERT INTO t SELECT id FROM e.a WHERE id IN (SELECT id FROM id)", vec!["d.id", "e.a"], false),
-            ("INSERT INTO t SELECT joinGet('e.a', 'b', 1)", vec!["e.a"], false),
-            ("INSERT INTO t SELECT 1 FROM `x.y`", vec!["d.x.y"], false),
-            // It may find every other object too.
-            ("INSERT INTO t SELECT 1 FROM merge('^x')", every.clone(), true),
-            ("INSERT INTO t SELECT 1 FROM merge('e', '^x')", vec!["e.a", "e.x1"], false),
-            ("INSERT INTO t SELECT 1 FROM merge(REGEXP('e'), '^x')", every.clone(), true),
-            ("INSERT INTO t SELECT 1 FROM other", vec!["e.a", "e.x1"], false),
-            ("INSERT INTO t SELECT 1 FROM inner", vec!["d..inner_id.1"], false),
-            ("INSERT INTO t SELECT 1 FROM outer", vec!["e.a"], false),
-            ("INSERT INTO t SELECT 1 FROM remote('h', e.a)", vec!["e.a"], true),
-            ("INSERT INTO t SELECT cluster, remote FROM a AS cluster", vec!["d.a"], false),
-            ("INSERT INTO t SELECT 1 FROM a SETTINGS max_parallel_replicas = 2", vec!["d.a"], true),
-            ("INSERT INTO t SELECT dictGet('plain', 'a', 1)", vec!["e.a"], false),
-            ("INSERT INTO t SELECT dictGet('d.asks', 'a', 1)", every.clone(), true),
+            ("SELECT 1 FROM a", "d.a", false),
+            ("SELECT 1 FROM e.a", "d.a e.a", false),
+            ("SELECT 1 WHERE 2 IN a", "d.a", false),
+            ("SELECT 1 WHERE notIn(2, a)", "d.a", false),
+            ("SELECT 1 FROM x1 WHERE 2 IN (SELECT max(id) FROM id)", "d.id d.x1", false),
+            ("SELECT joinGet('e.a', 'b', 1)", "d.a e.a", false),
+            ("SELECT joinGet(e.a, 'b', 1)", every, true),
+            ("SELECT 1 FROM `x.y`", "d.x.y", false),
+            ("SELECT 1 FROM d.x.y", "d.x.y", false),
+            ("SELECT 1 FROM numbers(9)", "", false),
+            // What it writes to counts if it is there again.
+            ("SELECT 1 FROM t", "", false),
+            // A column or an alias of the same name counts too.
+            ("SELECT id, 'x1' FROM numbers(9) AS a", "d.a d.id d.x1", false),
             (
-                "INSERT INTO t VALUES (1), ((SELECT max(id) FROM id)), (dictGet('plain', 'a', 1))",
-                vec!["d.id", "e.a"],
+                "SELECT 1 FROM numbers(9) SETTINGS additional_table_filters = {'x1': 'n IN (SELECT 1 FROM a)'}",
+                "d.a d.x1",
                 false,
             ),
-            ("INSERT INTO t FORMAT Values ((SELECT max(id) FROM id))", vec!["d.id"], false),
+            // These may find every other object too.
+            ("SELECT 1 FROM merge('^x')", every, true),
+            ("SELECT 1 FROM merge('e', '^x')", every, true),
+            ("SELECT 1 FROM remote('h', e.a)", every, true),
+            ("SELECT 1 FROM clusterAllReplicas('c', e.a)", every, true),
+            ("SELECT 1 FROM eval('SELECT 1')", every, true),
+            ("SELECT 1 FROM numbers(9) JOIN fromTheFuture('x') USING a", every, true),
+            ("SELECT 1 FROM s3('https://b/x', 'CSV')", "", false),
+            ("SELECT 1 FROM a SETTINGS profile = 'p'", every, true),
+            ("SELECT cluster, remote FROM a AS cluster", "d.a", false),
+            ("SELECT 1 FROM a SETTINGS max_parallel_replicas = 2", "d.a", true),
+            // Through other objects.
+            ("SELECT 1 FROM other", every, true),
+            ("SELECT 1 FROM inner", "d..inner_id.1 d.a", false),
+            ("SELECT 1 FROM outer", "d.a e.a", false),
+            ("SELECT dictGet('plain', 'b', 1)", "d.a e.a", false),
+            ("SELECT dictGet('d.asks', 'b', 1)", "d.a e.a", false),
+            ("SELECT dictGet(concat('pl', 'ain'), 'b', 1)", every, true),
+            ("VALUES (1), ((SELECT max(id) FROM id)), (dictGet('plain', 'b', 1))", "d.a d.id e.a", false),
+            ("FORMAT Values ((SELECT max(id) FROM id))", "d.id", false),
+            ("VALUES (1, 'a')", "", false),
         ] {
-            let sources = Sources::of(sql, &insert("t"));
+            let sources = Sources::of(&format!("INSERT INTO t {sql}"), &insert("t"));
             let (found, elsewhere) = reached(&sources, "d", &sight, &tables);
             let found: Vec<String> = found.iter().map(|(database, table)| format!("{database}.{table}")).collect();
-            assert_eq!((found, elsewhere), (expected.iter().map(ToString::to_string).collect(), asks_others), "{sql}");
+            assert_eq!((found.join(" ").as_str(), elsewhere), (expected, asks_others), "{sql}");
         }
         assert!(Sources::of("INSERT INTO a VALUES (1, 'a')", &insert("a")).is_empty());
+        assert!(Sources::of("INSERT INTO a SELECT 'not closed", &insert("a")).any);
         // What it moves away has to be there.
         let part = Action::Run { table: Some(name("a")), reach: Reach::Parts, harmless: false, known: true };
         let sources = Sources::of("ALTER TABLE a MOVE PARTITION 1 TO TABLE id", &part);

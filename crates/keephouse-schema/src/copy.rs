@@ -1,19 +1,18 @@
 //! Brings the schema of one node up to that of another.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::time::Duration;
 
 use keephouse_core::sql::{Query, Sql};
 use keephouse_core::{Error, Node, Refusal, Result};
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::try_join;
 
 use crate::definition;
 use crate::inventory::{Inventory, Key, Kind, Object, Secrets, dropped_tables, with_secrets};
 use crate::ours::Ours;
-use crate::plan::{Left, Plan, SET_ASIDE, Step, write_left};
+use crate::plan::{Left, Plan, SET_ASIDE, Step};
 
 /// Creating a replicated table waits for Keeper, and a Replicated database for all of its tables.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -21,21 +20,14 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(180);
 /// A node that needs longer than this to answer `SELECT 1` is taken to be gone.
 pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What [`copy`] or [`copy_only`] did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What [`copy`] did.
+#[derive(Debug, Default)]
 pub struct Report {
-    pub source: String,
-    pub target: String,
     /// The statements that ran, secrets hidden.
     pub applied: Vec<String>,
     /// Empty when the target now has everything the source has, and nothing more that acts by itself
     /// or lets somebody in, such as a user, a right or a materialized view.
     pub left: Vec<Left>,
-    /// What only the target has, and what does nothing by itself, such as a table.
-    pub extra: Vec<Left>,
-    /// Tables whose rows are on the source only: their engine does not replicate, and only the
-    /// definition was copied.
-    pub rows_not_copied: Vec<Key>,
     /// What both nodes have, with a password or another hidden value that nobody could compare. The
     /// one on the target may be another one.
     pub not_compared: Vec<Key>,
@@ -52,53 +44,20 @@ pub struct Report {
 /// [`Error::Halted`], which says how far it came. A statement that fails is not an error: it is in
 /// [`Report::left`].
 pub async fn copy(sql: &dyn Sql, source: &Node, target: &Node, secrets: Secrets) -> Result<Report> {
-    run(sql, source, target, secrets, None).await
-}
-
-/// [`copy`], but only `chosen` objects, as [`Plan::only`] understands them. The report is about these
-/// alone.
-///
-/// # Errors
-/// As for [`copy`].
-pub async fn copy_only(
-    sql: &dyn Sql,
-    source: &Node,
-    target: &Node,
-    secrets: Secrets,
-    chosen: &BTreeSet<Key>,
-) -> Result<Report> {
-    run(sql, source, target, secrets, Some(chosen)).await
-}
-
-async fn run(
-    sql: &dyn Sql,
-    source: &Node,
-    target: &Node,
-    secrets: Secrets,
-    chosen: Option<&BTreeSet<Key>>,
-) -> Result<Report> {
     let sql: &dyn Sql = &Ours(sql);
-    let mut report = Report {
-        source: source.name.clone(),
-        target: target.name.clone(),
-        applied: Vec::new(),
-        left: Vec::new(),
-        extra: Vec::new(),
-        rows_not_copied: Vec::new(),
-        not_compared: Vec::new(),
-    };
+    let mut report = Report::default();
     let mut tried: HashSet<(Vec<String>, BTreeSet<Key>)> = HashSet::new();
     let mut failures: HashMap<Key, Failure> = HashMap::new();
     loop {
         let read = try_join!(Inventory::read(sql, source, secrets), Inventory::read(sql, target, secrets));
-        let (from, to) = read.map_err(|error| halted(&report, None, error))?;
-        let plan = Plan::make(&from, &to, secrets, chosen).map_err(|error| halted(&report, None, error))?;
+        let (from, to) = read.map_err(|error| halted(target, &report.applied, None, error))?;
+        let plan = Plan::new(&from, &to, secrets).map_err(|error| halted(target, &report.applied, None, error))?;
         let statements: Vec<String> = plan.steps.iter().flat_map(|step| step.statements.clone()).collect();
         if statements.is_empty() || !tried.insert((statements, plan.awaited.clone())) {
             let is_taken =
                 |failure: &Failure| [TABLE_ALREADY_EXISTS, REPLICA_ALREADY_EXISTS].map(Some).contains(&failure.code);
             let dropped = if failures.values().any(is_taken) {
-                dropped_tables(sql, target).await.map_err(|error| halted(&report, None, error))?
+                dropped_tables(sql, target).await.map_err(|error| halted(target, &report.applied, None, error))?
             } else {
                 Vec::new()
             };
@@ -113,14 +72,11 @@ async fn run(
                         || (key.database.as_ref() == name.0 && name.1.is_none_or(|name| *name == key.name))
                 })
             };
-            let chosen = || from.objects.iter().filter(|object| plan.wants(&object.key));
-            let alone = |o: &&Object| o.keeps_rows_to_itself() && o.table.as_ref().is_some_and(|t| t.rows != Some(0));
-            report.rows_not_copied = chosen().filter(alone).map(|o| o.key.clone()).collect();
             let is_unknown = |o: &&Object| {
                 let there = to.get(&o.key);
                 o.hides_secret && there.is_some_and(|there| o.digest.is_none() || there.digest.is_none())
             };
-            report.not_compared = chosen().filter(is_unknown).map(|o| o.key.clone()).collect();
+            report.not_compared = from.objects.iter().filter(is_unknown).map(|o| o.key.clone()).collect();
             report.left = plan.left;
             report.left.extend(
                 plan.steps
@@ -129,11 +85,10 @@ async fn run(
             );
             let mut seen = HashSet::new();
             report.left.retain(|left| seen.insert(left.key.clone()));
-            report.extra = plan.extra;
             return Ok(report);
         }
         failures.clear();
-        let gates = closed_gates(sql, target).await.map_err(|error| halted(&report, None, error))?;
+        let gates = closed_gates(sql, target).await.map_err(|error| halted(target, &report.applied, None, error))?;
         let runner = Runner { sql, source, target, gates };
         for step in plan.steps {
             // A role may have the name of the user that could not be created, and would get this.
@@ -151,7 +106,9 @@ async fn run(
             if failure.code.is_none() {
                 for node in [target, source] {
                     let ping = Query::new("SELECT 1").with_timeout(ANSWER_TIMEOUT);
-                    sql.query(node, &ping).await.map_err(|error| halted(&report, Some(&failure), error))?;
+                    sql.query(node, &ping)
+                        .await
+                        .map_err(|error| halted(target, &report.applied, Some(&failure), error))?;
                 }
             }
             // Later steps for the same object fail because the first one did.
@@ -162,15 +119,15 @@ async fn run(
 
 /// `error`, with what an operator needs to know about the statements before it. `last` is one that
 /// got no answer.
-fn halted(report: &Report, last: Option<&Failure>, error: Error) -> Error {
-    if report.applied.is_empty() && last.is_none() {
+fn halted(target: &Node, applied: &[String], last: Option<&Failure>, error: Error) -> Error {
+    if applied.is_empty() && last.is_none() {
         return error;
     }
     let refusals = match error {
         Error::Refused(refusals) => refusals,
         error => {
-            let mut reason = format!("{error}. {} statements had run on {}", report.applied.len(), report.target);
-            if let Some(done) = report.applied.last() {
+            let mut reason = format!("{error}. {} statements had run on {}", applied.len(), target.name);
+            if let Some(done) = applied.last() {
                 reason.push_str(&format!(", the last one was `{}`", start(done)));
             }
             if let Some(last) = last.filter(|last| last.may_have_run) {
@@ -180,7 +137,7 @@ fn halted(report: &Report, last: Option<&Failure>, error: Error) -> Error {
             vec![Refusal::new("node-silent", reason).with_fix(fix)]
         }
     };
-    Error::Halted { next: format!("the next step of the schema of {}", report.target), refusals }
+    Error::Halted { next: format!("the next step of the schema of {}", target.name), refusals }
 }
 
 const TABLE_ALREADY_EXISTS: i32 = 57;
@@ -397,29 +354,10 @@ fn gate<'a>(message: &str, closed: &'a HashSet<String>) -> Option<&'a String> {
 }
 
 impl Report {
-    /// The target has everything the source has, or all that was chosen of it, and nothing else that
-    /// acts by itself or gives somebody a right. It may have more tables: see [`extra`](Self::extra).
+    /// The target has everything the source has, and nothing more that acts by itself or lets somebody in.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.left.is_empty()
-    }
-}
-
-impl fmt::Display for Report {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Ran {} statements on {}.", self.applied.len(), self.target)?;
-        if self.is_complete() {
-            writeln!(f, "Nothing is left to copy from {}.", self.source)?;
-        }
-        write_left(f, "Left", &self.left)?;
-        write_left(f, "Extra", &self.extra)?;
-        for key in &self.rows_not_copied {
-            writeln!(f, "Rows not copied: {key} does not replicate, so {} alone has its rows", self.source)?;
-        }
-        for key in &self.not_compared {
-            writeln!(f, "Not compared: the password or other hidden value of {key}, which may differ")?;
-        }
-        Ok(())
     }
 }
 
@@ -504,15 +442,6 @@ mod tests {
     #[test]
     fn only_a_statement_that_was_sent_may_have_run() {
         let node = || "ch1".to_owned();
-        let report = Report {
-            source: "a".into(),
-            target: "b".into(),
-            applied: vec![],
-            left: vec![],
-            extra: vec![],
-            rows_not_copied: vec![],
-            not_compared: vec![],
-        };
         for (error, may_have_run) in [
             (Error::Sql { node: node(), code: None, message: "the connection broke".into() }, true),
             (Error::Timeout { what: "x".into(), after: Duration::from_secs(1) }, true),
@@ -521,7 +450,7 @@ mod tests {
         ] {
             let failure = Failure::of("CREATE TABLE t", error);
             let gone = Error::NotSent { node: node(), message: "cannot connect".into() };
-            let Error::Halted { refusals, .. } = halted(&report, Some(&failure), gone) else { panic!() };
+            let Error::Halted { refusals, .. } = halted(&machine(), &[], Some(&failure), gone) else { panic!() };
             assert_eq!(
                 refusals[0].reason.contains("`CREATE TABLE t` may have run or not"),
                 may_have_run,

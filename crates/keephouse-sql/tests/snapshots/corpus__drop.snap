@@ -19,8 +19,8 @@ expression: "report(&common::script(name))"
   ROP TABLE IF EMPTY t<< ON CLUSTER 'new'>>
 
 5:1 DROP TEMPORARY TABLE t
-  Drop(Table) [t] temporary
-  cannot add ON CLUSTER: temporary tables and views exist in one session only
+  Temporary
+  no ON CLUSTER
 
 6:1 DROP TABLE on
   Drop(Table) [on]
@@ -61,16 +61,16 @@ expression: "report(&common::script(name))"
   DROP INDEX i ON t<< ON CLUSTER 'new'>>
 
 15:1 DETACH TABLE shop.t PERMANENTLY SYNC
-  Detach(Table) [shop].[t]
-  DETACH TABLE shop.t<< ON CLUSTER 'new'>> PERMANENTLY SYNC
+  Detach
+  no ON CLUSTER
 
 16:1 DETACH DATABASE shop
-  Detach(Database) [shop]
-  DETACH DATABASE shop<< ON CLUSTER 'new'>>
+  Detach
+  no ON CLUSTER
 
 17:1 DETACH VIEW v
-  Detach(View) [v]
-  DETACH VIEW v<< ON CLUSTER 'new'>>
+  Detach
+  no ON CLUSTER
 
 18:1 TRUNCATE TABLE IF EXISTS t ON CLUSTER c SYNC
   Truncate(Table) [t] if_exists cluster=c

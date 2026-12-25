@@ -90,7 +90,7 @@ fn stated_by(sql: &str) -> Vec<Stated> {
     let columns = stated(&read(sql)).unwrap().into_iter().map(|column| {
         let is = |kind| column.default.as_ref().filter(|default| default.kind == kind);
         Stated {
-            name: word(&column.name).unwrap(),
+            name: column.name.clone(),
             type_name: stated_type(&column),
             default: is(DefaultKind::Default).is_some(),
             ttl: column.ttl.is_some(),

@@ -128,8 +128,6 @@ async fn the_typed_queries_of_the_project_are_answered() {
     assert_eq!((queue.kind.as_str(), queue.entries, queue.oldest_secs), ("GET_PART", 1, 30));
     let table = system::tables(&sim, &node).await.unwrap().remove(0);
     assert_eq!((table.name.as_str(), table.rows, table.is_replicated()), ("events", Some(3000), true));
-    let parts = system::parts(&sim, &node).await.unwrap();
-    assert_eq!((parts[0].table.as_str(), parts[0].parts, parts[1].table.as_str()), ("events", 3, "query_log"));
     assert!(system::sees_every_table(&sim, &node).await.unwrap());
     let loading = system::loading(&sim, &node).await.unwrap();
     assert_eq!((loading.waiting, loading.failed), (0, 0));

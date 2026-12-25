@@ -960,5 +960,5 @@ async fn the_old_server_serves_on_when_all_others_die_before_the_signal() {
     let calls = sim.journal();
     assert_eq!(calls.count("run stop clickhouse-server"), 0, "it was stopped and started again\n{calls}");
     let error = ended.unwrap_err().to_string();
-    assert!(error.contains("only 0 other healthy") && error.contains("s1r1 is back in service"), "{error}");
+    assert!(error.contains("last-healthy-replica") && error.contains("s1r1 is back in service"), "{error}");
 }

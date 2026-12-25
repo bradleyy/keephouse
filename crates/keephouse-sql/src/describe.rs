@@ -1,23 +1,20 @@
 //! Says what a statement does, and finds where its `ON CLUSTER` clause is or would go.
 
-use std::ops::Range;
-
 use crate::alter::{self, AlterCommand, AlterKind};
-use crate::column::{self, Column, TtlRule};
+use crate::column::{self, Column};
 use crate::cursor::Cursor;
+use crate::expression::is_query;
 use crate::insert;
 use crate::lexer::{Token, TokenKind};
-use crate::name::{Name, ObjectName};
-use crate::reads::{Reads, Scope, Until, Walker, is_query};
-use crate::system::{self, Place, Target};
+use crate::name::ObjectName;
+use crate::system;
 
 /// What a statement does. Only the parts that are set apply to the statement at hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description {
     pub kind: Kind,
-    /// The objects the statement names. Empty for BACKUP, RESTORE, GRANT and REVOKE, for table
-    /// functions, and for SYSTEM commands that act on no table, dictionary or function. A database
-    /// is a name without a `database`. A row or masking policy is given without its table.
+    /// The objects that a statement of [`Object`]s or rows names. A database is a name without a
+    /// `database`. A row or masking policy is given without its table.
     pub targets: Vec<ObjectName>,
     /// RENAME and EXCHANGE: the other name, one for each target.
     pub new_names: Vec<ObjectName>,
@@ -27,13 +24,12 @@ pub struct Description {
     pub if_not_exists: bool,
     /// Also set for `REPLACE TABLE` and `REPLACE DICTIONARY`.
     pub or_replace: bool,
-    pub temporary: bool,
     /// The cluster as the server sees it, macros such as `{cluster}` included.
     pub on_cluster: Option<String>,
     /// The engine a CREATE states. `None` leaves the choice to the server.
     pub engine: Option<String>,
-    /// What follows the `AS` of a CREATE.
-    pub create_as: Option<CreateAs>,
+    /// CREATE TABLE: it also puts rows into the table, with `AS SELECT` or `CLONE AS`.
+    pub is_filled: bool,
     /// CREATE MATERIALIZED VIEW: `POPULATE`, which also fills it with the rows that are there.
     pub populate: bool,
     /// CREATE MATERIALIZED VIEW: it has a `REFRESH` and so runs its query on a schedule.
@@ -43,28 +39,8 @@ pub struct Description {
     /// The columns that the CREATE of a table or view lists. `None` if keephouse cannot make one of
     /// them out, and for a dictionary.
     pub columns: Option<Vec<Column>>,
-    /// The TTL rules of the rows in a CREATE TABLE or CREATE MATERIALIZED VIEW. `None` if keephouse
-    /// cannot make one of them out.
-    pub ttl: Option<Vec<TtlRule>>,
     /// `OPTIMIZE … DEDUPLICATE`, which deletes rows.
     pub deduplicate: bool,
-    /// The tables and dictionaries it reads.
-    pub reads: Reads,
-}
-
-/// Where the columns or rows of a new object come from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CreateAs {
-    /// `AS SELECT …`. A new table gets the rows too.
-    Query,
-    /// `EMPTY AS SELECT …`: the columns only.
-    EmptyQuery,
-    /// `AS t`: the columns only.
-    Table(ObjectName),
-    /// `CLONE AS t`: the columns and the rows.
-    Clone(ObjectName),
-    /// `AS numbers(10)`: the table stands for the function.
-    Function,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,12 +66,12 @@ pub enum Object {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Create(Object),
-    Attach(Object),
+    Attach,
     /// `CREATE INDEX` and `DROP INDEX` are here too: the server turns them into an ALTER TABLE.
     Alter(Object),
     /// `DROP TABLE` also drops views and dictionaries.
     Drop(Object),
-    Detach(Object),
+    Detach,
     /// `Truncate(Database)` empties all tables of a database, or those a LIKE pattern picks.
     Truncate(Object),
     Undrop,
@@ -121,6 +97,8 @@ pub enum Kind {
     /// `SET DEFAULT ROLE`, which changes users.
     SetDefaultRole,
     Use,
+    /// Creates, changes or drops a temporary table or view.
+    Temporary,
     /// Anything else, such as SHOW, EXPLAIN or syntax this crate does not know.
     Other,
 }
@@ -135,24 +113,15 @@ impl Description {
             if_exists: false,
             if_not_exists: false,
             or_replace: false,
-            temporary: false,
             on_cluster: None,
             engine: None,
-            create_as: None,
+            is_filled: false,
             populate: false,
             refresh: false,
             to: None,
             columns: Some(Vec::new()),
-            ttl: Some(Vec::new()),
             deduplicate: false,
-            reads: Reads::default(),
         }
-    }
-
-    /// Of a statement that is not understood.
-    fn unknown(whole: Range<usize>) -> Self {
-        let reads = Reads { sources: Vec::new(), unclear: vec![whole] };
-        Self { columns: None, ttl: None, reads, ..Self::new() }
     }
 }
 
@@ -163,23 +132,15 @@ pub(crate) enum Cluster {
     Named(Token),
     /// The clause would start at this byte.
     Missing(usize),
-    /// ClickHouse refuses the clause here, for this reason.
-    Refused(&'static str),
 }
 
+/// The cluster is `None` if ClickHouse does not take the clause, or if its place is not known.
 pub(crate) fn describe(text: &str, tokens: &[Token]) -> (Description, Option<Cluster>) {
     let start = Cursor::new(text, tokens);
-    let mut reader = Reader { cursor: start, found: Description::new(), cluster: None, reads: Walker::new(start) };
+    let mut reader = Reader { cursor: start, found: Description::new(), cluster: None };
     match reader.statement() {
-        Some(kind) if !runs_in_parallel(start) => {
-            let cluster = if reader.found.temporary {
-                Some(Cluster::Refused("temporary tables and views exist in one session only"))
-            } else {
-                reader.cluster
-            };
-            (Description { kind, reads: reader.reads.finish(), ..reader.found }, cluster)
-        }
-        _ => (Description::unknown(start.rest()), None),
+        Some(kind) if !runs_in_parallel(start) => (Description { kind, ..reader.found }, reader.cluster),
+        _ => (Description { columns: None, ..Description::new() }, None),
     }
 }
 
@@ -213,49 +174,35 @@ struct Reader<'a> {
     cursor: Cursor<'a>,
     found: Description,
     cluster: Option<Cluster>,
-    reads: Walker,
 }
 
 impl Reader<'_> {
     fn statement(&mut self) -> Option<Kind> {
+        if let Some(target) = insert::head(&mut { self.cursor }) {
+            self.found.targets.extend(target);
+            return Some(Kind::Insert);
+        }
         if self.cursor.at_query() {
-            let start = self.cursor;
-            if let Some(target) = insert::head(&mut self.cursor) {
-                self.found.targets.extend(target);
-                let mut scope = Scope::default();
-                let mut with = start;
-                if with.keywords("WITH") {
-                    self.reads.with(&mut with, &mut scope);
-                }
-                self.inserted(&scope);
-                return Some(Kind::Insert);
-            }
-            self.reads.query(start, &Scope::default());
             return Some(Kind::Select);
         }
         let first = self.cursor.peek()?;
         let verb = self.cursor.text(first).to_ascii_uppercase();
-        if verb == "INSERT" {
-            self.found.targets.extend(insert::head(&mut self.cursor)?);
-            self.inserted(&Scope::default());
-            return Some(Kind::Insert);
-        }
         self.cursor.bump();
+        let mut ahead = self.cursor;
+        ahead.keywords("OR REPLACE");
         match verb.as_str() {
-            "CREATE" => self.create(Kind::Create),
-            "ATTACH" => self.create(Kind::Attach),
+            "CREATE" | "REPLACE" | "ALTER" | "DROP" | "TRUNCATE" if ahead.at_keywords("TEMPORARY") => {
+                Some(Kind::Temporary)
+            }
+            "CREATE" => self.create(),
+            "ATTACH" => Some(Kind::Attach),
+            "DETACH" => Some(Kind::Detach),
             "REPLACE" => {
                 self.found.or_replace = true;
-                self.create(Kind::Create)
-                    .filter(|kind| matches!(kind, Kind::Create(Object::Table | Object::Dictionary)))
+                self.create().filter(|kind| matches!(kind, Kind::Create(Object::Table | Object::Dictionary)))
             }
             "ALTER" => self.alter(),
             "DROP" => self.drop(),
-            "DETACH" => {
-                let object = self.tabular()?;
-                self.drop_tables(object)?;
-                (self.found.targets.len() == 1).then_some(Kind::Detach(object))
-            }
             "TRUNCATE" => self.truncate(),
             "UNDROP" => {
                 self.expect("TABLE")?;
@@ -278,15 +225,12 @@ impl Reader<'_> {
                 self.expect("FROM")?;
                 self.target()?;
                 self.cluster_here()?;
-                (self.cursor.at_keywords("WHERE") || self.cursor.at_keywords("IN PARTITION")).then_some(())?;
-                self.expressions();
-                Some(Kind::Delete)
+                (self.cursor.at_keywords("WHERE") || self.cursor.at_keywords("IN PARTITION")).then_some(Kind::Delete)
             }
             "UPDATE" => {
                 self.target()?;
                 self.cluster_here()?;
                 self.expect("SET")?;
-                self.expressions();
                 Some(Kind::Update)
             }
             "OPTIMIZE" => {
@@ -297,26 +241,13 @@ impl Reader<'_> {
                 Some(Kind::Optimize)
             }
             "SYSTEM" => self.system(),
-            "KILL" => {
-                self.any(&["QUERY", "MUTATION", "TRANSACTION", "PART_MOVE_TO_SHARD"])?;
-                self.cluster_here()?;
-                self.expect("WHERE")?;
-                self.expressions();
-                Some(Kind::Kill)
-            }
+            "KILL" => Some(Kind::Kill),
             "GRANT" => self.grant(Kind::Grant),
             "REVOKE" => self.grant(Kind::Revoke),
-            "BACKUP" => self.backup(Kind::Backup, "TO"),
-            "RESTORE" => self.backup(Kind::Restore, "FROM"),
+            "BACKUP" => Some(Kind::Backup),
+            "RESTORE" => Some(Kind::Restore),
             "SET" => self.set(),
-            "USE" => {
-                let mut ahead = self.cursor;
-                if ahead.keywords("DATABASE") && ahead.name().is_some() {
-                    self.cursor.bump();
-                }
-                self.plain_target()?;
-                self.end(Kind::Use)
-            }
+            "USE" => Some(Kind::Use),
             _ => None,
         }
     }
@@ -327,11 +258,6 @@ impl Reader<'_> {
 
     fn any(&mut self, phrases: &[&str]) -> Option<()> {
         phrases.iter().any(|phrase| self.cursor.keywords(phrase)).then_some(())
-    }
-
-    /// The tables in the expressions that are left.
-    fn expressions(&mut self) {
-        self.reads.expressions(&mut { self.cursor }, &Scope::default(), Until::End);
     }
 
     /// Moves to the first place outside brackets that fits. False if there is none.
@@ -345,27 +271,6 @@ impl Reader<'_> {
             ahead.skip();
         }
         false
-    }
-
-    /// What an INSERT reads, from the end of the target on.
-    fn inserted(&mut self, scope: &Scope) {
-        let start = self.cursor;
-        if self.cursor.at_sign("(") && !is_query(&self.cursor.group()) {
-            self.cursor.skip();
-        }
-        let is_rows = |c: &Cursor<'_>| {
-            let is_group = c.at_sign("(") && is_query(&c.group());
-            // In `RETURNING (SELECT 1)` the query reads what was stored.
-            !c.previous().is_some_and(|t| is_word(c.text(t), &["RETURNING", "BY"]))
-                && (is_group || c.at_keywords("VALUES") || !c.at_sign("(") && c.at_query())
-                && !c.at_keywords("FROM INFILE")
-        };
-        if self.find(is_rows) && !self.cursor.at_keywords("VALUES") {
-            self.reads.expressions(&mut start.up_to(&self.cursor), scope, Until::End);
-            self.reads.query(self.cursor, scope);
-        } else {
-            self.reads.expressions(&mut { start }, scope, Until::End);
-        }
     }
 
     /// `kind`, if nothing but the clauses that may end any statement is left.
@@ -397,14 +302,8 @@ impl Reader<'_> {
         WORDS.iter().find(|(words, _)| self.cursor.keywords(words)).map(|(_, object)| *object)
     }
 
-    /// `[TEMPORARY] TABLE`, `VIEW`, `DICTIONARY` or `DATABASE`.
     fn tabular(&mut self) -> Option<Object> {
-        self.found.temporary = self.cursor.keywords("TEMPORARY");
-        self.object().filter(|object| match object {
-            Object::Table | Object::View | Object::Dictionary => true,
-            Object::Database => !self.found.temporary,
-            _ => false,
-        })
+        self.object().filter(|o| matches!(o, Object::Table | Object::View | Object::Dictionary | Object::Database))
     }
 
     fn target(&mut self) -> Option<()> {
@@ -415,7 +314,7 @@ impl Reader<'_> {
 
     /// The name of something that does not live in a database.
     fn plain_target(&mut self) -> Option<()> {
-        let name = self.cursor.name()?;
+        let name = self.cursor.identifier()?;
         self.found.targets.push(ObjectName { database: None, name });
         Some(())
     }
@@ -444,7 +343,6 @@ impl Reader<'_> {
 
     /// The clause would go here, but ClickHouse also takes it further on.
     fn cluster_here_or_later(&mut self) -> Option<()> {
-        self.expressions();
         self.cluster_here()?;
         while self.cursor.peek().is_some() {
             if self.cursor.at_keywords("ON CLUSTER") {
@@ -456,17 +354,15 @@ impl Reader<'_> {
         Some(())
     }
 
-    fn create(&mut self, kind: fn(Object) -> Kind) -> Option<Kind> {
+    fn create(&mut self) -> Option<Kind> {
         self.found.or_replace |= self.cursor.keywords("OR REPLACE");
-        if kind(Object::Table) == Kind::Create(Object::Table) && self.any(&["INDEX", "UNIQUE INDEX"]).is_some() {
+        if self.any(&["INDEX", "UNIQUE INDEX"]).is_some() {
             self.found.if_not_exists = self.cursor.keywords("IF NOT EXISTS");
             return self.index(AlterKind::AddIndex);
         }
         let has_security = self.security()?;
-        self.found.temporary = self.cursor.keywords("TEMPORARY");
         let object = self.object()?;
-        let is_view = matches!(object, Object::View | Object::MaterializedView);
-        if (has_security && !is_view) || (self.found.temporary && !matches!(object, Object::Table | Object::View)) {
+        if has_security && !matches!(object, Object::View | Object::MaterializedView) {
             return None;
         }
         self.found.if_not_exists = self.cursor.keywords("IF NOT EXISTS");
@@ -478,19 +374,10 @@ impl Reader<'_> {
                 if object == Object::Table && self.cursor.keywords("TO INNER UUID") {
                     self.cursor.string()?;
                 }
-                if kind(object) == Kind::Attach(object) {
-                    if self.cursor.keywords("FROM") {
-                        self.cursor.string()?;
-                    } else {
-                        self.any(&["AS REPLICATED", "AS NOT REPLICATED"]);
-                    }
-                }
                 self.cluster_here()?;
-                // `AS SELECT 1 COMMENT 'x'` has no alias.
-                self.cursor = self.cursor.without_comment();
                 match object {
                     Object::Table => self.table()?,
-                    Object::Dictionary => self.dictionary(),
+                    Object::Dictionary => self.found.columns = None,
                     _ => self.view()?,
                 }
             }
@@ -498,7 +385,7 @@ impl Reader<'_> {
                 self.plain_target()?;
                 self.uuid()?;
                 self.cluster_here()?;
-                self.engine(Object::Database)?;
+                self.engine()?;
             }
             _ if object.is_access() => {
                 self.found.or_replace |= self.cursor.keywords("OR REPLACE");
@@ -508,10 +395,9 @@ impl Reader<'_> {
             _ => {
                 self.plain_target()?;
                 self.cluster_here()?;
-                self.expressions();
             }
         }
-        Some(kind(object))
+        Some(Kind::Create(object))
     }
 
     /// `DEFINER = user SQL SECURITY DEFINER`, in any order.
@@ -530,22 +416,10 @@ impl Reader<'_> {
         }
     }
 
-    fn engine(&mut self, of: Object) -> Option<()> {
-        let start = self.cursor;
+    fn engine(&mut self) -> Option<()> {
         if self.cursor.keywords("ENGINE") {
             self.cursor.sign("=");
-            let name = self.cursor.identifier()?;
-            let mut end = self.cursor;
-            if end.at_sign("(") {
-                end.skip();
-            }
-            let place = end.since(&start);
-            if of == Object::Database {
-                self.reads.database_engine(&name, place);
-            } else {
-                self.reads.engine(&name, &self.cursor, place);
-            }
-            self.found.engine = Some(name);
+            self.found.engine = Some(self.cursor.identifier()?);
         }
         Some(())
     }
@@ -559,25 +433,18 @@ impl Reader<'_> {
             return Some(());
         }
         if is_query(&self.cursor) {
-            self.found.create_as = Some(if is_empty { CreateAs::EmptyQuery } else { CreateAs::Query });
-            self.reads.query(self.cursor, &Scope::default());
+            self.found.is_filled = !is_empty;
             return Some(());
         }
-        let start = self.cursor;
-        let name = self.cursor.object_name()?;
+        self.cursor.object_name()?;
         if self.cursor.at_sign("(") {
-            self.found.create_as = Some(CreateAs::Function);
-            self.cursor = start;
-            return self.reads.element(&mut self.cursor, &Scope::default());
+            // The table stands for the function.
+            return Some(());
         }
         if is_clone {
-            self.cluster = Some(Cluster::Refused(
-                "ClickHouse does not take it with CLONE AS, which could duplicate rows; create an empty table ON CLUSTER, then copy the rows on one replica of each shard",
-            ));
-            self.reads.table(name.clone(), self.cursor.since(&start), &Scope::default(), true);
-            self.found.create_as = Some(CreateAs::Clone(name));
-        } else {
-            self.found.create_as = Some(CreateAs::Table(name));
+            // It could duplicate rows.
+            self.cluster = None;
+            self.found.is_filled = true;
         }
         self.storage()
     }
@@ -586,9 +453,7 @@ impl Reader<'_> {
     fn columns(&mut self) -> bool {
         let has_list = self.cursor.at_sign("(");
         if has_list {
-            let mut group = self.cursor.group();
-            self.found.columns = column::columns(&group);
-            self.reads.expressions(&mut group, &Scope::default(), Until::End);
+            self.found.columns = column::columns(&self.cursor.group());
             self.cursor.skip();
         }
         has_list
@@ -596,23 +461,11 @@ impl Reader<'_> {
 
     /// The engine and all clauses after it, up to an `AS`.
     fn storage(&mut self) -> Option<()> {
-        self.engine(Object::Table)?;
-        let start = self.cursor;
+        self.engine()?;
         while self.cursor.peek().is_some() && !self.cursor.at_keywords("AS") {
-            if at_clause(&self.cursor, "TTL") {
-                self.cursor.bump();
-                self.found.ttl = column::ttl(&mut self.cursor).filter(|_| {
-                    self.cursor.peek().is_none()
-                        || self.cursor.at_any(&["AS", "CLONE AS", "EMPTY AS", "POPULATE", "SETTINGS", "COMMENT"])
-                        || self.cursor.at_any(&["ORDER BY", "PARTITION BY", "PRIMARY KEY", "SAMPLE BY"])
-                        || self.cursor.at_any(&["DEFINER", "SQL SECURITY"])
-                });
-            } else {
-                self.found.populate |= at_clause(&self.cursor, "POPULATE");
-                self.cursor.skip();
-            }
+            self.found.populate |= at_clause(&self.cursor, "POPULATE");
+            self.cursor.skip();
         }
-        self.reads.expressions(&mut start.up_to(&self.cursor), &Scope::default(), Until::End);
         Some(())
     }
 
@@ -639,11 +492,6 @@ impl Reader<'_> {
                 self.cursor.skip();
             }
         }
-        let is_empty = self.follows("EMPTY");
-        if self.cursor.keywords("AS") {
-            self.found.create_as = Some(if is_empty { CreateAs::EmptyQuery } else { CreateAs::Query });
-            self.reads.query(self.cursor, &Scope::default());
-        }
         Some(())
     }
 
@@ -654,38 +502,20 @@ impl Reader<'_> {
         at_clause(&last, word)
     }
 
-    /// The rest of CREATE DICTIONARY.
-    fn dictionary(&mut self) {
-        self.found.columns = None;
-        // The address may well be that of this server.
-        let is_clickhouse = |c: &Cursor<'_>| {
-            let mut source = *c;
-            source.keywords("SOURCE") && source.at_sign("(") && source.group().at_keywords("CLICKHOUSE")
-        };
-        if self.find(is_clickhouse) {
-            let start = self.cursor;
-            self.cursor.bump();
-            self.cursor.skip();
-            self.reads.unclear(self.cursor.since(&start));
-        }
-    }
-
     /// `CREATE INDEX name ON table` and `DROP INDEX name ON table`.
     fn index(&mut self, kind: AlterKind) -> Option<Kind> {
-        let name = Some(self.cursor.name()?);
+        let name = Some(self.cursor.identifier()?);
         self.expect("ON")?;
         self.target()?;
         self.cluster_here()?;
         let if_exists = std::mem::take(&mut self.found.if_exists);
         let if_not_exists = std::mem::take(&mut self.found.if_not_exists);
         self.found.commands.push(AlterCommand { name, if_exists, if_not_exists, ..AlterCommand::new(kind) });
-        self.expressions();
         Some(Kind::Alter(Object::Table))
     }
 
     fn alter(&mut self) -> Option<Kind> {
-        self.found.temporary = self.cursor.keywords("TEMPORARY");
-        let object = self.object().filter(|o| *o == Object::Table || !self.found.temporary)?;
+        let object = self.object()?;
         match object {
             Object::Table | Object::Database => {
                 if object == Object::Table {
@@ -694,20 +524,16 @@ impl Reader<'_> {
                     self.plain_target()?
                 };
                 self.cluster_here()?;
-                self.found.commands = alter::commands(&mut self.cursor, &mut self.reads)?;
+                self.found.commands = alter::commands(&mut self.cursor)?;
                 let has = |kind| self.found.commands.iter().any(|c| c.kind == kind);
                 let fits_all = |c: &AlterCommand| matches!(c.kind, AlterKind::ModifySetting | AlterKind::ModifyComment);
                 if object == Object::Database && !self.found.commands.iter().all(fits_all) {
                     return None;
                 }
-                if has(AlterKind::AttachPartition) {
-                    self.cluster = Some(Cluster::Refused(
-                        "attaching on more than one replica can duplicate rows; run it on one replica of each shard",
-                    ));
-                } else if has(AlterKind::FetchPartition) {
-                    self.cluster = Some(Cluster::Refused(
-                        "FETCH only downloads the parts to the node it runs on; run it on the one replica that will attach them",
-                    ));
+                // On more than one replica, ATTACH can duplicate rows. FETCH only downloads the parts to the
+                // node it runs on.
+                if has(AlterKind::AttachPartition) || has(AlterKind::FetchPartition) {
+                    self.cluster = None;
                 }
             }
             _ if object.is_access() => {
@@ -737,7 +563,6 @@ impl Reader<'_> {
             return Some(Kind::Drop(object));
         }
         self.cursor = start;
-        self.found.temporary = false;
         let object = self.object().filter(|o| *o != Object::MaterializedView)?;
         self.found.if_exists = self.cursor.keywords("IF EXISTS");
         if object.is_access() {
@@ -752,7 +577,7 @@ impl Reader<'_> {
         self.end(Kind::Drop(object))
     }
 
-    /// The rest of DROP, DETACH and TRUNCATE, from the conditions on.
+    /// The rest of DROP and TRUNCATE, from the conditions on.
     fn drop_tables(&mut self, object: Object) -> Option<()> {
         self.found.if_exists = self.cursor.keywords("IF EXISTS");
         self.cursor.keywords("IF EMPTY");
@@ -765,7 +590,6 @@ impl Reader<'_> {
             }
         }
         self.cluster_here()?;
-        self.cursor.keywords("PERMANENTLY");
         self.any(&["SYNC", "NO DELAY"]);
         self.cursor.at_end_clauses().then_some(())
     }
@@ -785,7 +609,6 @@ impl Reader<'_> {
         let start = self.cursor;
         let object = self.tabular().unwrap_or_else(|| {
             self.cursor = start;
-            self.found.temporary = self.cursor.keywords("TEMPORARY");
             Object::Table
         });
         self.drop_tables(object)?;
@@ -833,15 +656,15 @@ impl Reader<'_> {
     }
 
     /// `name` or `name@host`. A host of `%` means any host and is not part of the name.
-    fn access_name(&mut self) -> Option<Name> {
-        let name = self.cursor.name().or_else(|| self.cursor.string().map(Name::Plain))?;
+    fn access_name(&mut self) -> Option<String> {
+        let name = self.cursor.identifier_or_string()?;
         if !self.cursor.sign("@") {
             return Some(name);
         }
         let host = self.cursor.identifier_or_string()?;
-        Some(match (name, host.trim()) {
-            (Name::Plain(name), host) if host != "%" => Name::Plain(format!("{name}@{host}")),
-            (name, _) => name,
+        Some(match host.trim() {
+            "%" => name,
+            host => format!("{name}@{host}"),
         })
     }
 
@@ -911,78 +734,19 @@ impl Reader<'_> {
         Some(kind)
     }
 
-    /// The clause goes before the word that names the backup.
-    fn backup(&mut self, kind: Kind, word: &str) -> Option<Kind> {
-        if kind == Kind::Backup {
-            self.reads.unclear(self.cursor.rest());
-        }
-        while !self.cursor.at_keywords(word) && !self.cursor.at_keywords("ON CLUSTER") {
-            self.cursor.peek()?;
-            self.cursor.skip();
-        }
-        self.cluster_here()?;
-        self.expect(word)?;
-        // A second one means that an object is called `to` or `from`, and there is no telling which.
-        while self.cursor.peek().is_some() {
-            if self.cursor.at_keywords(word) {
-                return None;
-            }
-            self.cursor.skip();
-        }
-        Some(kind)
-    }
-
     fn set(&mut self) -> Option<Kind> {
         if self.cursor.keywords("DEFAULT ROLE") {
             self.cluster_here_or_later()?;
             return Some(Kind::SetDefaultRole);
         }
-        if self.cursor.at_keywords("TRANSACTION") {
-            return None;
-        }
         Some(Kind::Set)
     }
 
     fn system(&mut self) -> Option<Kind> {
-        let (place, target) = system::command(&mut self.cursor)?;
-        if place == Place::AfterArguments {
-            while !self.cursor.at_end_clauses() && !self.cursor.at_keywords("ON CLUSTER") {
-                self.cursor.skip();
-            }
-        }
-        if place != Place::Nowhere {
+        if self.find(|c| c.at_keywords("ON CLUSTER")) || system::to_cluster(&mut self.cursor) {
             self.cluster_here()?;
         }
-        if target == Target::Labelled {
-            while self.cursor.peek().is_some() {
-                if self.any(&["FROM TABLE", "FROM DATABASE", "FOR TABLE"]).is_some() {
-                    self.target()?;
-                    break;
-                }
-                self.cursor.skip();
-            }
-        }
-        if target == Target::Names && !self.cursor.at_end_clauses() && !self.cursor.at_keywords("ON VOLUME") {
-            loop {
-                self.system_target()?;
-                if !self.cursor.sign(",") {
-                    break;
-                }
-            }
-            // `SYSTEM SYNC REPLICA t IF EXISTS`
-            self.found.if_exists = self.cursor.keywords("IF EXISTS");
-            if place != Place::Nowhere && self.cursor.at_keywords("ON CLUSTER") {
-                self.cluster_here()?;
-            }
-        }
         Some(Kind::System)
-    }
-
-    /// Dictionaries may be named by a string: `SYSTEM RELOAD DICTIONARY 'db.name'`.
-    fn system_target(&mut self) -> Option<()> {
-        let Some(text) = self.cursor.string() else { return self.target() };
-        self.found.targets.push(ObjectName::in_string(text));
-        Some(())
     }
 }
 

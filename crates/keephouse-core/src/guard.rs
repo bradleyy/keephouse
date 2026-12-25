@@ -33,7 +33,6 @@ pub struct ReplicaObservation {
     /// Most entries of the shared log that a table has not read yet. One that has stopped reading reports a delay of 0,
     /// because it does not know what it misses. `None` when any table cannot say.
     pub max_log_entries_behind: Option<u64>,
-    pub queue_size: u64,
     /// Replicated tables this replica holds, out of all of the shard's replicated tables.
     pub replicated_tables: u64,
 }
@@ -73,8 +72,6 @@ pub struct RemovalObservation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemovalPolicy {
-    /// Healthy peers that must remain in the shard.
-    pub min_healthy_peers: usize,
     pub max_peer_delay_secs: u64,
     /// The operator accepts that a node which cannot be asked may hold parts nobody else has.
     pub accept_unknown_parts: bool,
@@ -87,7 +84,6 @@ pub struct RemovalPolicy {
 impl Default for RemovalPolicy {
     fn default() -> Self {
         Self {
-            min_healthy_peers: 1,
             max_peer_delay_secs: 60,
             accept_unknown_parts: false,
             accept_lost_parts: 0,
@@ -199,14 +195,10 @@ pub fn permit_removal(seen: &RemovalObservation, policy: &RemovalPolicy) -> Resu
 }
 
 fn data_rules(seen: &RemovalObservation, policy: &RemovalPolicy, no: &mut Vec<Refusal>) {
-    let left = seen.peers.iter().filter(|p| healthy(p, seen, policy)).count();
-    if left < policy.min_healthy_peers.max(1) {
+    if !seen.peers.iter().any(|peer| healthy(peer, seen, policy)) {
         no.push(
-            Refusal::new(
-                "last-healthy-replica",
-                format!("only {left} other healthy, caught-up replica(s) of this shard would remain"),
-            )
-            .with_fix("Add or repair a replica of this shard first"),
+            Refusal::new("last-healthy-replica", "no other healthy, caught-up replica of this shard would remain")
+                .with_fix("Add or repair a replica of this shard first"),
         );
     }
     if !seen.sees_every_table {
@@ -316,7 +308,6 @@ mod tests {
             max_delay_secs: Some(0),
             waits_only_for_lost_parts: false,
             max_log_entries_behind: Some(0),
-            queue_size: 0,
             replicated_tables: 4,
         }
     }
@@ -395,11 +386,10 @@ mod tests {
     }
 
     #[test]
-    fn zero_required_peers_still_means_one() {
+    fn the_only_replica_stays() {
         let mut s = seen();
         s.peers.clear();
-        let policy = RemovalPolicy { min_healthy_peers: 0, ..RemovalPolicy::default() };
-        assert_eq!(rules(&s, &policy), ["last-healthy-replica"]);
+        assert_eq!(rules(&s, &RemovalPolicy::default()), ["last-healthy-replica"]);
     }
 
     #[test]

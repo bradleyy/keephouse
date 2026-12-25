@@ -364,7 +364,8 @@ impl Run<'_> {
             let Some((host, table)) = state.lacks(&sources, &cluster.database, &sights, only) else {
                 return Ok(Ok(()));
             };
-            let why = format!("{} has not fetched all of {table} yet, which the statement reads", self.names(&[host]));
+            let why =
+                format!("{} has not fetched all of {table} yet, which the statement may read", self.names(&[host]));
             if start.elapsed() >= self.options.patience {
                 return Ok(Err(Problem::new("replica-behind", why)
                     .with_fix("See system.replication_queue there. Run this again when the replica has caught up")));

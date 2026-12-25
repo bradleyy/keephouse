@@ -200,6 +200,12 @@ impl Object {
         }
     }
 
+    /// The definition for another replica, which has a name of its own in Keeper.
+    #[must_use]
+    pub fn for_another_replica(&self) -> String {
+        definition::with_replica_macro(&self.definition)
+    }
+
     /// Rows written to this table on one node never reach another. Neither do those of a Memory
     /// table, but a restart empties that anyway.
     #[must_use]
@@ -447,12 +453,11 @@ impl Reader<'_> {
         };
         let databases = self.databases().await?;
         let names = own_databases(databases.iter().map(|d| (d.name.as_str(), d.engine.as_str())));
-        let (tables, detached, others, access, notes) = try_join!(
+        let (tables, detached, others, access) = try_join!(
             self.tables(&names),
             detached_tables(self.sql, self.node, &names),
             self.simple_objects(),
             self.access(),
-            self.not_covered()
         )?;
         inventory.objects.extend(tables);
         inventory.objects.extend(others);
@@ -464,7 +469,6 @@ impl Reader<'_> {
         inventory.access_storages = access.storages;
         inventory.grantees = access.grantees;
         inventory.privilege_groups = access.privilege_groups;
-        inventory.notes = notes;
         let users = inventory.grantees.iter().filter(|key| key.kind == Kind::User);
         let shared = users.filter(|user| inventory.grantees.contains(&Key::new(Kind::Role, &user.name)));
         let shared: Vec<String> = shared
@@ -737,20 +741,6 @@ impl Reader<'_> {
         );
         let rows = self.rows::<Privilege>("privileges", query).await?;
         Ok(rows.into_iter().map(|row| (row.name, row.parent)).collect())
-    }
-
-    /// What exists here and is not in the inventory.
-    async fn not_covered(&self) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Count {
-            n: u64,
-        }
-        let query = Query::new("SELECT count() AS n FROM system.functions WHERE toString(origin) = 'WasmUserDefined'");
-        let functions = self.rows::<Count>("functions", query).await?.first().map_or(0, |count| count.n);
-        Ok((functions > 0)
-            .then(|| format!("{} has {functions} WebAssembly functions, which are not compared", self.node.name))
-            .into_iter()
-            .collect())
     }
 
     /// Hash the definitions that hide something on the server, so that two nodes can be compared
@@ -1203,8 +1193,8 @@ mod tests {
 
             let (here, peers, none) = (machine(), [machine()], crate::LostParts::new());
             let proof = crate::prove_complete(&server, &here, &peers, &none, std::time::Duration::ZERO).await;
-            assert!(!proof.is_complete() && proof.unknown.len() == 2, "{proof}");
-            assert!(proof.unknown.iter().all(|why| why.contains(expected)), "{proof}");
+            assert!(!proof.is_complete() && proof.unknown.len() == 2, "{proof:?}");
+            assert!(proof.unknown.iter().all(|why| why.contains(expected)), "{proof:?}");
             let removal = crate::observe_removal(&server, &here, &peers).await.unwrap();
             assert!(!removal.peers[0].reachable && removal.parts_only_here.is_none(), "{removal:?}");
         }

@@ -5,7 +5,6 @@
 //!   while the node still loads its tables.
 //! - [`diff()`] compares nodes. What is normal between replicas, such as their names, is no drift.
 //! - [`Plan::new`] shows the statements that bring one replica up to another, and [`copy()`] runs them.
-//!   [`copy_only`] does so for a few objects.
 //! - [`prove_complete`] checks that a replica has everything its peers have.
 //! - [`observe_removal`] finds what would be lost without a replica.
 //!
@@ -25,8 +24,8 @@ mod parts;
 mod plan;
 mod replica;
 
-pub use copy::{Report, copy, copy_only};
-pub use diff::{Diff, Difference, Drift, ReplicaSet, Variant, diff};
+pub use copy::{Report, copy};
+pub use diff::{Difference, Drift, ReplicaSet, Variant, diff};
 pub use inventory::{Inventory, Key, Kind, Object, ReplicaId, Secrets, Stored, Table, is_unfinished};
 pub use plan::{Left, Plan, Step};
 pub use replica::{Completeness, LostParts, Proof, Removal, TableProof, lost_parts, observe_removal, prove_complete};

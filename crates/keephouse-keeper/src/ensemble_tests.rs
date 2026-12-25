@@ -234,7 +234,6 @@ async fn what_a_server_said_is_shown_without_its_values() {
     let (keeper, short) = (Talks(fake(3)), Duration::from_secs(1));
     let texts = [
         observe(&keeper, &nodes([1, 2, 3])).await.unwrap_err(),
-        wait_member(&keeper, &nodes([1]), 4, Presence::Present, short).await.unwrap_err(),
         wait_caught_up(&keeper, &nodes([2])[0], 100, short).await.unwrap_err(),
     ];
     for text in texts.map(|error| error.to_string()) {
@@ -278,22 +277,6 @@ async fn a_leader_that_cannot_be_asked_is_no_lost_quorum() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn waiting_for_a_member_ends_with_what_was_seen() {
-    let keeper = fake(3).dead(1);
-    let wait = async |id, want| wait_member(&keeper, &nodes([1, 2]), id, want, Duration::from_secs(5)).await;
-    wait(3, Presence::Present).await.unwrap();
-    wait(4, Presence::Absent).await.unwrap();
-    for (id, want) in [(4, Presence::Present), (3, Presence::Absent)] {
-        let error = wait(id, want).await.unwrap_err();
-        assert!(matches!(&error, Error::Timeout { what, .. } if what.contains("the members are 1, 2, 3")), "{error}");
-    }
-    // Nobody who can be asked is no proof that the member left.
-    let nobody = wait_member(&keeper, &nodes([1]), 4, Presence::Absent, Duration::from_secs(5)).await;
-    assert!(matches!(nobody, Err(Error::Timeout { .. })));
-    assert!(wait_member(&keeper, &[], 4, Presence::Absent, Duration::from_secs(5)).await.is_err());
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_joiner_has_caught_up_when_it_reaches_the_leaders_index() {
     let node = &nodes([2])[0];
     let keeper = fake(2).with(2, |s| s.behind = 1);
@@ -309,24 +292,4 @@ async fn a_joiner_has_caught_up_when_it_reaches_the_leaders_index() {
     let error = wait_caught_up(&far, node, 100, Duration::from_secs(5)).await.unwrap_err();
     assert!(matches!(&error, Error::Timeout { what, .. } if what.contains("behind")), "{error}");
     wait_caught_up(&far, node, 100, Duration::from_secs(60)).await.unwrap();
-}
-
-/// Steps are `async_trait` methods, so they can call only what is `Send`.
-#[async_trait]
-trait Step {
-    async fn run(&self, keeper: &dyn Keeper, nodes: &[Node]) -> Result<()>;
-}
-
-#[async_trait]
-impl Step for Duration {
-    async fn run(&self, keeper: &dyn Keeper, nodes: &[Node]) -> Result<()> {
-        let seen = observe(keeper, nodes).await?;
-        wait_member(keeper, nodes, seen.leader, Presence::Present, *self).await?;
-        wait_caught_up(keeper, &nodes[1], 100, *self).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_step_can_call_all_of_it() {
-    Duration::from_secs(5).run(&fake(3), &nodes([1, 2, 3])).await.unwrap();
 }

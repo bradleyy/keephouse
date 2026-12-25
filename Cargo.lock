@@ -1994,6 +1994,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "keephouse-core",
+ "keephouse-sql",
  "keephouse-testkit",
  "reqwest",
  "rustls",

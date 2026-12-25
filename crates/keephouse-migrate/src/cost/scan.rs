@@ -109,7 +109,7 @@ impl<'a> Scan<'a> {
     /// server's own text, which names the database.
     pub fn view_target(&self) -> Option<(String, bool)> {
         let view = split(self.text).ok()?.first()?.describe();
-        Some((plain(view.to.as_ref()?)?.to_string(), view.refresh))
+        Some((plain(view.to.as_ref()?).to_string(), view.refresh))
     }
 
     /// The settings at the end of an engine's definition, by name, with their values as written.

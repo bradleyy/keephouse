@@ -1,10 +1,10 @@
 //! Checks one statement and encodes its parameters, so that both transports send the same thing.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::time::Duration;
 
 use keephouse_core::sql::Query;
+use keephouse_sql::{Lexer, TokenKind};
 
 /// Settings of every read. `readonly = 2` still lets the statement change other settings.
 const READ_SETTINGS: [(&str, &str); 6] = [
@@ -43,33 +43,6 @@ const EVERY_ROW: [(&str, &str); 16] = [
 /// secrets it knows, such as the password of a user, but not every other text or parameter.
 const NOT_LOGGED: (&str, &str) = ("log_queries", "0");
 
-/// Names the HTTP port reads as something other than a setting.
-const NOT_SETTINGS: [&str; 18] = [
-    "buffer_size",
-    "client_protocol_version",
-    "close_session",
-    "compress",
-    "database",
-    "decompress",
-    "default_format",
-    "password",
-    "query",
-    "query_id",
-    "quota_key",
-    "role",
-    "session_check",
-    "session_id",
-    "session_timeout",
-    "stacktrace",
-    "user",
-    "wait_end_of_query",
-];
-
-/// Settings of ClickHouse 26.3 that somebody could think of as the name of a parameter. Its client sends a parameter of
-/// such a name in a way that its server cannot read. The newer versions tested do not mind.
-const NOT_PARAMETERS: [&str; 9] =
-    ["compatibility", "dialect", "extremes", "final", "limit", "offset", "priority", "readonly", "workload"];
-
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Statement {
     pub id: String,
@@ -94,33 +67,17 @@ impl Statement {
         if query.sql.contains('\0') {
             return Err("the statement holds a NUL byte".into());
         }
-        // `clickhouse-client` reads a comment such as `{ serverError 60 }` as a test's expected
-        // error, and then reports that failure as success. No comment with a brace is sent.
-        let mut sql = query.sql.clone();
-        for comment in scan(&query.sql).comments.into_iter().rev() {
-            if query.sql[comment.clone()].contains('{') {
-                sql.replace_range(comment, " ");
-            }
-        }
-        let scan = scan(&sql);
+        let scan = Scan::of(&query.sql)?;
         scan.check()?;
-        if scan.data.is_some_and(|at| sql[at..].starts_with(';')) {
-            return Err("there is a `;` between the format and its data; remove it".into());
-        }
 
         let mut params = BTreeMap::new();
         for (name, value) in &query.params {
-            if NOT_PARAMETERS.contains(&name.as_str()) {
-                return Err(format!(
-                    "the parameter `{name}` has the name of a setting, which ClickHouse 26.3 cannot read; rename it"
-                ));
-            }
             params.insert(name.clone(), scan.encode(name, value)?);
         }
         let mut settings = query.settings.clone();
         for (name, value) in &settings {
             let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
-            if !plain || name.starts_with("param_") || NOT_SETTINGS.contains(&name.as_str()) {
+            if !plain {
                 return Err(format!("`{name}` is not a ClickHouse setting"));
             }
             if value.contains('\0') {
@@ -136,7 +93,7 @@ impl Statement {
         if reads {
             settings.extend(READ_SETTINGS.map(|(name, value)| (name.into(), value.into())));
             // It changes nothing, and answers for the mode it runs in: read-only, nobody may do more than read.
-            if matches!(&scan.tokens[..], [check, grant, ..] if check.is("CHECK") && grant.is("GRANT")) {
+            if matches!(&scan.tokens[..], [check, grant, ..] if is(check, "CHECK") && is(grant, "GRANT")) {
                 settings.remove("readonly");
             }
             // Ends the query if this process dies and nobody is left to cancel it. A timeout that
@@ -146,6 +103,7 @@ impl Statement {
             }
         }
         let (data, computes_values, on_cluster) = (scan.data, scan.computes_values(), scan.on_cluster());
+        let sql = scan.sql;
         let (timeout, secret) = (query.timeout, query.secret);
         Ok(Self { id: new_id(), params, settings, timeout, reads, secret, data, computes_values, on_cluster, sql })
     }
@@ -172,157 +130,98 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Token<'a> {
-    Word(&'a str),
-    Quoted,
-    Symbol(char),
+type Token<'a> = (TokenKind, &'a str);
+
+/// A quoted name is no keyword: its text has the quotes.
+fn is(token: &Token, word: &str) -> bool {
+    token.1.eq_ignore_ascii_case(word)
 }
 
-impl Token<'_> {
-    fn is(&self, word: &str) -> bool {
-        matches!(self, Token::Word(w) if w.eq_ignore_ascii_case(word))
-    }
+fn is_quoted(token: &Token) -> bool {
+    matches!(token.0, TokenKind::String | TokenKind::QuotedName | TokenKind::Heredoc)
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Scan<'a> {
+    /// The statement as it is sent.
+    sql: String,
+    /// Without whitespace, comments and inline data.
     tokens: Vec<Token<'a>>,
-    comments: Vec<Range<usize>>,
     data: Option<usize>,
-}
-
-/// Just enough of ClickHouse's lexer to tell SQL from strings, comments and data.
-fn scan(sql: &str) -> Scan<'_> {
-    let mut scan = Scan::default();
-    let mut at = 0;
-    while let Some(first) = sql[at..].chars().next() {
-        let rest = &sql[at..];
-        if first.is_whitespace() {
-            at += first.len_utf8();
-        } else if let Some(len) = comment_len(rest) {
-            scan.comments.push(at..at + len);
-            at += len;
-        } else {
-            let (token, len) = token(rest, first);
-            scan.tokens.push(token);
-            at += len;
-            if scan.at_data() {
-                scan.data = Some(at);
-                break;
-            }
-        }
-    }
-    scan
-}
-
-fn comment_len(rest: &str) -> Option<usize> {
-    if ["--", "//", "# ", "#!"].iter().any(|start| rest.starts_with(start)) {
-        return Some(rest.find('\n').unwrap_or(rest.len()));
-    }
-    if !rest.starts_with("/*") {
-        return None;
-    }
-    let bytes = rest.as_bytes();
-    let (mut depth, mut at) = (1, 2);
-    while depth > 0 && at < bytes.len() {
-        match &bytes[at..] {
-            [b'/', b'*', ..] => (depth, at) = (depth + 1, at + 2),
-            [b'*', b'/', ..] => (depth, at) = (depth - 1, at + 2),
-            _ => at += 1,
-        }
-    }
-    Some(at)
-}
-
-fn token(rest: &str, first: char) -> (Token<'_>, usize) {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-    match first {
-        '\'' | '"' | '`' => (Token::Quoted, quoted_len(rest.as_bytes())),
-        '‘' => (Token::Quoted, rest.find('’').map_or(rest.len(), |at| at + '’'.len_utf8())),
-        '“' => (Token::Quoted, rest.find('”').map_or(rest.len(), |at| at + '”'.len_utf8())),
-        c if word(c) => {
-            if let Some(len) = heredoc_len(rest) {
-                return (Token::Quoted, len);
-            }
-            let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
-            (Token::Word(&rest[..len]), len)
-        }
-        c => (Token::Symbol(c), c.len_utf8()),
-    }
-}
-
-fn quoted_len(rest: &[u8]) -> usize {
-    let quote = rest[0];
-    let mut at = 1;
-    while at < rest.len() {
-        match rest[at] {
-            b'\\' => at += 2,
-            b if b == quote && rest.get(at + 1) == Some(&quote) => at += 2,
-            b if b == quote => return at + 1,
-            _ => at += 1,
-        }
-    }
-    rest.len()
-}
-
-fn heredoc_len(rest: &str) -> Option<usize> {
-    let name = rest.strip_prefix('$')?.split_once('$')?.0;
-    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return None;
-    }
-    let tag = &rest[..name.len() + 2];
-    Some(tag.len() + rest[tag.len()..].find(tag)? + tag.len())
 }
 
 /// Whether every value is written out, as a literal or a parameter.
 fn are_plain(mut values: &[Token]) -> bool {
+    let is_literal = |token| ["NULL", "TRUE", "FALSE", "INF", "NAN"].iter().any(|literal| is(token, literal));
     while let [token, rest @ ..] = values {
         values = rest;
-        match token {
+        match (token, rest) {
             // `{name:Type}`. In a map, `{'key': value}`, the key is not a word.
-            Token::Symbol('{') if matches!(rest, [Token::Word(name), Token::Symbol(':'), ..] if !is_literal(name)) => {
-                let end = rest.iter().position(|t| *t == Token::Symbol('}')).unwrap_or(rest.len());
+            ((_, "{"), [name @ (TokenKind::BareWord, _), (_, ":"), ..]) if !is_literal(name) => {
+                let end = rest.iter().position(|t| t.1 == "}").unwrap_or(rest.len());
                 values = &rest[end..];
             }
-            Token::Word(word) if !is_literal(word) => return false,
+            ((TokenKind::BareWord, _), _) if !is_literal(token) => return false,
             _ => {}
         }
     }
     true
 }
 
-fn is_literal(word: &str) -> bool {
-    word.starts_with(|c: char| c.is_ascii_digit())
-        || ["NULL", "TRUE", "FALSE", "INF", "NAN"].iter().any(|literal| literal.eq_ignore_ascii_case(word))
-}
+impl<'a> Scan<'a> {
+    fn of(text: &'a str) -> Result<Self, String> {
+        let mut scan = Self::default();
+        for token in Lexer::new(text) {
+            let written = &text[token.start..token.end];
+            match token.kind {
+                // It may hide a `;` that the server sees.
+                TokenKind::Error(error) => return Err(error.to_string()),
+                // `clickhouse-client` reads a comment such as `{ serverError 60 }` as a test's expected
+                // error, and then reports that failure as success.
+                TokenKind::Comment if written.contains('{') => scan.sql.push(' '),
+                _ => scan.sql.push_str(written),
+            }
+            if token.is_significant() {
+                scan.tokens.push((token.kind, written));
+                if scan.at_data() {
+                    let data = &text[token.end..];
+                    if data.starts_with(';') {
+                        return Err("there is a `;` between the format and its data; remove it".into());
+                    }
+                    scan.data = Some(scan.sql.len());
+                    scan.sql.push_str(data);
+                    break;
+                }
+            }
+        }
+        Ok(scan)
+    }
 
-impl Scan<'_> {
     /// `INSERT INTO t FORMAT CSV`: the rest is data. After `VALUES` it is still SQL.
     fn at_data(&self) -> bool {
-        let [first, .., format, Token::Word(name)] = self.tokens[..] else { return false };
-        let reads_input = || self.tokens.windows(2).any(|w| w[0].is("input") && w[1] == Token::Symbol('('));
-        first.is("INSERT")
-            && format.is("FORMAT")
-            && !["VALUES", "SELECT", "WITH", "FORMAT", "SETTINGS", "FROM"].iter().any(|w| w.eq_ignore_ascii_case(name))
-            && (!self.tokens.iter().any(|t| t.is("SELECT")) || reads_input())
+        let [first, .., format, name @ (TokenKind::BareWord, _)] = &self.tokens[..] else { return false };
+        let reads_input = || self.tokens.windows(2).any(|w| is(&w[0], "input") && w[1].1 == "(");
+        is(first, "INSERT")
+            && is(format, "FORMAT")
+            && !["VALUES", "SELECT", "WITH", "FORMAT", "SETTINGS", "FROM"].iter().any(|word| is(name, word))
+            && (!self.tokens.iter().any(|t| is(t, "SELECT")) || reads_input())
     }
 
     fn computes_values(&self) -> bool {
-        if !self.tokens.first().is_some_and(|t| t.is("INSERT")) {
+        if !self.tokens.first().is_some_and(|t| is(t, "INSERT")) {
             return false;
         }
         let mut depth = 0;
         for (at, pair) in self.tokens.windows(2).enumerate() {
             let (before, token) = (&pair[0], &pair[1]);
             // The table may be called `values`.
-            let is_name = *before == Token::Symbol('.') || ["INSERT", "INTO", "TABLE"].iter().any(|w| before.is(w));
-            match token {
-                Token::Symbol('(') => depth += 1,
-                Token::Symbol(')') => depth -= 1,
+            let is_name = [".", "INSERT", "INTO", "TABLE"].iter().any(|word| is(before, word));
+            match token.1 {
+                "(" => depth += 1,
+                ")" => depth -= 1,
                 _ if depth > 0 || is_name => {}
-                _ if token.is("SELECT") || token.is("WITH") => return false,
-                _ if token.is("VALUES") => return !are_plain(&self.tokens[at + 2..]),
+                _ if is(token, "SELECT") || is(token, "WITH") => return false,
+                _ if is(token, "VALUES") => return !are_plain(&self.tokens[at + 2..]),
                 _ => {}
             }
         }
@@ -331,22 +230,22 @@ impl Scan<'_> {
 
     /// A join such as `ON cluster IN (...)` looks the same. A statement that starts like these has no `ON CLUSTER`.
     fn on_cluster(&self) -> bool {
-        let reads = |first: &Token| ["SELECT", "WITH", "INSERT", "EXPLAIN"].iter().any(|word| first.is(word));
-        let name = |token: &Token| matches!(token, Token::Word(_) | Token::Quoted | Token::Symbol('{'));
+        let reads = |first| ["SELECT", "WITH", "INSERT", "EXPLAIN"].iter().any(|word| is(first, word));
+        let name = |token| is_quoted(token) || token.0 == TokenKind::BareWord || token.1 == "{";
         !self.tokens.first().is_some_and(reads)
-            && self.tokens.windows(3).any(|w| w[0].is("ON") && w[1].is("CLUSTER") && name(&w[2]))
+            && self.tokens.windows(3).any(|w| is(&w[0], "ON") && is(&w[1], "CLUSTER") && name(&w[2]))
     }
 
     fn check(&self) -> Result<(), String> {
-        let end = Token::Symbol(';');
-        let Some(last) = self.tokens.iter().rposition(|t| *t != end) else {
+        let is_end = |token: &Token| token.0 == TokenKind::Semicolon;
+        let Some(last) = self.tokens.iter().rposition(|t| !is_end(t)) else {
             return Err("there is no statement to run".into());
         };
-        if self.tokens[..last].contains(&end) {
+        if self.tokens[..last].iter().any(is_end) {
             return Err("this is more than one statement; run them one at a time".into());
         }
         let file = |w: &[Token]| {
-            (w[0].is("INTO") && w[1].is("OUTFILE") || w[0].is("FROM") && w[1].is("INFILE")) && w[2] == Token::Quoted
+            (is(&w[0], "INTO") && is(&w[1], "OUTFILE") || is(&w[0], "FROM") && is(&w[1], "INFILE")) && is_quoted(&w[2])
         };
         if self.tokens.windows(3).any(file) {
             return Err(
@@ -364,7 +263,7 @@ impl Scan<'_> {
         }
         let (mut plain, mut escaped) = (false, false);
         for window in self.tokens.windows(4) {
-            if let [Token::Symbol('{'), Token::Word(n), Token::Symbol(':'), Token::Word(kind)] = window
+            if let [(_, "{"), (_, n), (_, ":"), (_, kind)] = window
                 && *n == name
             {
                 let as_is = ["Identifier", "Array", "Tuple", "Map"].contains(kind);
@@ -433,8 +332,12 @@ mod tests {
         ] {
             assert!(read(sql).unwrap_err().contains("more than one statement"), "{sql}");
         }
-        for sql in ["", " ; ", "-- only a comment", "/* never closed"] {
+        for sql in ["", " ; ", "-- only a comment"] {
             assert!(read(sql).unwrap_err().contains("no statement"), "{sql}");
+        }
+        // To ClickHouse `$a$` is a name when it does not come again, and the `;` ends the statement.
+        for sql in ["/* never closed", "SELECT 'x", "SELECT $a$; DROP TABLE t"] {
+            read(sql).unwrap_err();
         }
     }
 
@@ -529,8 +432,6 @@ mod tests {
         assert!(encode("SELECT {p:Identifier}", "\0").is_err());
         assert_eq!(encode("SELECT '{p:Identifier}', {p:String}", "a\tb").unwrap(), "a\\tb");
         assert!(Statement::new(&Query::new("SELECT 1").param("a=1&b", "x"), true).is_err());
-        let named_like_a_setting = Query::new("SELECT {limit:UInt64}").param("limit", 60);
-        assert!(Statement::new(&named_like_a_setting, true).unwrap_err().contains("has the name of a setting"));
     }
 
     #[test]
@@ -565,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_name_that_is_not_a_setting_is_refused() {
-        for name in ["database", "session_id", "session_timeout", "stacktrace", "param_x", "", "a b", "a&b", "x'"] {
+        for name in ["", "a b", "a&b", "x'"] {
             let query = Query::new("SELECT 1").setting(name, "x");
             assert!(Statement::new(&query, false).unwrap_err().contains("is not a ClickHouse setting"), "{name}");
         }

@@ -57,7 +57,7 @@ async fn compare(look: &Look<'_>, wanted: fn(Kind) -> bool) -> (Vec<Finding>, Ve
 }
 
 fn differences(inventories: &[Inventory]) -> Vec<Drift> {
-    let mut drift = diff(inventories).drift;
+    let mut drift = diff(inventories);
     // Without the user on a node there are no grants to them either, which need not be said twice.
     let absent: BTreeSet<_> = drift
         .iter()
@@ -279,8 +279,8 @@ fn judge(drift: &Drift, shards: &BTreeMap<String, Option<String>>) -> Option<Fin
             detail(),
             "Nothing to do now. Create new tables ON CLUSTER, which gives them the same UUID everywhere",
         )),
-        // Checks of their own look for these, with more to say about them.
-        Difference::SeparateReplicaSets { .. } | Difference::NotReplicated { .. } => None,
+        // A check of its own looks for these, with more to say about them.
+        Difference::SeparateReplicaSets { .. } => None,
     }
 }
 
