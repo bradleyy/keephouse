@@ -323,7 +323,7 @@ mod tests {
             ("SELECT id, 'x1' FROM numbers(9) AS a", "d.a d.id d.x1", false),
             (
                 "SELECT 1 FROM numbers(9) SETTINGS additional_table_filters = {'x1': 'n IN (SELECT 1 FROM a)'}",
-                { "d.a d.x1" },
+                "d.a d.x1",
                 false,
             ),
             // These may find every other object too.

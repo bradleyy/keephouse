@@ -362,7 +362,15 @@ pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, 
             rewrites: Rewrites::Table,
             destroys: found.deduplicate,
         }),
-        Kind::System => quiet(run(None, Reach::Host, true)),
+        Kind::System => {
+            // Each command names its tables in its own way.
+            let words = Tokens::of(statement.text);
+            let word = |at| words.name(at).or_else(|| words.string(at)).unwrap_or_default();
+            if (0..words.len()).any(|at| word(at).split('.').next() == Some(OWN_DATABASE)) {
+                return Err(format!("the database `{OWN_DATABASE}` is not for migrations to change"));
+            }
+            quiet(run(None, Reach::Host, true))
+        }
         Kind::Temporary => Err("a temporary table is gone when the statement ends".into()),
         Kind::Attach | Kind::Detach => {
             Err("a detached table disappears from the system tables, so nobody could check this step. Use CREATE, \
@@ -782,6 +790,8 @@ mod tests {
             ("INSERT INTO t VALUES ({a:UInt8})", "parameter `a`"),
             ("DROP TABLE keephouse.migrations", "not for migrations"),
             ("DROP DATABASE keephouse", "not for migrations"),
+            ("SYSTEM STOP FETCHES keephouse.migrations", "not for migrations"),
+            ("SYSTEM DROP REPLICA 'r1' FROM DATABASE keephouse", "not for migrations"),
             ("TRUNCATE ALL TABLES FROM db", "one table"),
             ("INSERT INTO t SELECT 1 SETTINGS max_threads = 1, distributed_foreground_insert = 0", "keephouse sets it"),
             ("INSERT INTO t SETTINGS insert_deduplication_token = 'x' SELECT 1", "keephouse sets it"),
