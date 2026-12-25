@@ -10,11 +10,12 @@ use keephouse_bootstrap::Layout;
 use keephouse_core::keeper::Member;
 use keephouse_core::lease::NoLease;
 use keephouse_core::plan::StopFlag;
-use keephouse_core::{NodeState, Phase, Role, tags};
+use keephouse_core::{Role, tags};
 use keephouse_keeper::KeeperClient;
 use keephouse_server::{Credentials, ExecSql};
+use keephouse_testkit::docker::{blocking, own_cgroups};
 
-use super::common::{BOOT, BOOT_SCRIPT, docker_ok, in_node, own_cgroups};
+use super::common::{BOOT, BOOT_SCRIPT, in_node};
 use super::*;
 
 const NAME: &str = "sim";
@@ -34,14 +35,12 @@ impl Machines {
     pub async fn start(what: &str, server: &str, keeper: &str, keepers: u32) -> Arc<Self> {
         let image = format!("{}-machine", prefix());
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/roll/machine");
-        let (built, told) = docker(&["build", "-q", "-t", &image, folder]).await;
-        assert!(built, "{told}");
+        docker_ok(&["build", "-q", "-t", &image, folder]).await;
         let network = format!("{}-{what}", prefix());
         let machines = Arc::new(Self { network: network.clone(), nodes: Mutex::default() });
         machines.remove();
         let label = format!("keephouse.test={network}");
-        let (made, told) = docker(&["network", "create", "--label", &label, &network]).await;
-        assert!(made, "{told}");
+        docker_ok(&["network", "create", "--label", &label, &network]).await;
         start_helper(&network).await;
 
         let names =
@@ -103,13 +102,11 @@ impl Machines {
         let boot = std::env::temp_dir().join(format!("{container}-{}", std::process::id()));
         std::fs::create_dir_all(boot.join(BOOT.trim_start_matches('/')).parent().unwrap()).unwrap();
         std::fs::write(boot.join(BOOT.trim_start_matches('/')), BOOT_SCRIPT).unwrap();
-        let (copied, told) = docker(&["cp", "-q", &format!("{}/.", boot.display()), &format!("{id}:/")]).await;
+        docker_ok(&["cp", "-q", &format!("{}/.", boot.display()), &format!("{id}:/")]).await;
         std::fs::remove_dir_all(boot).unwrap();
-        assert!(copied, "{told}");
-        let (started, told) = docker(&["start", &id]).await;
-        assert!(started, "{told}");
+        docker_ok(&["start", &id]).await;
         let up = "until systemctl is-active -q dbus.socket; do sleep 0.2; done";
-        let (booted, told) = docker(&in_node(&id, &["timeout", "60", "bash", "-c", up])).await;
+        let (booted, told) = attempt(&in_node(&id, &["timeout", "60", "bash", "-c", up])).await;
         assert!(booted, "{name} does not boot: {told}");
         NodeId::new(id)
     }
@@ -154,7 +151,7 @@ impl Machines {
     }
 
     pub async fn shell(&self, node: &str, script: &str) -> String {
-        let (done, told) = docker(&in_node(self.node(node).id.as_str(), &["bash", "-c", script])).await;
+        let (done, told) = attempt(&in_node(self.node(node).id.as_str(), &["bash", "-c", script])).await;
         assert!(done, "`{script}` on {node}: {told}");
         told
     }
@@ -186,10 +183,8 @@ impl Machines {
 
     fn remove(&self) {
         let label = format!("label=keephouse.test={}", self.network);
-        let docker = |args: &[&str]| {
-            let done = std::process::Command::new("docker").args(args).output().unwrap();
-            String::from_utf8_lossy(&done.stdout).lines().map(ToOwned::to_owned).collect::<Vec<_>>()
-        };
+        let docker =
+            |args: &[&str]| blocking::docker(args, "").stdout.lines().map(ToOwned::to_owned).collect::<Vec<_>>();
         for id in docker(&["ps", "-aq", "--filter", &label]) {
             docker(&["rm", "-f", "-v", &id]);
         }
@@ -213,23 +208,12 @@ fn node(id: NodeId, name: &str, keeper_id: Option<u32>) -> Node {
     let is_server = keeper_id.is_none();
     Node {
         id,
-        cluster: ClusterName::new(NAME),
-        name: name.into(),
         roles: [if is_server { Role::Server } else { Role::Keeper }].into(),
         shard: is_server.then(|| "1".into()),
         replica: is_server.then(|| name.into()),
         keeper_id,
-        host: name.into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
         data_disks: Some(vec![]),
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
+        ..Node::new("", NAME, name)
     }
 }
 
@@ -242,19 +226,10 @@ impl NodeExec for Machines {
         } else {
             in_node(id, &["bash", "-c", &script.body])
         };
-        let run = Command::new("docker").args(command).stdin(Stdio::null()).kill_on_drop(true).output();
-        let done = timeout(script.timeout, run).await.map_err(|_| Error::Timeout {
+        let output = timeout(script.timeout, docker(&command, "")).await.map_err(|_| Error::Timeout {
             what: format!("{} on {}", script.label, node.name),
             after: script.timeout,
         })?;
-        let done = done.unwrap();
-        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
-        let output = Output {
-            status: done.status.code().unwrap_or(-1),
-            stdout: text(&done.stdout),
-            stderr: text(&done.stderr),
-            truncated: false,
-        };
         if script.own_network {
             eprintln!("trial on {}: {} {}", node.name, output.stdout.trim(), output.stderr.trim());
         }
@@ -264,14 +239,8 @@ impl NodeExec for Machines {
     async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
         let body = r#"set -e; mkdir -p "$(dirname "$1")"; umask 077; cat >"$1.new"; chmod "$2" "$1.new"; chown "$3" "$1.new"; mv "$1.new" "$1""#;
         let mode = format!("{mode:o}");
-        let mut child = Command::new("docker")
-            .args(in_node(node.id.as_str(), &["bash", "-c", body, "_", path, &mode, owner]))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(contents).await.unwrap();
-        let status = child.wait().await.unwrap();
-        assert!(status.success(), "{path} on {}", node.name);
+        let done = docker(&in_node(node.id.as_str(), &["bash", "-c", body, "_", path, &mode, owner]), contents).await;
+        assert!(done.success(), "{path} on {}: {}", node.name, done.stderr);
         Ok(())
     }
 }

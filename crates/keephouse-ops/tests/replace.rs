@@ -13,7 +13,7 @@ use common::clients::{
     Clients, DURABLE_KINDS, HOSTS, KEEPERS, KINDS, first_keeper_node, in_traffic, setup, with_tables,
 };
 use common::killer::{Killer, Watch};
-use common::{Docker, Idle, docker_ok, on_versions, rules};
+use common::{Docker, Idle, on_versions, rules};
 use futures_util::future::join_all;
 use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
 use keephouse_core::event::Event;
@@ -23,6 +23,7 @@ use keephouse_core::plan::{OpCx, StepState};
 use keephouse_core::{ClusterName, DiskKind, Node, NodeId, NodeState, Refusal, Result, Topology, tags};
 use keephouse_ops::begin::{Begun, OperationId, begin};
 use keephouse_ops::replace;
+use keephouse_testkit::docker::docker_ok;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 

@@ -22,7 +22,6 @@ pub mod killer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -44,8 +43,7 @@ use keephouse_core::{
 use keephouse_keeper::KeeperClient;
 use keephouse_ops::begin::MigrationLock;
 use keephouse_server::{Credentials, ExecSql};
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
+use keephouse_testkit::docker::{blocking, docker, docker_ok, own_cgroups};
 use tokio::time::{Instant, sleep, timeout};
 
 pub const OLDEST: &str = "26.3.84.3";
@@ -89,42 +87,6 @@ struct Machine {
     in_traffic: bool,
     terminated: bool,
     token: String,
-}
-
-async fn docker(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    let feed = async {
-        // A command that does not read its input closes the pipe early.
-        let _ = pipe.write_all(stdin).await;
-        drop(pipe);
-    };
-    let done = tokio::join!(feed, child.wait_with_output()).1.unwrap();
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    (done.status.code().unwrap_or(-1), text(done.stdout), text(done.stderr))
-}
-
-/// What it prints on stdout. Warnings of the engine are not part of that.
-pub async fn docker_ok(args: &[&str]) -> String {
-    let (status, stdout, stderr) = docker(args, b"").await;
-    assert_eq!(status, 0, "docker {args:?}: {stderr}");
-    stdout.trim().to_owned()
-}
-
-/// As keephouse-docker has it. Kiri takes the option that makes them writable and does nothing about it. There the boot
-/// script mounts them, and gives the right to do so up before systemd starts.
-pub async fn own_cgroups() -> &'static [&'static str] {
-    if docker_ok(&["info", "--format", "{{.OperatingSystem}}"]).await == "Kiri" {
-        return &["--cgroupns", "private", "--cap-add", "SYS_ADMIN"];
-    }
-    &["--cgroupns", "private", "--security-opt", "writable-cgroups=true"]
 }
 
 /// What starts a command in a node. On Kiri a node may mount, `docker exec` passes that on, and one wrong mount reaches
@@ -342,8 +304,8 @@ impl Docker {
     pub async fn try_sql(&self, node: &Node, sql: &str) -> std::result::Result<String, String> {
         let url = "http://127.0.0.1:8124/?wait_end_of_query=1";
         let ask = in_node(node.id.as_str(), &["curl", "-sS", "--fail-with-body", url, "--data-binary", "@-"]);
-        let (status, stdout, stderr) = docker(&ask, sql.as_bytes()).await;
-        if status == 0 { Ok(stdout.trim().to_owned()) } else { Err(format!("{stdout}{stderr}")) }
+        let done = docker(&ask, sql).await;
+        if done.success() { Ok(done.stdout.trim().to_owned()) } else { Err(done.stdout + &done.stderr) }
     }
 
     pub async fn sql(&self, node: &str, sql: &str) -> String {
@@ -366,7 +328,7 @@ impl Docker {
 
     pub async fn shell(&self, node: &str, script: &str) -> String {
         let node = self.node(node).await;
-        docker(&in_node(node.id.as_str(), &["bash", "-c", script]), b"").await.1.trim().to_owned()
+        docker(&in_node(node.id.as_str(), &["bash", "-c", script]), "").await.stdout.trim().to_owned()
     }
 
     /// Somebody destroys the machine and what is on it. The provider lists it as terminated.
@@ -392,7 +354,7 @@ impl Docker {
         let format = "{{.Id}} {{.State.Status}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}";
         // One that is removed at this moment makes the command fail and is left out.
         let ids: Vec<_> = ["inspect", "-f", format].into_iter().chain(ids.lines()).collect();
-        let list = docker(&ids, b"").await.1;
+        let list = docker(&ids, "").await.stdout;
         let states: BTreeMap<_, _> = list.lines().filter_map(|line| line.split_once(' ')).collect();
         let machines = self.0.machines.lock().unwrap();
         let state = |m: &Machine| match states.get(m.id.as_str()) {
@@ -551,10 +513,8 @@ fn node(id: NodeId, tags: &BTreeMap<String, String>, state: NodeState) -> Node {
 impl Inner {
     fn remove(&self) {
         let label = format!("label={LABEL}={}", self.prefix);
-        let docker = |args: &[&str]| {
-            let done = std::process::Command::new("docker").args(args).output().unwrap();
-            String::from_utf8_lossy(&done.stdout).lines().map(ToOwned::to_owned).collect::<Vec<_>>()
-        };
+        let docker =
+            |args: &[&str]| blocking::docker(args, "").stdout.lines().map(ToOwned::to_owned).collect::<Vec<_>>();
         for (list, remove) in [
             (["ps", "-aq", "--filter", &label].as_slice(), ["rm", "-f", "-v"].as_slice()),
             (&["volume", "ls", "-q", "--filter", &label], &["volume", "rm", "-f"]),
@@ -588,24 +548,25 @@ fn refused(operation: &str, message: String) -> Error {
 impl NodeExec for Docker {
     async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
         let args = in_node(node.id.as_str(), &["bash", "-c", &script.body]);
-        let (status, stdout, stderr) = timeout(script.timeout, docker(&args, b"")).await.map_err(|_| {
-            Error::Timeout { what: format!("{} on {}", script.label, node.name), after: script.timeout }
+        let output = timeout(script.timeout, docker(&args, "")).await.map_err(|_| Error::Timeout {
+            what: format!("{} on {}", script.label, node.name),
+            after: script.timeout,
         })?;
-        if stderr.starts_with("Error response from daemon") {
-            return Err(Error::NotSent { node: node.name.clone(), message: stderr });
+        if output.stderr.starts_with("Error response from daemon") {
+            return Err(Error::NotSent { node: node.name.clone(), message: output.stderr });
         }
-        Ok(Output { status, truncated: stdout.len() + stderr.len() > LONGEST_OUTPUT, stdout, stderr })
+        Ok(Output { truncated: output.stdout.len() + output.stderr.len() > LONGEST_OUTPUT, ..output })
     }
 
     async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
         let body = r#"set -e; mkdir -p "$(dirname "$1")"; umask 077; cat >"$1.new"; chmod "$2" "$1.new"; chown "$3" "$1.new"; mv "$1.new" "$1""#;
         let mode = format!("{mode:o}");
         let args = in_node(node.id.as_str(), &["bash", "-c", body, "_", path, &mode, owner]);
-        let (status, _, stderr) = docker(&args, contents).await;
-        if status == 0 {
+        let done = docker(&args, contents).await;
+        if done.success() {
             return Ok(());
         }
-        Err(Error::Exec { node: node.name.clone(), status: status.to_string(), stderr })
+        Err(Error::Exec { node: node.name.clone(), status: done.status.to_string(), stderr: done.stderr })
     }
 }
 
@@ -627,7 +588,7 @@ impl Cloud for Docker {
 
     async fn wait_ready(&self, id: &NodeId, _: Duration) -> Result<Node> {
         for _ in 0..240 {
-            let (_, state, _) = docker(&in_node(id.as_str(), &["systemctl", "is-system-running"]), b"").await;
+            let state = docker(&in_node(id.as_str(), &["systemctl", "is-system-running"]), "").await.stdout;
             if ["running", "degraded", "starting"].contains(&state.trim()) {
                 return Ok(self.nodes().await.into_iter().find(|n| n.id == *id).unwrap());
             }

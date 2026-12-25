@@ -4,10 +4,7 @@
 
 mod common;
 
-use std::io::Write as _;
-use std::process::{Command, Stdio};
-
-use common::docker::PREFIX;
+use common::docker::{PREFIX, docker};
 use common::{layout, spec};
 
 /// Optional checks are on too, except for these:
@@ -19,20 +16,13 @@ use common::{layout, spec};
 const LEFT_OUT: &str = "SC2154,SC2249,SC2250,SC2310,SC2311,SC2312";
 
 fn complaints(name: &str, script: &str) -> String {
-    let mut child = Command::new("docker")
-        .args(["run", "--rm", "-i", "--memory=500m", "--cpus=2", "--name", &format!("{PREFIX}shellcheck-{name}")])
-        .args(["koalaman/shellcheck:stable", "-s", "bash", "-o", "all", "-e", LEFT_OUT, "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
+    let name = format!("{PREFIX}shellcheck-{name}");
+    let run = ["run", "--rm", "-i", "--memory=500m", "--cpus=2", "--name", &name, "koalaman/shellcheck:stable"];
+    let output = docker(&[&run[..], &["-s", "bash", "-o", "all", "-e", LEFT_OUT, "-"]].concat(), script);
     // Neither a missing image nor a crash may look like a clean script.
-    assert!(matches!(output.status.code(), Some(0 | 1)), "shellcheck did not run: {:?}", output.status);
-    assert_eq!(output.status.success(), text.is_empty());
-    text
+    assert!(matches!(output.status, 0 | 1), "shellcheck did not run: {output:?}");
+    assert_eq!(output.success(), output.stdout.is_empty());
+    output.stdout
 }
 
 #[test]

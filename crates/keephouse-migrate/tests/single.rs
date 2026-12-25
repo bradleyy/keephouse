@@ -14,30 +14,24 @@ use keephouse_migrate::cluster::Target;
 use keephouse_migrate::connect::by_address;
 use keephouse_migrate::{Engine, Goal, Options, Request, Route, Set, Source};
 use keephouse_server::Credentials;
-
-struct Server(String);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        docker(&["rm", "-f", "-v", &self.0]);
-    }
-}
+use keephouse_testkit::docker::Cleanup;
 
 /// Start it and connect to it.
-async fn engine(version: &str) -> (Server, Engine) {
+async fn engine(version: &str) -> (Cleanup, Engine) {
     let (server, address) = start(version);
     let credentials = Credentials::new("default", None).unwrap();
     let engine = connect(|| by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap()).await;
     (server, engine)
 }
 
-fn start(version: &str) -> (Server, String) {
+fn start(version: &str) -> (Cleanup, String) {
     let base = std::env::var("KH_TEST_PREFIX").unwrap_or_else(|_| "kh-test-migrate".into());
-    let server = Server(format!("{base}-{}", uuid::Uuid::new_v4().simple()));
+    let name = format!("{base}-{}", uuid::Uuid::new_v4().simple());
+    let server = Cleanup::of(&name);
     let image = format!("clickhouse/clickhouse-server:{version}");
     let limits = ["--memory=1500m", "--cpus=2", "-p", "127.0.0.1::8123", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1"];
-    docker(&[&["run", "-d", "--name", &server.0], &limits[..], &[&image]].concat());
-    let port = docker(&["port", &server.0, "8123/tcp"]);
+    docker(&[&["run", "-d", "--name", &name], &limits[..], &[&image]].concat());
+    let port = docker(&["port", &name, "8123/tcp"]);
     let address = format!("http://127.0.0.1:{}", port.lines().next().unwrap().rsplit(':').next().unwrap());
     (server, address)
 }

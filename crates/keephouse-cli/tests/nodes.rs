@@ -9,7 +9,7 @@ mod common;
 mod harness;
 
 use bench::{Bench, prefix};
-use tokio::process::Command;
+use keephouse_testkit::docker::{Cleanup, docker_ok};
 
 /// Of a server that lives as long as the test.
 const KEYS: [&str; 2] = ["labroot", "labrootsecret123"];
@@ -23,32 +23,27 @@ impl Bench {
 
 /// An S3 server in the network of the cluster, and servers that have a key for it in the place of the role that a
 /// machine on EC2 has.
-struct Bucket(String);
-
-impl Drop for Bucket {
-    fn drop(&mut self) {
-        std::process::Command::new("docker").args(["rm", "-f", "-v", &self.0]).output().unwrap();
-    }
+struct Bucket {
+    _cleanup: Cleanup,
 }
 
 impl Bucket {
     async fn start(bench: &Bench) -> Self {
-        let bucket = Self(format!("{}bucket", prefix()));
+        let name = format!("{}bucket", prefix());
+        let bucket = Self { _cleanup: Cleanup::of(&name) };
         let network = bench.cluster.network();
         let [key, secret] = KEYS;
         let keys = [format!("RUSTFS_ACCESS_KEY={key}"), format!("RUSTFS_SECRET_KEY={secret}")];
-        let mut run = vec!["run", "-d", "--name", &bucket.0, "--network", &network, "--network-alias", "bucket"];
+        let mut run = vec!["run", "-d", "--name", &name, "--network", &network, "--network-alias", "bucket"];
         run.extend(["--memory=1500m", "--cpus=2", "-e", &keys[0], "-e", &keys[1], "rustfs/rustfs:latest"]);
-        let started = Command::new("docker").args(run).output().await.unwrap();
-        assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+        docker_ok(&run).await;
 
         // Ubuntu's curl is too old for this.
         let make = format!(
             "for try in $(seq 60); do curl -sS --fail-with-body --aws-sigv4 aws:amz:us-east-1:s3 --user {key}:{secret} \
              -X PUT http://127.0.0.1:9000/backups && exit 0; sleep 1; done; exit 1"
         );
-        let made = Command::new("docker").args(["exec", &bucket.0, "sh", "-c", &make]).output().await.unwrap();
-        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        docker_ok(&["exec", &name, "sh", "-c", &make]).await;
         let unit = "/etc/systemd/system/clickhouse-server.service.d";
         let give = format!(
             "mkdir -p {unit}\nprintf '[Service]\\nEnvironment=AWS_ACCESS_KEY_ID={key} AWS_SECRET_ACCESS_KEY={secret} \

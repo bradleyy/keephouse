@@ -7,7 +7,7 @@
 
 pub mod docs;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Write as _;
 use std::pin::Pin;
@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use keephouse_core::sql::{Query, Rows, Sql, ident, literal};
-use keephouse_core::{ClusterName, Error, Node, NodeId, NodeState, Phase, Result, Role};
+use keephouse_core::{Error, Node, Result, Role};
 use keephouse_migrate::catchup::CatchUp;
 use keephouse_migrate::cluster::Target;
 use keephouse_migrate::report::Event;
 use keephouse_migrate::{Direction, Engine, Listener, Options, Request, Set, Source};
 use keephouse_server::{Credentials, DirectSql};
+pub use keephouse_testkit::docker::blocking::{docker_ok as docker, put as put_file};
 use serde_json::Value;
 use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, SemaphorePermit};
 
@@ -39,19 +40,6 @@ pub fn rules(error: Error) -> Vec<String> {
         Error::Refused(refusals) | Error::Halted { refusals, .. } => refusals.into_iter().map(|r| r.rule).collect(),
         other => panic!("{other}"),
     }
-}
-
-pub fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker").args(args).output().unwrap();
-    assert!(output.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
-pub fn put_file(container: &str, path: &str, text: &str) {
-    let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(text.as_bytes()).unwrap();
-    std::fs::set_permissions(file.path(), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-    docker(&["cp", "-q", file.path().to_str().unwrap(), &format!("{container}:{path}")]);
 }
 
 pub struct Servers {
@@ -202,26 +190,7 @@ impl Servers {
 }
 
 pub fn node(name: &str) -> Node {
-    Node {
-        id: NodeId::new(name),
-        cluster: ClusterName::new("test"),
-        name: name.into(),
-        roles: [Role::Server].into(),
-        shard: None,
-        replica: None,
-        keeper_id: None,
-        host: name.into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
-    }
+    Node { roles: [Role::Server].into(), ..Node::new(name, "test", name) }
 }
 
 /// When a program dies.

@@ -30,8 +30,7 @@ fn disk_cases(distro: &str) {
     machine.put(files.iter().find(|file| file.path.ends_with("/data-volume")).unwrap());
     machine.sh("groupadd --gid 9000 clickhouse && useradd --uid 9000 --gid 9000 clickhouse");
     let result = machine.run("/test/disk-cases.sh", "");
-    let output = String::from_utf8_lossy(&result.stdout);
-    assert!(result.status.success(), "{output}\n{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.success(), "{}\n{}", result.stdout, result.stderr);
 }
 
 #[test]

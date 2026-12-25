@@ -1,49 +1,33 @@
 //! Real servers in Docker, shared by the test programs.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use keephouse_core::exec::Output;
+use keephouse_testkit::docker::Cleanup;
+use keephouse_testkit::docker::blocking::{self, docker_ok, put};
 use serde_json::{Value, json};
 
 /// The oldest version that keephouse supports, the last long-term one, and the newest.
 pub const VERSIONS: [&str; 3] = ["26.3", "26.8", "26.12"];
 pub const NEWEST: &str = VERSIONS[2];
 
-/// `docker` with a fresh container name, and with the limits every container here has.
-pub fn docker(action: &[&str], version: &str) -> (Command, String) {
+/// `docker` with a fresh container name, and with the limits every container here has. Returns the name, and what it
+/// printed.
+pub fn docker(action: &[&str], version: &str, args: &[&str], input: &str) -> (String, String) {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let name = format!("kh-test-sql-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-    let mut command = Command::new("docker");
-    command.args(action);
-    command.args(["--rm", "--name", &name, "--memory=1500m", "--cpus=2", "--entrypoint", "clickhouse"]);
-    // Only `run` gets input. A `create` with input would wait for rows that never come.
-    command.args((action == ["run"]).then_some("-i"));
-    command.arg(format!("clickhouse/clickhouse-server:{version}"));
-    (command, name)
-}
-
-pub fn finish(command: Command, input: &str) -> String {
-    let shown = format!("{command:?}");
-    try_finish(command, input).unwrap_or_else(|error| panic!("{shown}: {error}"))
-}
-
-/// The output, or what the program wrote as its error.
-pub fn try_finish(mut command: Command, input: &str) -> Result<String, String> {
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().expect("docker runs");
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
-    let text = |bytes| String::from_utf8(bytes).unwrap();
-    if output.status.success() { Ok(text(output.stdout)) } else { Err(text(output.stderr)) }
+    let limits = ["--rm", "--name", &name, "--memory=1500m", "--cpus=2", "--entrypoint", "clickhouse"];
+    let image = format!("clickhouse/clickhouse-server:{version}");
+    let done = blocking::docker(&[action, &limits, &[&image], args].concat(), input);
+    assert!(done.success(), "{action:?} {args:?}: {}", done.stderr);
+    (name, done.stdout)
 }
 
 /// Runs the `clickhouse` program in a throwaway container. The newest images have no shell.
 pub fn clickhouse(version: &str, args: &[&str], input: &str) -> String {
-    let (mut command, _) = docker(&["run"], version);
-    command.args(args);
-    finish(command, input)
+    // A `create` with `-i` would wait for rows that never come.
+    docker(&["run", "-i"], version, args, input).1
 }
 
 /// Evaluates `select` for each input row, which has the columns `id`, `old` and `new`.
@@ -69,6 +53,7 @@ pub fn parses(version: &str, statements: &[String]) -> Vec<bool> {
 /// A server that is its own Keeper and the only node of the cluster `c`.
 pub struct Server {
     container: String,
+    _cleanup: Cleanup,
 }
 
 impl Server {
@@ -88,20 +73,13 @@ impl Server {
                 <c><shard><replica><host>localhost</host><port>9000</port></replica></shard></c>
             </remote_servers>
         </clickhouse>";
-        let folder = tempfile::tempdir().unwrap();
-        let config = folder.path().join("cluster.xml");
-        std::fs::write(&config, CONFIG).unwrap();
         // The server must own its data.
-        let (mut create, container) = docker(&["create", "--user", "clickhouse"], version);
-        create.args(["server", "--config-file=/etc/clickhouse-server/config.xml"]);
-        finish(create, "");
-        let server = Self { container };
-        let mut copy = Command::new("docker");
-        copy.arg("cp").arg(&config).arg(format!("{}:/etc/clickhouse-server/config.d/", server.container));
-        finish(copy, "");
-        let mut start = Command::new("docker");
-        start.args(["start", &server.container]);
-        finish(start, "");
+        let create = ["create", "--user", "clickhouse"];
+        let command = ["server", "--config-file=/etc/clickhouse-server/config.xml"];
+        let container = docker(&create, version, &command, "").0;
+        let server = Self { _cleanup: Cleanup::of(&container), container };
+        put(&server.container, "/etc/clickhouse-server/config.d/cluster.xml", CONFIG);
+        docker_ok(&["start", &server.container]);
         let mut last = String::new();
         for _ in 0..240 {
             match server.run("SELECT count() FROM system.zookeeper WHERE path = '/'") {
@@ -117,29 +95,18 @@ impl Server {
     /// what they print together. All of them have to parse.
     pub fn run_all(&self, statements: &[String]) -> String {
         let has_shop = self.run("EXISTS DATABASE shop").unwrap() == "1\n";
-        let mut client = Command::new("docker");
-        client.args(["exec", "-i", &self.container, "clickhouse", "client", "--ignore-error"]);
-        client.args(["--database", if has_shop { "shop" } else { "default" }]);
+        let database = if has_shop { "shop" } else { "default" };
         let input: String = statements.iter().map(|sql| format!("{sql}\n;\n")).collect();
-        client.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = client.spawn().expect("docker runs");
-        let mut stdin = child.stdin.take().unwrap();
-        std::thread::scope(|scope| {
-            // It prints while it still reads.
-            scope.spawn(move || stdin.write_all(input.as_bytes()).unwrap());
-            String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
-        })
+        let client = ["clickhouse", "client", "--ignore-error", "--database", database];
+        self.exec(&client, &input).stdout
     }
 
     pub fn run(&self, sql: &str) -> Result<String, String> {
-        let mut client = Command::new("docker");
-        client.args(["exec", "-i", &self.container, "clickhouse", "client", "--distributed_ddl_task_timeout=170"]);
-        try_finish(client, sql)
+        let done = self.exec(&["clickhouse", "client", "--distributed_ddl_task_timeout=170"], sql);
+        if done.success() { Ok(done.stdout) } else { Err(done.stderr) }
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", "-v", &self.container]).output();
+    fn exec(&self, command: &[&str], input: &str) -> Output {
+        blocking::docker(&[&["exec", "-i", &self.container], command].concat(), input)
     }
 }

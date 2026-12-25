@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use common::{DockerExec, IMAGES, PASSWORD, Server, docker, login, ops, soon};
+use common::{History, IMAGES, PASSWORD, Server, login, ops, soon};
 use keephouse_core::Error;
 use keephouse_core::sql::{Query, Sql};
 use keephouse_server::{Credentials, DirectSql, ExecSql, system};
+use keephouse_testkit::docker::{DockerExec, docker};
 
 struct Lab {
     server: Server,
@@ -460,7 +461,7 @@ async fn users_and_what_they_see(lab: &Lab) {
 /// The same answers must come through the node.
 async fn through_the_node(lab: &Lab) {
     let node = &lab.server.node;
-    let exec = ExecSql::new(Arc::new(DockerExec::default()), ops());
+    let exec = ExecSql::new(Arc::new(DockerExec), ops());
     assert_eq!(system::tables(&exec, node).await.unwrap(), system::tables(&lab.sql, node).await.unwrap());
     assert_eq!(system::clusters(&exec, node).await.unwrap(), system::clusters(&lab.sql, node).await.unwrap());
     assert_eq!(system::replicas(&exec, node).await.unwrap().len(), 2);
@@ -469,7 +470,7 @@ async fn through_the_node(lab: &Lab) {
 
 async fn the_node_shows_no_secret(server: &Server) {
     let node = &server.node;
-    let exec = Arc::new(DockerExec::default());
+    let exec = Arc::new(History::default());
     let sql = ExecSql::new(exec.clone(), ops());
     let slow = "SELECT sum(sleepEachRow(0.1)), {secret:String} FROM numbers(20) SETTINGS max_block_size = 1";
     let slow = Query::new(slow).param("secret", "in-the-parameter").setting("SQL_x", "in-the-setting");
@@ -515,7 +516,7 @@ async fn runs_with_different_users_do_not_disturb_each_other(server: &Server) {
     server.default_user().execute(node, &Query::new("CREATE USER guest IDENTIFIED BY 'other'")).await.unwrap();
     let guest = Credentials::new("guest", Some("other".into())).unwrap();
     let asks = async |credentials| {
-        let sql = ExecSql::new(Arc::new(DockerExec::default()), credentials);
+        let sql = ExecSql::new(Arc::new(DockerExec), credentials);
         for _ in 0..8 {
             sql.query(node, &Query::new("SELECT 1")).await.unwrap();
         }
@@ -527,7 +528,7 @@ async fn runs_with_different_users_do_not_disturb_each_other(server: &Server) {
 /// Whoever may read the provider's history of commands and outputs, or the node's process list, learns nothing.
 async fn a_secret_statement_stays_out_of_sight(server: &Server) {
     let node = &server.node;
-    let exec = Arc::new(DockerExec::default());
+    let exec = Arc::new(History::default());
     let through_node = ExecSql::new(exec.clone(), ops());
     let over_http = DirectSql::plain(server.http_port, ops()).unwrap();
     let words = ["kohlrabi", "swordfish", "xyzzy"];
@@ -603,7 +604,7 @@ async fn a_secret_statement_stays_out_of_sight(server: &Server) {
 /// clients are kept away.
 async fn the_nodes_own_account_is_used(server: &Server) {
     let node = &server.node;
-    let through_node = |credentials| ExecSql::new(Arc::new(DockerExec::default()), credentials);
+    let through_node = |credentials| ExecSql::new(Arc::new(DockerExec), credentials);
     let who = Query::new("SELECT currentUser()");
     let own = through_node(Credentials::new("default", None).unwrap());
     assert_eq!(own.query(node, &who).await.unwrap().rows, [["default"]]);
@@ -637,14 +638,14 @@ async fn the_nodes_own_account_is_used(server: &Server) {
 /// Clients of the node's own users stay as they are, and the given password still counts.
 async fn the_node_client_decides_where_to_connect(server: &Server) {
     let node = &server.node;
-    let sql = ExecSql::new(Arc::new(DockerExec::default()), Credentials::new("default", None).unwrap());
+    let sql = ExecSql::new(Arc::new(DockerExec), Credentials::new("default", None).unwrap());
     sql.query(node, &Query::new("SELECT 1")).await.unwrap();
     let configure = async |config: &str| {
         let write = "mkdir -p ~/.clickhouse-client && cat > ~/.clickhouse-client/config.xml";
         server.shell(&format!("echo '<config>{config}</config>' | ({write})")).await;
     };
     configure("<user>default</user><password>local</password>").await;
-    let with_password = ExecSql::new(Arc::new(DockerExec::default()), ops());
+    let with_password = ExecSql::new(Arc::new(DockerExec), ops());
     with_password.query(node, &Query::new("SELECT 1")).await.unwrap();
     configure("<port>9999</port>").await;
     let error = sql.query(node, &Query::new("SELECT 1")).await.unwrap_err();

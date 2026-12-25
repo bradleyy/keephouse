@@ -11,19 +11,19 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use keephouse_core::check::{Check, CheckCx, Looked, Severity};
-use keephouse_core::exec::{NodeExec, Output, Script};
 use keephouse_core::sql::Query;
-use keephouse_core::{ClusterName, Error, ExitCode, Node, Result, Role, Topology};
+use keephouse_core::{ClusterName, ExitCode, Node, Result, Role, Topology};
 use keephouse_doctor::look_at_each;
 use keephouse_doctor::report::{Limits, Outcome, Report, run, select};
 use keephouse_doctor::status::{ClusterStatus, Health, NodeStatus, Probe, TableStatus, read};
 use keephouse_keeper::KeeperClient;
 use keephouse_server::{Credentials, ExecSql};
 use keephouse_testkit::SimCluster;
+use keephouse_testkit::docker::{Cleanup, DockerExec, docker_ok, put};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use engine::{docker, docker_ok, node};
+use engine::node;
 
 #[path = "common/docker.rs"]
 mod engine;
@@ -32,19 +32,10 @@ mod engine;
 const NODES: [(&str, &str, Option<u32>); 5] =
     [("ch1", "1", Some(1)), ("ch2", "1", None), ("ch3", "2", Some(2)), ("ch4", "2", None), ("ch5", "2", Some(3))];
 
-/// Containers on a network of their own. Dropping it removes them.
+/// Containers on a network of their own.
 struct Cluster {
     prefix: String,
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
-        for (name, ..) in NODES {
-            docker(&["rm", "-f", "-v", &self.id(name)]);
-        }
-        docker(&["network", "rm", &self.prefix]);
-    }
+    _cleanup: Cleanup,
 }
 
 impl Cluster {
@@ -54,8 +45,10 @@ impl Cluster {
 
     async fn start(image: &str) -> Self {
         let unique = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
-        let cluster = Self { prefix: format!("c-doctor-lead-{unique}") };
-        docker_ok(&["network", "create", &cluster.prefix], "").await;
+        let prefix = format!("c-doctor-lead-{unique}");
+        let containers = NODES.map(|(name, ..)| format!("{prefix}-{name}")).into();
+        let cluster = Self { _cleanup: Cleanup { containers, network: Some(prefix.clone()) }, prefix };
+        docker_ok(&["network", "create", &cluster.prefix]).await;
         join_all(NODES.map(|(name, shard, keeper)| cluster.launch(image, name, shard, keeper))).await;
         cluster
     }
@@ -65,31 +58,27 @@ impl Cluster {
         let host = format!("--hostname={name}");
         let args = ["create", "--name", &id, &host, "--network", &self.prefix, "--network-alias", name];
         let limits = ["--memory=1500m", "--cpus=2", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1", image];
-        docker_ok(&[args.as_slice(), limits.as_slice()].concat(), "").await;
+        docker_ok(&[args.as_slice(), limits.as_slice()].concat()).await;
         self.configure(name, &config(name, name, shard, keeper)).await;
-        docker_ok(&["start", &id], "").await;
+        docker_ok(&["start", &id]).await;
     }
 
     async fn configure(&self, name: &str, config: &str) {
-        let id = self.id(name);
-        let file = std::env::temp_dir().join(format!("{id}.xml"));
-        std::fs::write(&file, config).unwrap();
-        docker_ok(&["cp", file.to_str().unwrap(), &format!("{id}:/etc/clickhouse-server/config.d/test.xml")], "").await;
-        std::fs::remove_file(file).unwrap();
+        put(&self.id(name), "/etc/clickhouse-server/config.d/test.xml", config).await;
     }
 
     /// What starting ch2 from an image of ch1's disk gives, with the tags and macros that came along.
     async fn ch2_from_a_copy_of_ch1(&self) {
         let (from, to) = (self.id("ch1"), self.id("ch2"));
-        docker_ok(&["stop", "-t", "30", &to], "").await;
+        docker_ok(&["stop", "-t", "30", &to]).await;
         let copy = format!(
             "docker exec {from} tar -C /var/lib --exclude=coordination -cf - clickhouse | docker cp - {to}:/var/lib"
         );
         let copied = Command::new("bash").args(["-c", &copy]).output().await.unwrap();
         assert!(copied.status.success(), "{}", String::from_utf8_lossy(&copied.stderr));
         self.configure("ch2", &config("ch2", "ch1", "1", None)).await;
-        docker_ok(&["network", "connect", "--alias", "ch2", &self.prefix, &to], "").await;
-        docker_ok(&["start", &to], "").await;
+        docker_ok(&["network", "connect", "--alias", "ch2", &self.prefix, &to]).await;
+        docker_ok(&["start", &to]).await;
     }
 
     fn topology(&self) -> Topology {
@@ -141,27 +130,6 @@ fn config(name: &str, replica: &str, shard: &str, keeper: Option<u32>) -> String
         <macros><shard>{shard}</shard><replica>{replica}</replica></macros>
         <interserver_http_host>{name}</interserver_http_host></clickhouse>"
     )
-}
-
-/// Runs scripts in the container.
-struct DockerExec;
-
-#[async_trait]
-impl NodeExec for DockerExec {
-    async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
-        let id = node.id.as_str();
-        if docker(&["inspect", "-f", "{{.State.Running}}", id], "").await.stdout.trim() != "true" {
-            let message = "the machine does not answer".into();
-            return Err(Error::NotSent { node: node.name.clone(), message });
-        }
-        tokio::time::timeout(script.timeout, docker(&["exec", "-i", id, "bash"], &script.body))
-            .await
-            .map_err(|_| Error::Timeout { what: format!("{} on {}", script.label, node.name), after: script.timeout })
-    }
-
-    async fn put_file(&self, _: &Node, _: &str, _: &[u8], _: u32, _: &str) -> Result<()> {
-        unreachable!()
-    }
 }
 
 /// Reads a system table on every server. It finds nothing, and throws errors away.
@@ -363,9 +331,9 @@ async fn story(image: &str) {
 
     // The faults. Only the server process of ch3 is frozen, because a paused container refuses commands
     // at once, which a frozen machine does not.
-    docker_ok(&["network", "disconnect", "-f", &cluster.prefix, &cluster.id("ch2")], "").await;
-    docker_ok(&["kill", "--signal=STOP", &cluster.id("ch3")], "").await;
-    docker_ok(&["kill", &cluster.id("ch4")], "").await;
+    docker_ok(&["network", "disconnect", "-f", &cluster.prefix, &cluster.id("ch2")]).await;
+    docker_ok(&["kill", "--signal=STOP", &cluster.id("ch3")]).await;
+    docker_ok(&["kill", &cluster.id("ch4")]).await;
 
     // When the frozen member led the ensemble, the others are read-only too until a new leader is there.
     let settled = |status: &ClusterStatus| {
@@ -442,7 +410,7 @@ async fn story(image: &str) {
     assert_eq!((status.shards[0].health, status.shards[0].line.as_str()), (Health::Failing, line));
 
     // The second of three Keepers goes.
-    docker_ok(&["kill", &cluster.id("ch5")], "").await;
+    docker_ok(&["kill", &cluster.id("ch5")]).await;
     let status = wait_for(&cx, "Keeper without a leader", |status| status.keeper.health == Health::Failing).await;
     println!("{:#?}", lines(&status));
     let line = "no Keeper node leads; ch1 runs but has no leader; ch3 does not answer; ch5 does not answer";

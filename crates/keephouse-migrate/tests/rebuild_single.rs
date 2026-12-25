@@ -4,17 +4,17 @@
 mod common;
 mod rebuild_meddler;
 
-use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{When, docker, version};
+use common::{When, docker, put_file, version};
 use keephouse_core::sql::{Query, Sql as _};
 use keephouse_core::{Node, Result};
 use keephouse_migrate::connect::by_address;
 use keephouse_migrate::{Engine, Options, Request, Set, Source};
 use keephouse_server::{Credentials, DirectSql};
+use keephouse_testkit::docker::Cleanup;
 use rebuild_meddler::{LIMITED, Meddler, rule};
 
 /// A Keeper inside the server, for tables that replicate to nobody, and a disk with little room.
@@ -35,14 +35,8 @@ const CONFIG: &str = "<clickhouse><keeper_server><tcp_port>9181</tcp_port><serve
 type Said = Arc<std::sync::Mutex<Vec<String>>>;
 
 struct Server {
-    container: String,
     port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        docker(&["rm", "-f", "-v", &self.container]);
-    }
+    _cleanup: Cleanup,
 }
 
 impl Server {
@@ -52,17 +46,13 @@ impl Server {
         let image = format!("clickhouse/clickhouse-server:{}", version());
         let limits = ["--memory=1500m", "--cpus=2", "--tmpfs", "/small:size=48m,mode=1777"];
         let open = ["-p", "127.0.0.1::8123", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1"];
+        let _cleanup = Cleanup::of(&container);
         docker(&[&["create", "--name", &container], &limits[..], &open, &[&image]].concat());
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(CONFIG.as_bytes()).unwrap();
-        let readable = std::os::unix::fs::PermissionsExt::from_mode(0o644);
-        std::fs::set_permissions(file.path(), readable).unwrap();
-        let path = format!("{container}:/etc/clickhouse-server/config.d/keeper.xml");
-        docker(&["cp", "-q", file.path().to_str().unwrap(), &path]);
+        put_file(&container, "/etc/clickhouse-server/config.d/keeper.xml", CONFIG);
         docker(&["start", &container]);
         let port = docker(&["port", &container, "8123/tcp"]);
         let port = port.lines().next().unwrap().rsplit(':').next().unwrap().parse().unwrap();
-        Self { container, port }
+        Self { port, _cleanup }
     }
 
     async fn engine(&self, said: Said) -> Engine {
