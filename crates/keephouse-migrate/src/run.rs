@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::action::{Action, Name, Reach, Thing, is_access, tagged};
 use crate::cluster::{Cluster, Host, Task, never_left, no_answer, unseen};
-use crate::engine::{Listener, Options, describe};
+use crate::engine::{Listener, Options};
 use crate::facts::{self, Before, Facts, Trace, server_problem};
 use crate::files::{Direction, Migration, Step};
 use crate::history::{Attempt, Past};
@@ -27,7 +27,7 @@ use crate::ledger::{Intent, Lost, Record, Session, StepId};
 use crate::preflight::preflight;
 use crate::reads::{self, CatchingUp, Sources};
 use crate::rebuild;
-use crate::report::{Event, How, Problem};
+use crate::report::{Event, How, Problem, one};
 use crate::route::{Route, Shape, label, route};
 
 /// Why a run ended early.
@@ -80,7 +80,7 @@ impl Halt {
     fn during(self, id: &StepId) -> Self {
         match self {
             Self::Error(error) if !matches!(error, Error::Locked(_) | Error::Stopped { .. } | Error::Halted { .. }) => {
-                let mut problem = describe(&error);
+                let mut problem = Problem::from(&error);
                 if no_answer(&error) || matches!(error, Error::NotFound(_)) {
                     problem.fix = Some("Run the same command again when that is over".into());
                 }
@@ -732,16 +732,6 @@ pub(crate) fn text(sql: &str, action: &Action, tag: &str, on_cluster: Option<&st
         return Err(unknown("this is not one statement".into()));
     };
     statement.with_on_cluster(cluster).map_err(|e| unknown(e.to_string()))
-}
-
-pub(crate) fn one(refusals: Vec<Refusal>) -> Problem {
-    let mut all = refusals.into_iter();
-    let Some(first) = all.next() else { return Problem::new("refused", "refused") };
-    let mut problem = Problem::from(first);
-    for more in all {
-        problem.message = format!("{}; {}", problem.message, more.reason);
-    }
-    problem
 }
 
 /// What a step works with that keephouse carries out as several statements.

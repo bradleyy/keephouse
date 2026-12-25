@@ -9,7 +9,7 @@ use keephouse_core::{Error, ExitCode, Refusal, Result};
 use keephouse_migrate::catchup::CatchUp;
 use keephouse_migrate::catchup::report::Remedy;
 use keephouse_migrate::generate::{Answers, Schema};
-use keephouse_migrate::report::{CheckReport, Event, FORMAT, Plan, Unchecked};
+use keephouse_migrate::report::{CheckReport, Event, FORMAT, MigrationStatus, Plan, Unchecked};
 use keephouse_migrate::{Engine, Held, Listener, Options, Ruling, Set, Source, files};
 use serde::Deserialize;
 use serde_json::json;
@@ -17,7 +17,6 @@ use tokio::time::timeout;
 
 use crate::command::{Args, Make, Verb};
 use crate::consent::{consent, listen, stop};
-use crate::gate::is_applied;
 use crate::output::Output;
 use crate::settings::Settings;
 
@@ -264,7 +263,7 @@ impl Run {
     /// When the servers cannot be asked.
     pub async fn applied(&self, engine: &Engine) -> Result<Vec<String>> {
         let status = engine.status(&self.set).await?;
-        Ok(status.migrations.into_iter().filter(is_applied).map(|m| m.id).collect())
+        Ok(status.migrations.into_iter().filter(MigrationStatus::is_applied).map(|m| m.id).collect())
     }
 
     /// # Errors

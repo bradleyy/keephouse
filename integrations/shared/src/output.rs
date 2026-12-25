@@ -8,7 +8,7 @@ use keephouse_core::{Error, ExitCode, Result};
 use keephouse_migrate::action::Rewrites;
 use keephouse_migrate::generate::Draft;
 use keephouse_migrate::report::{
-    CheckReport, Cost, Event, How, Plan, PlannedMigration, PlannedStep, Problem, State, Status, Stopped, Unchecked,
+    CheckReport, Cost, Event, How, Plan, PlannedMigration, PlannedStep, State, Status, Stopped, Unchecked,
 };
 use serde::Serialize;
 
@@ -113,7 +113,7 @@ impl Output {
         let code = ExitCode::from(error) as u8;
         self.event(&match told {
             Some(Event::Failed { id: id @ Some(_), problem, .. }) => Event::Failed { id, problem, exit_code: code },
-            _ => Event::Failed { id: None, problem: problem(error), exit_code: code },
+            _ => Event::Failed { id: None, problem: error.into(), exit_code: code },
         });
     }
 
@@ -250,26 +250,6 @@ pub fn in_short(error: &Error) -> String {
     if matches!(error, Error::Sql { .. }) { brief(error) } else { error.to_string() }
 }
 
-/// The same as in the events of the engine.
-#[must_use]
-pub fn problem(error: &Error) -> Problem {
-    let plain = |rule: &str| Problem { rule: rule.into(), message: in_short(error), fix: None, clickhouse_code: None };
-    match error {
-        Error::Refused(refusals) | Error::Halted { refusals, .. } if !refusals.is_empty() => {
-            let mut problem = Problem::from(refusals[0].clone());
-            problem.message = refusals.iter().map(|r| r.reason.as_str()).collect::<Vec<_>>().join("; ");
-            problem
-        }
-        Error::Locked(_) => plain("locked"),
-        Error::Stopped { .. } => plain("stopped"),
-        Error::NotFound(_) | Error::Timeout { .. } | Error::NotSent { .. } | Error::Sql { code: None, .. } => {
-            plain("no-connection")
-        }
-        Error::Sql { code, .. } => Problem { clickhouse_code: *code, ..plain("clickhouse") },
-        _ => plain("error"),
-    }
-}
-
 fn planned(migration: &PlannedMigration) -> String {
     let mut lines = vec![migration.id.clone()];
     if migration.resumes {
@@ -323,6 +303,7 @@ fn count(number: usize, thing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use keephouse_core::Refusal;
+    use keephouse_migrate::report::Problem;
     use keephouse_migrate::{Direction, StepId};
 
     use super::*;
@@ -391,23 +372,10 @@ mod tests {
     }
 
     #[test]
-    fn an_error_becomes_a_problem_with_its_rule() {
-        let refusals = vec![Refusal::new("no-down", "a").with_fix("Write one"), Refusal::new("half-way", "b")];
-        let problem = problem(&Error::Refused(refusals));
-        assert_eq!((problem.rule.as_str(), problem.message.as_str()), ("no-down", "a; b"));
-        assert_eq!(problem.fix.as_deref(), Some("Write one"));
-        assert_eq!(super::problem(&Error::Locked("x".into())).rule, "locked");
-        let sql = |code, message: &str| Error::Sql { node: "ch1".into(), code, message: message.into() };
-        assert_eq!(super::problem(&sql(None, "connection reset")).rule, "no-connection");
-        assert_eq!(super::problem(&sql(Some(60), "no table")).clickhouse_code, Some(60));
-    }
-
-    #[test]
     fn a_value_that_a_server_repeats_is_not_shown() {
         let message = "Cannot parse string 'hunter2' as UInt8";
         let error = Error::Sql { node: "ch1".into(), code: Some(6), message: message.into() };
         assert!(!in_short(&error).contains("hunter2") && in_short(&error).contains("Cannot parse"), "{error}");
-        assert!(!problem(&error).message.contains("hunter2"));
         let ours = Error::Other("cannot read the table 'x'".into());
         assert_eq!(in_short(&ours), "cannot read the table 'x'");
     }
