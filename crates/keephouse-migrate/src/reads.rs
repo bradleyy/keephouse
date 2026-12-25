@@ -28,6 +28,12 @@ pub(crate) struct Sources {
 /// How functions and engines begin that may read a table which the text does not name.
 const UNNAMED: [&str; 7] = ["cluster", "eval", "merge", "prometheus", "remote", "timeseries", "traceview"];
 
+/// How table functions begin that read none, except through a query or name in their arguments. Any other after
+/// FROM or JOIN may, also those that a later version adds.
+const NAMED: &str = "arrowflight azure bigquery cosn deltalake dict elasticsearch executable file format fuzz gcs \
+    generat hdfs hive hudi iceberg input jdbc loop mongodb mssql mysql null numbers obfuscate odbc oracle oss paimon \
+    postgresql primes redis s3 sqlite sqlstandardvalues url values view ytsaurus zeros";
+
 /// Without a word like these a statement reads nothing.
 fn can_read(word: &str) -> bool {
     let word = word.to_ascii_lowercase();
@@ -50,7 +56,8 @@ impl Sources {
             _ => return Self::default(),
         };
         let mut found = Self::all(sql);
-        if !found.words.iter().any(|word| can_read(word)) {
+        // There are always words, except in a text that could not be split.
+        if !found.words.is_empty() && !found.words.iter().any(|word| can_read(word)) {
             found = Self::default();
         }
         if let Some(table) = moved {
@@ -93,6 +100,7 @@ impl Sources {
             words.extend(parts(&name));
             let (name, next) = (name.to_ascii_lowercase(), tokens.text(at + 1));
             let calls = |starts: &[&str]| next == "(" && starts.iter().any(|start| name.starts_with(start));
+            let is_table = at > 0 && ["FROM", "JOIN"].iter().any(|word| tokens.at(at - 1, word));
             self.elsewhere |= calls(&["distributed"]);
             self.any |= if calls(&["dict", "joinget"]) {
                 // The name of the dictionary may be an expression.
@@ -102,6 +110,7 @@ impl Sources {
                 tokens.find(at + 2, |n| tokens.at(n, "HOST") || tokens.at(n, "NAME")) < tokens.len()
             } else {
                 (calls(&UNNAMED) && name != "mergetree")
+                    || (is_table && next == "(" && !NAMED.split(' ').any(|start| name.starts_with(start)))
                     || (name == "profile" && next.starts_with('='))
                     || tokens.at(at, "Identifier }")
             };
@@ -332,6 +341,8 @@ mod tests {
             ("SELECT 1 FROM remote('h', e.a)", every, true),
             ("SELECT 1 FROM clusterAllReplicas('c', e.a)", every, true),
             ("SELECT 1 FROM eval('SELECT 1')", every, true),
+            ("SELECT 1 FROM numbers(9) JOIN fromTheFuture('x') USING a", every, true),
+            ("SELECT 1 FROM s3('https://b/x', 'CSV')", "", false),
             ("SELECT 1 FROM a SETTINGS profile = 'p'", every, true),
             ("SELECT cluster, remote FROM a AS cluster", "d.a", false),
             ("SELECT 1 FROM a SETTINGS max_parallel_replicas = 2", "d.a", true),
@@ -352,6 +363,7 @@ mod tests {
             assert_eq!((found.join(" ").as_str(), elsewhere), (expected, asks_others), "{sql}");
         }
         assert!(Sources::of("INSERT INTO a VALUES (1, 'a')", &insert("a")).is_empty());
+        assert!(Sources::of("INSERT INTO a SELECT 'not closed", &insert("a")).any);
         // What it moves away has to be there.
         let part = Action::Run { table: Some(name("a")), reach: Reach::Parts, harmless: false, known: true };
         let sources = Sources::of("ALTER TABLE a MOVE PARTITION 1 TO TABLE id", &part);
