@@ -1,0 +1,102 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadWhatToCopy",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeImages", "ec2:DescribeInstanceCreditSpecifications"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadProtection",
+      "Effect": "Allow",
+      "Action": "ec2:DescribeInstanceAttribute",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" } }
+    },
+    {
+      "Sid": "LaunchOnlyWithTheClusterTag",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+        "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+        "arn:aws:ec2:REGION:ACCOUNT:network-interface/*"
+      ],
+      "Condition": { "StringEquals": { "aws:RequestTag/keephouse:cluster": "CLUSTER" } }
+    },
+    {
+      "Sid": "LaunchFrom",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:REGION::image/*",
+        "arn:aws:ec2:REGION::snapshot/*",
+        "arn:aws:ec2:REGION:ACCOUNT:key-pair/*",
+        "arn:aws:ec2:REGION:ACCOUNT:security-group/SG_ID",
+        "arn:aws:ec2:REGION:ACCOUNT:subnet/SUBNET_ID"
+      ]
+    },
+    {
+      "Sid": "TagWhileLaunching",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+        "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+        "arn:aws:ec2:REGION:ACCOUNT:network-interface/*"
+      ],
+      "Condition": { "StringEquals": { "ec2:CreateAction": "RunInstances" } }
+    },
+    {
+      "Sid": "WriteOnlyOperationTags",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+      "Condition": {
+        "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" },
+        "ForAllValues:StringLike": { "aws:TagKeys": "keephouse-op:*" },
+        "Null": { "aws:TagKeys": "false" }
+      }
+    },
+    {
+      "Sid": "LabelNewDisks",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+      "Condition": {
+        "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" },
+        "ForAllValues:StringEquals": { "aws:TagKeys": "keephouse:disk" },
+        "Null": { "aws:TagKeys": "false" }
+      }
+    },
+    {
+      "Sid": "StopAndMoveDisks",
+      "Effect": "Allow",
+      "Action": ["ec2:StopInstances", "ec2:DetachVolume", "ec2:AttachVolume"],
+      "Resource": ["arn:aws:ec2:REGION:ACCOUNT:instance/*", "arn:aws:ec2:REGION:ACCOUNT:volume/*"],
+      "Condition": { "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" } }
+    },
+    {
+      "Sid": "KeepDisksAndUnprotect",
+      "Effect": "Allow",
+      "Action": "ec2:ModifyInstanceAttribute",
+      "Resource": ["arn:aws:ec2:REGION:ACCOUNT:instance/*", "arn:aws:ec2:REGION:ACCOUNT:volume/*"],
+      "Condition": { "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" } }
+    },
+    {
+      "Sid": "TerminateClusterNodes",
+      "Effect": "Allow",
+      "Action": "ec2:TerminateInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" } }
+    },
+    {
+      "Sid": "PassOnlyTheNodeRole",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT:role/NODE_ROLE",
+      "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } }
+    }
+  ]
+}
