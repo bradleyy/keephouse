@@ -4,12 +4,12 @@
 //! engine knows statements alone: `shop/0005_totals#1` are the statements before the code, `shop/0005_totals#2` is
 //! the code, and so on. After them comes the plain name, so the ledger has it exactly when all of it is done.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use keephouse_core::{Error, Refusal, Result};
-use keephouse_migrate::files::{Migration, Step};
-use keephouse_migrate::{Direction, Set, Source};
+use keephouse_core::{Error, Result};
+use keephouse_migrate::files::{Migration, Step, run_sql};
+use keephouse_migrate::{Direction, Set};
 use serde::Deserialize;
 
 /// Does nothing that anybody would notice, and needs a right that the engine needs anyway. It stands where the engine
@@ -134,54 +134,30 @@ impl Chain {
     /// # Errors
     /// [`Error::Refused`] with every statement that the engine does not run.
     pub fn read(migrations: Vec<DjangoMigration>) -> Result<Self> {
-        let folder = tempfile::Builder::new().prefix("keephouse-").tempdir().map_err(|e| Error::Other(e.into()))?;
-        let path_of = |number: usize| folder.path().join(format!("{number:08}_x.sql"));
-        let mut number = 0;
-        let mut names = BTreeMap::new();
-        for migration in &migrations {
-            for part in &migration.parts {
-                let Part::Sql { up, down } = part else { continue };
-                for (sql, direction) in [(Some(up), "forwards"), (down.as_ref(), "backwards")] {
-                    if let Some(sql) = sql {
-                        let path = path_of(number);
-                        let text = if sql.is_empty() { NOTHING } else { sql };
-                        std::fs::write(&path, text).map_err(|e| Error::Other(e.into()))?;
-                        names.insert(path.display().to_string(), format!("{}, {direction}", migration.file.display()));
-                    }
-                    number += 1;
-                }
-            }
-        }
-        let read = Set::read(&[Source { scope: None, folder: folder.path().to_owned() }]);
-        let read = read.map_err(|error| renamed(error, &names))?;
-        let mut statements: BTreeMap<PathBuf, Migration> =
-            read.migrations.into_iter().map(|m| (m.file.clone(), m)).collect();
-        let mut number = 0;
-        let mut take = |file: &PathBuf| -> Result<Vec<Step>> {
-            number += 1;
-            let Some(found) = statements.remove(&path_of(number - 1)) else { return Ok(Vec::new()) };
-            if !found.down.is_empty() || !found.requires.is_empty() || !found.waits_for.is_empty() {
-                return Err(no_meaning(&file.display().to_string()).into());
-            }
-            Ok(found.up)
-        };
-
-        let nothing = nothing()?;
+        let nothing = run_sql("", NOTHING).map_err(Error::Refused)?;
+        let mut problems = Vec::new();
         let mut set = Set::default();
         for migration in &migrations {
+            let mut read = |sql: &str, direction: &str| {
+                let steps = run_sql(&format!("{}, {direction}", migration.file.display()), sql);
+                steps.map_err(|wrong| problems.extend(wrong)).unwrap_or_default()
+            };
             let mut before: Vec<String> = migration.requires.clone();
             let mut add = |id: String, up: Vec<Step>, down: Vec<Step>| {
                 let requires = std::mem::replace(&mut before, vec![id.clone()]);
-                let file = migration.file.clone();
                 // Django has the order, so all have the same number and say what they require.
-                let (scope, number, waits_for) = (None, 0, Vec::new());
-                set.migrations.push(Migration { id, scope, number, file, requires, waits_for, up, down });
+                set.migrations.push(Migration { file: migration.file.clone(), requires, up, down, ..empty(&id) });
             };
             for (id, part) in migration.named() {
                 match part {
-                    Part::Sql { up, .. } => {
-                        let steps = take(&migration.file)?;
-                        add(id, if up.is_empty() { Vec::new() } else { steps }, take(&migration.file)?);
+                    Part::Sql { up, down } => {
+                        let up = if up.is_empty() { Vec::new() } else { read(up, "forwards") };
+                        let down = match down.as_deref() {
+                            None => Vec::new(),
+                            Some("") => nothing.clone(),
+                            Some(sql) => read(sql, "backwards"),
+                        };
+                        add(id, up, down);
                     }
                     Part::Python { .. } => {
                         add(begun(&id), Vec::new(), nothing.clone());
@@ -192,6 +168,9 @@ impl Chain {
             if !migration.is_whole() {
                 add(migration.id.clone(), Vec::new(), nothing.clone());
             }
+        }
+        if !problems.is_empty() {
+            return Err(Error::Refused(problems));
         }
         Ok(Self { migrations, set })
     }
@@ -265,37 +244,6 @@ pub(crate) fn empty(id: &str) -> Migration {
     }
 }
 
-fn nothing() -> Result<Vec<Step>> {
-    // Only the engine can make a step, and it makes them from files.
-    let folder = tempfile::tempdir().map_err(|e| Error::Other(e.into()))?;
-    std::fs::write(folder.path().join("0_nothing.sql"), NOTHING).map_err(|e| Error::Other(e.into()))?;
-    let set = Set::read(&[Source { scope: None, folder: folder.path().to_owned() }])?;
-    Ok(set.migrations.into_iter().flat_map(|m| m.up).collect())
-}
-
-/// `-- down` and `-- requires` are for files, where nothing else says it.
-fn no_meaning(place: &str) -> Refusal {
-    Refusal::new("file-mark", format!("{place}: `-- down` and `-- requires` have no meaning in RunSQL"))
-        .with_fix("Use reverse_sql, and the dependencies of the migration")
-}
-
-/// Messages name the file that a person can open.
-fn renamed(error: Error, names: &BTreeMap<String, String>) -> Error {
-    let Error::Refused(mut refusals) = error else { return error };
-    for refusal in &mut refusals {
-        for (path, name) in names {
-            refusal.reason = refusal.reason.replace(path, name);
-        }
-        // The engine says how to write these marks well. Here there is no good way.
-        let is_about = |words: &str| refusal.rule == "file-mark" && refusal.reason.contains(words);
-        if ["`-- down`", "`-- requires:`", "is not known: write the name of a"].into_iter().any(is_about) {
-            let place = refusal.reason.split_once(": ").map_or("", |(place, _)| place).to_owned();
-            *refusal = no_meaning(&place);
-        }
-    }
-    Error::Refused(refusals)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,13 +295,15 @@ mod tests {
             chain(&json).map(|_| ()).unwrap_err().to_string()
         };
         let error = one("DROP TABLE a ON CLUSTER b");
-        assert!(error.contains("s/migrations/1.py, forwards, line 1") && !error.contains("keephouse-"), "{error}");
+        assert!(error.contains("s/migrations/1.py, forwards, line 1"), "{error}");
         let error = one("DROP TABLE a;\n-- down\nDROP TABLE b");
         assert!(error.contains("no meaning in RunSQL"), "{error}");
         let error = one("-- requires: 0001_x\nDROP TABLE a");
         assert!(error.contains("no meaning in RunSQL"), "{error}");
         // What the engine makes of these is about files.
-        for mark in ["-- requires: django:s:0001_x", "-- down\n-- down", "DROP TABLE b;\n-- requires: 0001_x"] {
+        for mark in
+            ["-- requires: django:s:0001_x", "-- down\n-- down", "DROP TABLE b;\n-- requires: 0001_x", "-- down with a"]
+        {
             let error = one(&format!("{mark}\nDROP TABLE a"));
             assert!(error.contains("s/migrations/1.py, forwards, line "), "{error}");
             assert!(error.contains("no meaning in RunSQL [file-mark]. Use reverse_sql"), "{error}");

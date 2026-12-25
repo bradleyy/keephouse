@@ -41,8 +41,8 @@ Every crate depends on `keephouse-core`. Only the CLI joins the providers togeth
 | `keephouse-cli` | the `kh` command |
 | `keephouse-testkit` | fakes and an in-memory cluster for tests. Never published |
 
-The packages for web frameworks are not in this workspace, because each brings the whole framework as a dependency. They
-are in `integrations/`, each a workspace of its own around `keephouse-migrate`:
+The packages for web frameworks are in `integrations/`. Those for rustango and Cot are workspaces of their own, because each
+brings the whole framework as a dependency:
 
 | Folder | Holds |
 |---|---|

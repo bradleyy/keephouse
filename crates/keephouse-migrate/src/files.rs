@@ -129,7 +129,7 @@ impl Set {
             for path in listing(&source.folder, &mut problems)? {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| Error::Config(format!("cannot read {}: {e}", path.display())))?;
-                match parse(source.scope.as_deref(), &path, &text) {
+                match parse(source.scope.as_deref(), &path, &text, true) {
                     Ok(migration) => found.push((place, migration)),
                     Err(more) => problems.extend(more),
                 }
@@ -155,6 +155,14 @@ impl Set {
         let named = migration.requires.iter().filter_map(|id| self.find(id));
         earlier.into_iter().chain(named).collect()
     }
+}
+
+/// The statements of a `RunSQL` of Django. `place` stands for it in messages.
+///
+/// # Errors
+/// Everything that is wrong, each with its line.
+pub fn run_sql(place: &str, text: &str) -> Result<Vec<Step>, Vec<Refusal>> {
+    parse(None, Path::new(place), text, false).map(|migration| migration.up)
 }
 
 /// Write a new, numbered file and return its path. An existing file is never overwritten.
@@ -220,7 +228,7 @@ struct Comment<'a> {
     text: &'a str,
 }
 
-fn parse(scope: Option<&str>, path: &Path, text: &str) -> Result<Migration, Vec<Refusal>> {
+fn parse(scope: Option<&str>, path: &Path, text: &str, is_file: bool) -> Result<Migration, Vec<Refusal>> {
     let mut problems = Vec::new();
     let refuse = |rule: &str, line: usize, reason: &str| {
         Refusal::new(rule, format!("{}, line {line}: {reason}", path.display()))
@@ -246,7 +254,19 @@ fn parse(scope: Option<&str>, path: &Path, text: &str) -> Result<Migration, Vec<
         let mut last_mark = None;
         for comment in comments(text, gap) {
             let line = line_of(comment.offset) + comment.line;
-            let mark = match marks::read(comment.text) {
+            let mark = marks::read(comment.text);
+            // A migration of Django says these in another way.
+            let is_for_files = match &mark {
+                Ok(mark) => matches!(mark, Some(Mark::Requires(_) | Mark::Down)),
+                Err(reason) => ["`-- down`", "`-- requires:"].iter().any(|mark| reason.contains(mark)),
+            };
+            if !is_file && is_for_files {
+                let reason = "`-- down` and `-- requires` have no meaning in RunSQL";
+                let fix = "Use reverse_sql, and the dependencies of the migration";
+                problems.push(refuse("file-mark", line, reason).with_fix(fix));
+                continue;
+            }
+            let mark = match mark {
                 Ok(None) => continue,
                 Ok(Some(mark)) => mark,
                 Err(reason) => {

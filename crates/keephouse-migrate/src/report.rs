@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 use jiff::Timestamp;
-use keephouse_core::Refusal;
 use keephouse_core::check::Finding;
+use keephouse_core::text::brief;
+use keephouse_core::{Error, Refusal};
 use serde::{Deserialize, Serialize};
 
 use crate::action::Rewrites;
@@ -43,9 +44,42 @@ impl Problem {
     }
 }
 
+pub(crate) fn one(refusals: Vec<Refusal>) -> Problem {
+    let mut all = refusals.into_iter();
+    let Some(first) = all.next() else { return Problem::new("refused", "refused") };
+    let mut problem = Problem::from(first);
+    for more in all {
+        problem.message = format!("{}; {}", problem.message, more.reason);
+    }
+    problem
+}
+
 impl From<Refusal> for Problem {
     fn from(refusal: Refusal) -> Self {
         Self { rule: refusal.rule, message: refusal.reason, fix: refusal.fix, clickhouse_code: None }
+    }
+}
+
+impl From<&Error> for Problem {
+    fn from(error: &Error) -> Self {
+        match error {
+            Error::Refused(refusals) if !refusals.is_empty() => one(refusals.clone()),
+            Error::Halted { next, refusals } if !refusals.is_empty() => {
+                let problem = one(refusals.clone());
+                Self { message: format!("{next}: {}", problem.message), ..problem }
+            }
+            Error::Locked(_) => Self::new("locked", error.to_string()),
+            Error::Stopped { .. } => Self::new("stopped", error.to_string()),
+            Error::Config(message) => Self::new("configuration", message),
+            // Anything else may repeat what a server says, and that may have a row in it.
+            Error::Timeout { .. } | Error::NotSent { .. } | Error::Sql { code: None, .. } => {
+                Self::new("no-connection", brief(error))
+            }
+            // Not a migration or a step.
+            Error::NotFound(what) if what.starts_with("a server ") => Self::new("no-connection", brief(error)),
+            Error::Sql { code, .. } => Self { clickhouse_code: *code, ..Self::new("clickhouse", brief(error)) },
+            _ => Self::new("error", brief(error)),
+        }
     }
 }
 
@@ -230,6 +264,14 @@ pub struct MigrationStatus {
     pub stopped: Option<Stopped>,
 }
 
+impl MigrationStatus {
+    /// Its up part has run to the end, and no down part has begun. The state does not say so if there is no file.
+    #[must_use]
+    pub fn is_applied(&self) -> bool {
+        self.applied_at.is_some() && self.stopped.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
@@ -318,5 +360,34 @@ mod tests {
             assert_eq!(serde_json::to_string(&event).unwrap(), json);
             assert_eq!(serde_json::from_str::<Event>(json).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn an_error_becomes_a_problem_with_its_rule() {
+        let refusals = || vec![Refusal::new("no-down", "a").with_fix("Write one"), Refusal::new("half-way", "b")];
+        let sql = |code, message: &str| Error::Sql { node: "ch1".into(), code, message: message.into() };
+        for (error, rule, message) in [
+            (Error::Refused(refusals()), "no-down", "a; b"),
+            (Error::Halted { next: "s/1#2".into(), refusals: refusals() }, "no-down", "s/1#2: a; b"),
+            (Error::Locked("x".into()), "locked", "another keephouse run holds the lock: x"),
+            (
+                Error::Stopped { next: "s/1".into() },
+                "stopped",
+                "stopped before `s/1`; run the same command again to continue",
+            ),
+            (Error::Config("no urls".into()), "configuration", "no urls"),
+            (Error::NotFound("a server to ask".into()), "no-connection", "a server to ask not found"),
+            (Error::NotFound("the migration s/9".into()), "error", "the migration s/9 not found"),
+            (sql(None, "connection reset"), "no-connection", "ClickHouse on ch1: connection reset"),
+            (sql(Some(60), "no table"), "clickhouse", "ClickHouse on ch1: no table"),
+        ] {
+            let problem = Problem::from(&error);
+            assert_eq!((problem.rule.as_str(), problem.message.as_str()), (rule, message));
+            assert_eq!(problem.fix.is_some(), rule == "no-down");
+            assert_eq!(problem.clickhouse_code, (rule == "clickhouse").then_some(60));
+        }
+        // It may be of a row.
+        let shown = Problem::from(&sql(Some(6), "Cannot parse string 'hunter2' as UInt8")).message;
+        assert!(!shown.contains("hunter2") && shown.contains("Cannot parse"), "{shown}");
     }
 }

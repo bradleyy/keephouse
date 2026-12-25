@@ -10,7 +10,7 @@ use common::{Verdict, broken, docker, tap};
 use keephouse_core::sql::Query;
 use keephouse_migrate::cluster::Target;
 use keephouse_migrate::connect::by_address;
-use keephouse_migrate::{Engine, Goal, Options, Request, Route, Set, Source};
+use keephouse_migrate::{Engine, Goal, Options, Request, Route, Ruling, Set, Source};
 use keephouse_server::Credentials;
 use keephouse_testkit::docker::Cleanup;
 
@@ -78,6 +78,39 @@ async fn one_server_needs_no_cluster() {
         let back = Request { goal: Goal::Revert("0001_all".into()), ..Request::default() };
         assert_eq!(engine.apply(&set, &back, None).await.unwrap(), ["0001_all"]);
     }
+}
+
+/// The ledger is in another database, so it still says that everything is applied.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_database_that_was_made_anew_is_not_up_to_date() {
+    let (_server, address) = start(&common::version());
+    let credentials = Credentials::new("default", None).unwrap();
+    let target = || by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap();
+    let engine = connect(target).await;
+    let run = async |sql: &str| target().sql.execute(&target().nodes[0], &Query::new(sql)).await.unwrap();
+    let (_folder, set) = set("CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id;");
+    let latest = Request::default();
+    let refusals = async || engine.plan(&set, &latest).await.unwrap().refusals;
+    engine.apply(&set, &latest, None).await.unwrap();
+    assert_eq!(refusals().await, []);
+
+    run("DROP TABLE a SYNC").await;
+    let found = refusals().await;
+    assert!(found.len() == 1 && found[0].rule == "database-emptied", "{found:?}");
+    let fix = found[0].fix.as_deref().unwrap();
+    assert!(fix.contains("`kh migrate settle 0001_all --not-run`"), "{fix}");
+    assert!(engine.apply(&set, &latest, None).await.is_err());
+    let report = engine.check(&set).await.unwrap();
+    assert!(report.findings.iter().any(|f| f.check == "migrations/database-emptied"), "{report:?}");
+    // Who says that it is applied needs no table.
+    engine.settle(&set, "0001_all", None, Ruling::NotRun).await.unwrap();
+    engine.settle(&set, "0001_all", None, Ruling::Done).await.unwrap();
+    assert_eq!(refusals().await, []);
+
+    engine.settle(&set, "0001_all", None, Ruling::NotRun).await.unwrap();
+    assert_eq!(engine.apply(&set, &latest, None).await.unwrap(), ["0001_all"]);
+    assert_eq!(refusals().await, []);
 }
 
 #[tokio::test]

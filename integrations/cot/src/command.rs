@@ -3,10 +3,9 @@
 use async_trait::async_trait;
 use cot::Bootstrapper;
 use cot::cli::CliTask;
-use cot::cli::clap::error::ErrorKind;
-use cot::cli::clap::{Arg, ArgAction, ArgMatches, Command};
+use cot::cli::clap::{ArgMatches, Command, CommandFactory as _};
 use cot::project::WithConfig;
-use keephouse_app::command::{self, Definition, VERBS, Verb};
+use keephouse_app::command::{self, is_set, switch};
 use keephouse_core::ExitCode;
 
 use crate::verbs;
@@ -32,70 +31,29 @@ pub(crate) struct Args {
 const WITH: &str = "with-cot";
 const WITHOUT: &str = "without-cot";
 
-fn switch(name: &'static str, about: &'static str) -> Arg {
-    Arg::new(name).long(name).action(ArgAction::SetTrue).help(about)
-}
-
-fn subcommand(definition: &Definition) -> Command {
-    let mut command = Command::new(definition.name).about(definition.about);
-    if !definition.subject.is_empty() {
-        let name = definition.subject.trim_matches(['[', ']']);
-        command = command.arg(Arg::new("subject").value_name(name).required(definition.needs_subject()));
-    }
-    command = match definition.verb {
-        Verb::Plan | Verb::Apply => command.arg(
-            switch(WITH, "Together with the migrations of the SQL database, in the right order")
-                .conflicts_with("subject"),
-        ),
-        Verb::Down => command.arg(switch(WITHOUT, "Cot has never run on the SQL database, which has no record of it")),
-        _ => command,
-    };
-    let flags = definition.flags().filter(|flag| flag.name != "json").map(|flag| {
-        let arg = if flag.value.is_empty() {
-            switch(flag.name, flag.about)
-        } else {
-            let action = if flag.is_repeated() { ArgAction::Append } else { ArgAction::Set };
-            Arg::new(flag.name).long(flag.name).value_name(flag.value).action(action).help(flag.about)
-        };
-        if flag.name == "yes" { arg.short('y') } else { arg }
-    });
-    command.args(flags)
-}
-
 impl Args {
-    /// # Errors
-    /// What is wrong with them, as clap says it.
-    fn read(matches: &ArgMatches) -> Result<Option<Self>, cot::cli::clap::Error> {
-        let Some((name, matches)) = matches.subcommand() else { return Ok(None) };
-        let Some(definition) = VERBS.iter().find(|definition| definition.name == name) else { return Ok(None) };
-        // Asking for a flag that the verb does not have is a panic.
-        let is_set = |name: &str| matches.get_flag(name);
-        let values = |name: &str| matches.get_many::<String>(name).into_iter().flatten().cloned().collect();
-        let subject = matches.try_get_one::<String>("subject").ok().flatten().cloned();
-        let wrong = |why| Commands(()).subcommand().error(ErrorKind::ValueValidation, why);
-        Ok(Some(Self {
-            common: command::Args::read(definition.verb, subject, is_set, values).map_err(wrong)?,
-            with_cot: matches!(definition.verb, Verb::Plan | Verb::Apply) && is_set(WITH),
-            without_cot: definition.verb == Verb::Down && is_set(WITHOUT),
-        }))
+    fn read(matches: &ArgMatches) -> Result<Self, cot::cli::clap::Error> {
+        let (with_cot, without_cot) = (is_set(matches, WITH), is_set(matches, WITHOUT));
+        Ok(Self { common: command::Args::read(matches)?, with_cot, without_cot })
     }
 }
 
 #[async_trait(?Send)]
 impl CliTask for Commands {
     fn subcommand(&self) -> Command {
-        Command::new("clickhouse")
-            .about("Migrate ClickHouse")
-            .subcommand_required(true)
-            .arg_required_else_help(true)
-            .arg(switch("json", "Print JSON for scripts, and never ask").global(true))
-            .subcommands(VERBS.iter().map(subcommand))
+        let with = switch(WITH, "Together with the migrations of the SQL database, in the right order")
+            .conflicts_with("migration");
+        let without = switch(WITHOUT, "Cot has never run on the SQL database, which has no record of it");
+        command::Args::command()
+            .mut_subcommand("plan", |plan| plan.arg(with.clone()))
+            .mut_subcommand("apply", |apply| apply.arg(with))
+            .mut_subcommand("down", |down| down.arg(without))
     }
 
     /// Ends the process if it fails, because Cot has no exit code but 101, from a panic.
     async fn execute(&mut self, matches: &ArgMatches, bootstrapper: Bootstrapper<WithConfig>) -> cot::Result<()> {
         // What clap finds by itself ends the process in the same way, before anybody asks us.
-        let Some(args) = Args::read(matches).unwrap_or_else(|error| error.exit()) else { return Ok(()) };
+        let args = Args::read(matches).unwrap_or_else(|error| error.exit());
         match verbs::run(args, bootstrapper).await {
             ExitCode::Ok => Ok(()),
             code => std::process::exit(code as i32),
@@ -109,7 +67,7 @@ mod tests {
 
     fn read(line: &str) -> Result<Args, cot::cli::clap::Error> {
         let line = std::iter::once("clickhouse").chain(line.split(' '));
-        Args::read(&commands().subcommand().try_get_matches_from(line)?).map(Option::unwrap)
+        Args::read(&commands().subcommand().try_get_matches_from(line)?)
     }
 
     #[test]
@@ -118,45 +76,14 @@ mod tests {
     }
 
     #[test]
-    fn flags_that_belong_together() {
-        for line in [
-            "new add_events",
-            "make",
-            "make add_events --renamed a=b --renamed c=d --dropped e --json",
-            "plan --with-cot",
-            "apply 0001_x --yes --confirm shop --wait 5 --leave-behind a --leave-behind b",
-            "--json apply",
-            "down 0001_x --plan",
-            "down 0001_x --without-cot",
-            "status",
-            "check",
-            "repair -y",
-            "settle 0001_x --done",
-            "settle 0001_x --step 2 --not-run",
-        ] {
-            assert!(read(line).is_ok(), "{line}: {:?}", read(line));
+    fn our_own_flags_belong_to_their_verbs() {
+        for line in ["plan --with-cot", "apply --with-cot --yes"] {
+            assert!(read(line).is_ok_and(|args| args.with_cot && !args.without_cot), "{line}");
         }
-        let args = read("apply 0001_x -y --wait 5").unwrap();
-        assert_eq!((args.common.subject.as_deref(), args.common.yes, args.with_cot), (Some("0001_x"), true, false));
-        assert!(read("--json plan --with-cot").is_ok_and(|args| args.common.json && args.with_cot));
-        assert!(read("down 0001_x --without-cot").unwrap().without_cot);
-        assert_eq!(read("make --renamed a=b --renamed c=d").unwrap().common.answers.renamed.len(), 2);
-    }
-
-    #[test]
-    fn what_makes_no_sense_is_refused_with_2_like_all_that_clap_finds() {
-        for line in [
-            "new",
-            "down",
-            "plan --yes",
-            "apply 0001_x --with-cot",
-            "apply --wait long",
-            "apply --confirm a --confirm b",
-            "make --renamed a",
-            "settle 0001_x",
-            "settle 0001_x --done --not-run",
-        ] {
-            assert_eq!(read(line).unwrap_err().exit_code(), 2, "{line}");
+        assert!(read("down 0001_x --without-cot").is_ok_and(|args| args.without_cot));
+        assert!(read("apply 0001_x").is_ok_and(|args| !args.with_cot));
+        for line in ["apply 0001_x --with-cot", "status --with-cot", "apply --without-cot", "settle 0001_x"] {
+            assert_eq!(read(line).unwrap_err().exit_code(), 2, "clap's own code: {line}");
         }
     }
 }

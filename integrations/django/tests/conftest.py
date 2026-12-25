@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if os.environ.get("KEEPHOUSE_TEST_INSTALLED") is None:
     # The package as it is in this folder, with the engine that `cargo build` has made.
     os.environ["PYTHONPATH"] = str(ROOT / "python")
-    os.environ.setdefault("DJANGO_KEEPHOUSE_ENGINE", str(Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug" / "django-keephouse"))
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT.parent.parent / "target"))
+    os.environ.setdefault("DJANGO_KEEPHOUSE_ENGINE", str(target / "debug" / "django-keephouse"))
 
 
 def pytest_configure(config: pytest.Config) -> None:

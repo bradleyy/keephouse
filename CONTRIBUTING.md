@@ -29,8 +29,8 @@ there:
 sudo sysctl fs.inotify.max_user_instances=4096
 ```
 
-Each adapter in `integrations/` is a project of its own with its own dependencies, so the commands above do not reach it.
-Its README says how to test it. For Cot, for example:
+The commands above do not reach the adapters for Cot and rustango, which are projects of their own, nor the Python code for
+Django. The READMEs in `integrations/` say how to test them. For Cot, for example:
 
 ```sh
 cd integrations/cot

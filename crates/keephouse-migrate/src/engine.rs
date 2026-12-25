@@ -23,7 +23,7 @@ use crate::planning::{Request, Selection, select};
 use crate::preflight::preflight;
 use crate::report::{Event, FORMAT, How, Plan, PlannedMigration, PlannedStep, Problem, Undo};
 use crate::route::{Route, Shape, label, route};
-use crate::run::{Halt, Run, is_at_rest, one, read, shape, text};
+use crate::run::{Halt, Run, is_at_rest, read, shape, text};
 use crate::{cost, rebuild};
 
 /// Receives the events of a run, in order.
@@ -136,7 +136,11 @@ impl Engine {
     /// When the servers cannot be asked. What forbids the run is in [`Plan::refusals`] instead.
     pub async fn plan(&self, set: &Set, request: &Request) -> Result<Plan> {
         let history = Ledger::new(self.cluster.clone()).read().await?;
-        self.plan_with(set, request, &history, true).await
+        let mut plan = self.plan_with(set, request, &history, true).await?;
+        if plan.direction == Direction::Up {
+            plan.refusals.extend(self.emptied(set, |id| id).await?);
+        }
+        Ok(plan)
     }
 
     /// With `search`, the rows are searched for values that do not fit a new type. That takes a while, so
@@ -350,7 +354,7 @@ impl Engine {
     fn fail(&self, halt: Halt) -> Error {
         let (id, problem) = match &halt {
             Halt::Step(stopped) => (Some(stopped.0.clone()), stopped.1.clone()),
-            Halt::Error(error) => (None, describe(error)),
+            Halt::Error(error) => (None, Problem::from(error)),
         };
         let error = halt.into_error();
         let exit_code = ExitCode::from(&error) as u8;
@@ -612,22 +616,6 @@ fn agree(shown: &Plan, now: &Plan) -> Result<()> {
 
 fn refuse(plan: &Plan) -> Result<()> {
     if plan.refusals.is_empty() { Ok(()) } else { Err(Error::Refused(plan.refusals.clone())) }
-}
-
-/// An error in the form that events have.
-pub(crate) fn describe(error: &Error) -> Problem {
-    match error {
-        Error::Refused(refusals) if !refusals.is_empty() => one(refusals.clone()),
-        Error::Locked(_) => Problem::new("locked", error.to_string()),
-        Error::Stopped { .. } => Problem::new("stopped", error.to_string()),
-        Error::NotFound(_) | Error::Timeout { .. } | Error::NotSent { .. } | Error::Sql { code: None, .. } => {
-            Problem::new("no-connection", brief(error))
-        }
-        Error::Sql { code, .. } => Problem { clickhouse_code: *code, ..Problem::new("clickhouse", brief(error)) },
-        // Its text is that of refusals, which are our own words.
-        Error::Halted { .. } => Problem::new("error", error.to_string()),
-        _ => Problem::new("error", brief(error)),
-    }
 }
 
 /// The objects that earlier steps of a plan change, and whether they will replicate if that is known.
