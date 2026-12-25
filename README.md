@@ -126,7 +126,8 @@ password = { ssm-parameter = "/clickhouse/prod/admin" }
 ```
 
 A password in the file itself is an error. This [example with every setting](crates/keephouse-cli/docs/kh.toml) explains
-the rest. `kh` finds the machines [by their tags](docs/iam.md#tags).
+the rest. `kh` finds the machines [by their tags](docs/iam.md#tags). For `kh migrate` alone,
+[the addresses of the servers](docs/migrations.md#another-language-or-framework) are enough.
 
 ## Safety
 

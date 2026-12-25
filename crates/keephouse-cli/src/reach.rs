@@ -17,9 +17,11 @@ use keephouse_core::sql::Sql;
 use keephouse_core::{Error, Result, Role, Topology};
 use keephouse_docker::Docker;
 use keephouse_keeper::KeeperClient;
+use keephouse_migrate::connect::by_address;
 use keephouse_server::{Credentials, DirectSql, ExecSql};
 use secrecy::SecretString;
 
+use crate::addresses::Addresses;
 use crate::backend::{Live, Target};
 use crate::config::setting;
 
@@ -38,23 +40,24 @@ impl Reach {
     /// # Errors
     /// When the configuration does not lead anywhere, or the password cannot be read.
     pub async fn new(target: &Target) -> Result<Self> {
-        Self::in_database(target, None).await
+        if matches!(target.config.provider, Provider::Servers { .. }) {
+            return Err(Error::Config(format!(
+                "this command needs the machines, and {} has only the addresses of ClickHouse. That is enough for \
+                 `kh migrate`. For the rest, write \"aws\" there and tag the machines",
+                setting(target, "provider")
+            )));
+        }
+        Self::for_migrations(target, None).await
     }
 
-    /// The same, with connections that work in this database. `None` is the default database of the user.
+    /// The same, with connections that work in this database. `None` is the default database of the user. Of a cluster
+    /// that is only known by its addresses, there is nothing but the servers and their SQL.
     ///
     /// # Errors
     /// As [`Reach::new`].
-    pub async fn in_database(target: &Target, database: Option<&str>) -> Result<Self> {
+    pub async fn for_migrations(target: &Target, database: Option<&str>) -> Result<Self> {
         let config = &target.config;
         let aws = async || Aws::connect(config.region.as_deref(), config.dns_zone.as_deref()).await.map(Arc::new);
-        let (cloud, exec): (Arc<dyn Cloud>, Arc<dyn NodeExec>) = match config.provider {
-            Provider::Aws => {
-                let aws = aws().await?;
-                (aws.clone(), aws)
-            }
-            Provider::Docker => (Arc::new(Docker), Arc::new(Docker)),
-        };
         let password = match &config.password {
             None => None,
             Some(SecretSource::Env(name)) => Some(from_environment(target, name)?),
@@ -65,6 +68,24 @@ impl Reach {
         if let Some(database) = database {
             credentials = credentials.in_database(database)?;
         }
+        let (cloud, exec): (Arc<dyn Cloud>, Arc<dyn NodeExec>) = match &config.provider {
+            Provider::Aws => {
+                let aws = aws().await?;
+                (aws.clone(), aws)
+            }
+            Provider::Docker => (Arc::new(Docker), Arc::new(Docker)),
+            Provider::Servers { urls, ca_file } => {
+                if config.access != Access::Exec {
+                    let access = setting(target, "access");
+                    return Err(Error::Config(format!("the addresses say how to connect, so remove {access}")));
+                }
+                let ca = ca_file.as_deref().map(|file| read_ca(target, file, "provider")).transpose()?;
+                let servers = by_address(urls, None, ca.as_deref(), &credentials)?;
+                let addresses = Arc::new(Addresses(servers.nodes));
+                let keeper = Arc::new(KeeperClient::new(addresses.clone()));
+                return Ok(Self { cloud: addresses.clone(), exec: addresses, sql: servers.sql, keeper });
+            }
+        };
         let sql: Arc<dyn Sql> = match &config.access {
             Access::Exec => Arc::new(ExecSql::new(exec.clone(), credentials)),
             Access::Direct { port, tls: false, ca_file: None } => Arc::new(DirectSql::plain(*port, credentials)?),
@@ -75,7 +96,7 @@ impl Reach {
                 )));
             }
             Access::Direct { port, tls: true, ca_file } => {
-                let ca = ca_file.as_deref().map(|file| read_ca(target, file)).transpose()?;
+                let ca = ca_file.as_deref().map(|file| read_ca(target, file, "access")).transpose()?;
                 Arc::new(DirectSql::tls(*port, ca.as_deref(), credentials)?)
             }
         };
@@ -114,15 +135,19 @@ impl Reach {
 
 /// Say so when anyone on the way to a server can read the password.
 pub(crate) fn warn_of_open_password(target: &Target, topology: &Topology) {
-    let is_open = matches!(target.config.access, Access::Direct { tls: false, .. }) && target.config.password.is_some();
+    let (is_open, fix) = match (&target.config.provider, &target.config.access) {
+        (Provider::Servers { urls, .. }, _) => {
+            (urls.iter().any(|url| url.starts_with("http:")), "use the https:// addresses in `provider`".to_owned())
+        }
+        (_, Access::Direct { tls, .. }) => {
+            (!tls, format!("set tls = true and the port for HTTPS in {}", setting(target, "access")))
+        }
+        (_, Access::Exec) => (false, String::new()),
+    };
     let stays_here = |host: &str| host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     let leaves = topology.with_role(Role::Server).any(|node| !stays_here(&node.host));
-    if is_open && leaves {
-        tracing::warn!(
-            "the ClickHouse password goes over the network unencrypted. To encrypt it, set tls = true and the port for HTTPS \
-             in {}",
-            setting(target, "access")
-        );
+    if is_open && leaves && target.config.password.is_some() {
+        tracing::warn!("the ClickHouse password goes over the network unencrypted. To encrypt it, {fix}");
     }
 }
 
@@ -144,15 +169,11 @@ fn from_environment(target: &Target, name: &str) -> Result<SecretString> {
 }
 
 /// A path that is not absolute starts at the folder of the configuration file.
-fn read_ca(target: &Target, file: &Path) -> Result<Vec<u8>> {
+fn read_ca(target: &Target, file: &Path, key: &str) -> Result<Vec<u8>> {
     let folder = target.config_file.as_deref().and_then(Path::parent);
     let path = folder.map_or_else(|| file.to_owned(), |folder| folder.join(file));
     std::fs::read(&path).map_err(|e| {
-        Error::Config(format!(
-            "cannot read {}, which is the ca_file in {}: {e}",
-            path.display(),
-            setting(target, "access")
-        ))
+        Error::Config(format!("cannot read {}, which is the ca_file in {}: {e}", path.display(), setting(target, key)))
     })
 }
 
@@ -228,6 +249,33 @@ mod tests {
         ] {
             assert_eq!(said(host, password, access), "", "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn addresses_are_enough_for_migrations_only() {
+        let mut target = local(None);
+        let servers = |url: &str| Provider::Servers { urls: vec![url.into()], ca_file: None };
+        target.config.provider = servers("https://ch1.internal");
+        let reach = Reach::for_migrations(&target, Some("shop")).await.unwrap();
+        let topology = reach.cloud.topology(&target.cluster).await.unwrap();
+        assert_eq!(
+            topology.with_role(Role::Server).map(|node| node.host.as_str()).collect::<Vec<_>>(),
+            ["ch1.internal"]
+        );
+        let Err(error) = Reach::new(&target).await else { panic!("accepted") };
+        assert!(
+            error.to_string().contains("needs the machines") && error.to_string().contains("`provider`"),
+            "{error}"
+        );
+
+        // An address may hold a password, so it is never repeated.
+        target.config.provider = servers("https://shop:hunter2@ch1");
+        let Err(error) = Reach::for_migrations(&target, None).await else { panic!("accepted") };
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+        target.config.provider = servers("https://ch1.internal");
+        target.config.access = Access::Direct { port: 8443, tls: true, ca_file: None };
+        let Err(error) = Reach::for_migrations(&target, None).await else { panic!("accepted") };
+        assert!(error.to_string().contains("remove `access`"), "{error}");
     }
 
     #[tokio::test]

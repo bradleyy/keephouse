@@ -3,6 +3,7 @@
 //! [`run`] is the whole command. What it needs from outside comes in through [`Shell`], so a test can run any command
 //! with a made-up cluster, terminal and Ctrl-C. The operations are a [`backend::Backend`].
 
+mod addresses;
 mod args;
 pub mod backend;
 pub mod config;
