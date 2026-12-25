@@ -210,8 +210,6 @@ def plain(message: str) -> str:
             "name it, `migrate --clickhouse-leave-behind HOST` or `clickhouse ... --leave-behind HOST`, and",
         )
         .replace("Give the address of every host", "KEEPHOUSE['URLS'] has to have the address of every host")
-        .replace("the grants in docs/migrations.md", "the grants under Rights in this package's README")
-        .replace("a rebuild in docs/migrations.md", "a copy of a table, under Rights in this package's README")
     )
     # Messages of a server can hold values that anybody has sent to the application.
     return "".join(c if c.isprintable() or c in "\n\t" else "\N{REPLACEMENT CHARACTER}" for c in message)

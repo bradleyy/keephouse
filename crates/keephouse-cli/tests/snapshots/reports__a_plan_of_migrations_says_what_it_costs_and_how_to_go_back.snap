@@ -6,16 +6,17 @@ Plan for cluster prod: run the pending migrations in migrations
 Database: shop, on ch-1-1:9000, ch-1-2:9000
 
   1. 0002_add_sku
-     - line 3: ALTER TABLE events ADD COLUMN sku String
+     - line 3: alter table events: add column sku
      Undo: kh migrate down 0002_add_sku
   2. 0003_retype
-     - line 3: ALTER TABLE events MODIFY COLUMN sku LowCardinality(String)
+     - line 3: alter table page_views: modify column path
        Writes columns again: 2000000 rows, 1.5 GiB, needs 1.5 GiB free and has
        1.0 TiB.
-       Queries go on meanwhile.
+       Reads and writes go on meanwhile. Later changes of this table wait until
+       it is done
      Undo: only by hand, because the file has no `-- down` part
   3. 0004_drop, from where it stopped
-     - line 3: ALTER TABLE events DROP COLUMN old
+     - line 3: alter table events: drop column old
        This deletes data for good.
        An earlier run did not see how this ended, so that is looked up first.
      Undo: not possible for everything it does

@@ -8,7 +8,7 @@ mod ledger;
 mod program;
 mod relay;
 
-pub use ledger::{documented_rights, rights};
+pub use ledger::rights;
 pub use program::{Done, ask_to_stop, end, ended, wait_until_it_says};
 pub use relay::{Relay, SLOW};
 

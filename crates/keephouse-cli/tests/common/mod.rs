@@ -440,7 +440,7 @@ pub fn planned(id: &str, undo: migrate::Undo) -> migrate::PlannedMigration {
     let step = migrate::PlannedStep {
         step: 1,
         line: 3,
-        title: "ALTER TABLE events ADD COLUMN sku String".into(),
+        title: "alter table events: add column sku".into(),
         fingerprint: "a1".into(),
         route: Some(migrate::Route::Once),
         rewrites: migrate::Rewrites::Nothing,

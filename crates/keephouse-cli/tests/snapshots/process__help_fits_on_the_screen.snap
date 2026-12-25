@@ -36,7 +36,7 @@ Global options:
 Exit codes:
   0   done
   1   failed, or something could not be checked
-  2   kh doctor found problems
+  2   doctor, backup verify or migrate check found problems
   65  refused before changing anything
   69  another run holds the lock
   75  stopped part way; run the same command again to continue

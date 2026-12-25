@@ -13,7 +13,7 @@ const EXIT_CODES: &str = "\
 Exit codes:
   0   done
   1   failed, or something could not be checked
-  2   kh doctor found problems
+  2   doctor, backup verify or migrate check found problems
   65  refused before changing anything
   69  another run holds the lock
   75  stopped part way; run the same command again to continue
@@ -553,6 +553,10 @@ pub enum LocalCommand {
     #[command(after_help = "\
 What you do not say stays as it is. A new cluster gets 1 shard with 2 replicas, 1 Keeper member and
 ClickHouse 26.8.74.6. kh never takes the only Keeper member down. To try that, ask for 3.
+
+A node is a ClickHouse server or a Keeper member here, never both. Backups need an S3 server that
+the containers can reach, and its key in the environment of ClickHouse. `docker volume prune --all`
+makes kh lose track of the disks.
 
 Example:
   kh local up --shards 2 --version 26.3")]

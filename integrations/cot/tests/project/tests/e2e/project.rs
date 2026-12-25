@@ -202,11 +202,6 @@ impl Project {
         self.clickhouse.sql(&self.database, sql)
     }
 
-    /// The rights that the README has below this title.
-    pub fn rights(&self, title: &str, user: &str) -> Vec<String> {
-        test_docker::rights(include_str!("../../../../README.md"), title, &self.database, user)
-    }
-
     pub fn tables(&self) -> String {
         self.clickhouse.tables(&self.database)
     }

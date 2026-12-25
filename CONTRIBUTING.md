@@ -29,16 +29,39 @@ there:
 sudo sysctl fs.inotify.max_user_instances=4096
 ```
 
-The commands above do not reach the adapters for Cot and rustango, which are projects of their own, nor the Python code for
-Django. The READMEs in `integrations/` say how to test them. For Cot, for example:
+### The packages for Cot, rustango and Django
+
+`integrations/cot` and `integrations/rustango` are Cargo workspaces of their own, so the commands above do not reach them.
+The tests that need Docker start up to five servers:
 
 ```sh
-cd integrations/cot
-cargo test --workspace --all-features
-cargo test --workspace --all-features -- --ignored    # starts ClickHouse and PostgreSQL containers
+cargo test --workspace --all-features                                          # in cot
+cargo test --workspace --all-features -- --ignored                             # with Docker
+
+cargo test --workspace --features tenancy                                      # in rustango
+cargo test -p test-project --features tenancy -- --ignored                     # with Docker
+cargo test -p test-project --features half-tenancy our_feature -- --ignored    # with Docker
 ```
 
-Before you push, run what CI runs:
+- `KH_CLICKHOUSE=26.3.84.3` chooses another version of ClickHouse than 26.8.
+- Cot: `email_address` stays at 0.2.9 in `Cargo.lock`, because Cot 0.8.0 does not compile with 0.2.10.
+- rustango: format with `cargo fmt -p rustango-keephouse -p shop -p test-project`. `--all` would also format the crates
+  that it uses.
+
+The engine of the Django package is a small Rust program, and the rest is Python. In `integrations/django`:
+
+```sh
+cargo build -p django-keephouse -p judge
+pip install django clickhouse-connect[async] pytest pytest-django pytest-xdist psycopg[binary,pool] PyMySQL cryptography tblib
+python -m pytest tests -m "not docker"    # without the -m it needs Docker
+```
+
+`KEEPHOUSE_TEST_INSTALLED=1` tests the installed package instead of this folder. `tests/golden` holds the statements of
+format 1. Never change them: projects have run them.
+
+### Before you push
+
+Run what CI runs:
 
 ```sh
 cargo fmt --all --check

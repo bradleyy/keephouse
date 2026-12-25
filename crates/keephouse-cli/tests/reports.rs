@@ -468,7 +468,7 @@ fn saved(name: &str, base: Option<&str>, notes: &[&str]) -> backup::Backup {
 
 #[tokio::test]
 async fn backups_are_listed_and_what_cannot_be_read_is_a_failure() {
-    let full = saved("20261223T020000Z-full", None, &["The table app.log has no backup, because it is in memory"]);
+    let full = saved("20261223T020000Z-full", None, &["rows that only s1r2 has are not in the backup: app.log"]);
     let later = saved("20261224T020000Z-incremental", Some("20261223T020000Z-full"), &[]);
     let catalogue = backup::Catalogue { backups: vec![full.clone(), later], unreadable: vec![] };
     let backend = FakeBackend { catalogue: Some(catalogue.clone()), ..FakeBackend::default() };
@@ -520,7 +520,7 @@ async fn a_check_of_a_backup_says_what_is_broken() {
 
 // Migrations
 
-/// Every kind of thing that a plan can say.
+/// Every kind of thing that a plan can say, in the words of the engine: docs/migrations.md shows some of it.
 fn plan() -> migrate::Plan {
     let with = |id: &str, undo, change: &dyn Fn(&mut migrate::PlannedStep)| {
         let mut migration = planned(id, undo);
@@ -528,14 +528,14 @@ fn plan() -> migrate::Plan {
         migration
     };
     let copy = with("0003_retype", Undo::ByHand, &|step| {
-        step.title = "ALTER TABLE events MODIFY COLUMN sku LowCardinality(String)".into();
+        step.title = "alter table page_views: modify column path".into();
         step.rewrites = Rewrites::Columns;
         let (rows, bytes) = (Some(2_000_000), Some(1_610_612_736));
         step.cost = Some(Cost { rows, bytes, needs_free: bytes, free: Some(1 << 40) });
-        step.notes = vec!["Queries go on meanwhile.".into()];
+        step.notes = vec!["Reads and writes go on meanwhile. Later changes of this table wait until it is done".into()];
     });
     let mut drop = with("0004_drop", Undo::Never, &|step| {
-        step.title = "ALTER TABLE events DROP COLUMN old".into();
+        step.title = "alter table events: drop column old".into();
         (step.destroys, step.unsettled) = (true, true);
     });
     drop.resumes = true;
@@ -621,14 +621,24 @@ async fn before_the_question_the_operator_sees_what_a_migration_does() {
 }
 
 fn gaps() -> migrate::Comparison {
-    let create = "CREATE TABLE shop.events\n(\n    `id` UInt64\n)\nENGINE = MergeTree\nORDER BY id";
+    let create =
+        "CREATE TABLE shop.events (`id` UInt64) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 8192";
     let repair = Remedy::Repair { statements: vec![create.into()], destroys: false };
-    let wipe = Remedy::Repair { statements: vec!["DROP TABLE shop.old".into()], destroys: true };
-    let person = Remedy::Person { advice: "Copy the rows from ch-1-1:9000".into() };
+    let wipe = Remedy::Repair { statements: vec!["DROP TABLE `shop`.`old` SYNC".into()], destroys: true };
+    let advice = "keephouse never runs a step that changes rows a second time. If this host needs the rows, copy them";
+    let person = Remedy::Person { advice: advice.into() };
+    let left = "shop.old is still on ch-1-2:9000, and a migration dropped it: \
+                the host was away and missed this: 0004_drop, step 1";
+    let empty = "shop.facts does not replicate. It is empty on ch-2-1:9000 and has 1200 rows on ch-1-1:9000: \
+                 the host joined after the migrations had run";
     let mut comparison = comparison(vec![
-        gap("ch-1-2:9000", "The host joined after the migrations had run and has no table events", repair),
-        gap("ch-1-2:9000", "The table old is left over", wipe),
-        gap("ch-2-1:9000", "The table facts lacks rows", person),
+        gap(
+            "ch-1-2:9000",
+            "shop.events is missing on ch-1-2:9000: the host joined after the migrations had run",
+            repair,
+        ),
+        gap("ch-1-2:9000", left, wipe),
+        gap("ch-2-1:9000", empty, person),
     ]);
     let (host, reason) = ("ch-2-2:9000".into(), "connection refused".into());
     comparison.outstanding = vec![migrate::Outstanding { host, reason, since: None, busy: false }];
@@ -653,7 +663,7 @@ async fn a_repair_shows_what_differs_and_what_it_runs() {
         common::Does::Works,
     );
     let ran = Kh::new(&backend).run("migrate repair --yes --confirm shop").await;
-    assert!(ran.out.contains("Runs: DROP TABLE shop.old\n    This deletes data for good."), "{}", ran.out);
+    assert!(ran.out.contains("Runs: DROP TABLE `shop`.`old` SYNC\n    This deletes data for good."), "{}", ran.out);
     insta::assert_snapshot!(ran.out.split_once("Running 1 step.").unwrap().1, @r"
 
     [1/1] bring ch-1-2:9000 up to date
@@ -662,8 +672,8 @@ async fn a_repair_shows_what_differs_and_what_it_runs() {
     All steps are done.
 
     ch-2-1:9000
-      - The table facts lacks rows
-        Left to you: Copy the rows from ch-1-1:9000
+      - shop.facts does not replicate. It is empty on ch-2-1:9000 and has 1200 rows on ch-1-1:9000: the host joined after the migrations had run
+        Left to you: keephouse never runs a step that changes rows a second time. If this host needs the rows, copy them
 
     Not known to be up to date:
       - ch-2-2:9000: connection refused
@@ -686,9 +696,9 @@ async fn a_repair_that_leaves_a_host_behind_is_no_success() {
     let away = migrate::Comparison { gaps: vec![], ..all };
     for (what, shown, now, code, words) in [
         ("all is well", &repairs, &level, ExitCode::Ok, "Every host has what the migrations gave it."),
-        ("a new gap", &level, &repairs, ExitCode::Failure, "The table old is left over"),
-        ("a gap for a person", &person, &person, ExitCode::Failure, "Left to you: Copy the rows from ch-1-1:9000"),
-        ("a table that no migration made", &remark, &remark, ExitCode::Ok, "The table facts lacks rows"),
+        ("a new gap", &level, &repairs, ExitCode::Failure, "shop.old is still on ch-1-2:9000"),
+        ("a gap for a person", &person, &person, ExitCode::Failure, "Left to you: keephouse never runs a step"),
+        ("a table that no migration made", &remark, &remark, ExitCode::Ok, "shop.facts does not replicate."),
         ("a host that went away", &repairs, &away, ExitCode::Failure, "  - ch-2-2:9000: connection refused"),
         ("a host that came back", &away, &level, ExitCode::Ok, "Every host has what the migrations gave it."),
     ] {

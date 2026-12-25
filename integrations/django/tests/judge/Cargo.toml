@@ -7,7 +7,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-keephouse-core.workspace = true
 keephouse-migrate.workspace = true
 keephouse-server.workspace = true
 serde.workspace = true
