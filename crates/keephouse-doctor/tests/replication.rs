@@ -1672,11 +1672,13 @@ async fn upgrade_and_clocks() {
     lab.expect(300, "a clock that is 90 s fast and another time zone", &wrong).await;
 }
 
+#[cfg(target_arch = "aarch64")]
 const BUILD_SKEW: &str = "gcc -O1 -fno-stack-protector -shared -fPIC -x c -o /skew.so - && base64 /skew.so";
 
 /// Shifts the clock of a process. The kernel cannot do that for a container, and ClickHouse reads the time
 /// without the C library, so this replaces the functions that the kernel maps into the process. It writes them the way a
 /// debugger does, because newer kernels do not let a process make that memory writable.
+#[cfg(target_arch = "aarch64")]
 const SKEW: &str = r#"
 #define _GNU_SOURCE
 #include <elf.h>
