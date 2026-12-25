@@ -103,7 +103,7 @@ impl Lab {
         let lab = Self { _cleanup: Cleanup::of(&id), id, version };
         let mut args = vec!["create", "--name", &lab.id, "--memory=1500m", "--cpus=2"];
         args.extend(own_cgroups().await);
-        args.extend(["--tmpfs=/run", "--tmpfs=/run/lock", "--cap-add=SYS_PTRACE"]);
+        args.extend(["--ulimit=nofile=1048576:1048576", "--tmpfs=/run", "--tmpfs=/run/lock", "--cap-add=SYS_PTRACE"]);
         args.extend(options.data.unwrap_or(&["--tmpfs=/var/lib/clickhouse:size=1g"]));
         args.extend(options.docker);
         args.push(&image);

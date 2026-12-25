@@ -10,8 +10,6 @@ SCRIPT=/usr/local/lib/keephouse/data-volume
 MOUNT=/var/lib/clickhouse STATE=/var/lib/keephouse REPORT=/run/keephouse/data-volume
 EBS='Amazon Elastic Block Store' LOCAL='Amazon EC2 NVMe Instance Storage'
 ME=i-0123456789abcdef0
-# Their versions of blkid differ: on Ubuntu it finds nothing in this case, and wipefs has to.
-if grep -q '^ID=ubuntu' /etc/os-release; then CONFLICT='wipefs found'; else CONFLICT='signatures conflict'; fi
 passed=0 failed=0 skip=no
 
 case_() { # name kind [disk id] [local disks]
@@ -175,7 +173,7 @@ case_ 'partitions' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; echo '/dis
 case_ 'swap' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; mkswap /disks/nvme1n1 >/dev/null 2>&1; refuses 12 'swap'
 case_ 'LUKS' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; printf 'LUKS\xba\xbe\x00\x01' | dd of=/disks/nvme1n1 conv=notrunc status=none; refuses 12
 case_ 'LVM' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; printf 'LABELONE' | dd of=/disks/nvme1n1 bs=512 seek=1 conv=notrunc status=none; refuses 12
-case_ 'two filesystems at once' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; mkfs.xfs -q /disks/nvme1n1; printf '\x53\xef' | dd of=/disks/nvme1n1 bs=1 seek=1080 conv=notrunc status=none; refuses 12 "$CONFLICT"
+case_ 'two filesystems at once' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; mkfs.ext4 -q /disks/nvme1n1; truncate -s 20G /tmp/xfs; mkfs.xfs -q /tmp/xfs; dd if=/tmp/xfs of=/disks/nvme1n1 bs=512 count=1 conv=notrunc status=none; rm /tmp/xfs; refuses 12 'will not be formatted'
 case_ 'one byte of data near the start' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; write_at nvme1n1 3 x; refuses 12 'without a known signature'
 case_ 'one byte of data near the end' new; disk nvme1n1 "$EBS" vol0new; permit vol-0new; write_at nvme1n1 20474 x; refuses 12 'without a known signature'
 case_ 'ext4, start wiped, 500 GB' new; disk nvme1n1 "$EBS" vol0new 500G; permit vol-0new; mkfs.ext4 -q /disks/nvme1n1; dd if=/dev/zero of=/disks/nvme1n1 bs=1M count=16 conv=notrunc status=none; refuses 12 'without a known signature'
