@@ -1,4 +1,4 @@
-//! What every check of a node uses: asking its server, running a script on it, and wording a finding.
+//! What every check of a node uses: asking its server, and running a script on it.
 
 use std::sync::Arc;
 use std::time::Duration;

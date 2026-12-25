@@ -711,8 +711,8 @@ async fn quick_faults(image: &str) {
     expect(&elsewhere, 300, "a wrong host on a tag", &["unknown cluster/tags: s2r2"]).await;
 
     // This user is told of every table, but not how it is defined.
-    let half_blind = "CREATE USER weak ON CLUSTER main; GRANT ON CLUSTER main SHOW TABLES, REMOTE ON *.* TO weak;
-        GRANT ON CLUSTER main SELECT ON system.* TO weak; GRANT ON CLUSTER main CREATE TEMPORARY TABLE ON *.* TO weak";
+    let half_blind =
+        "CREATE USER weak ON CLUSTER main; GRANT ON CLUSTER main SHOW TABLES ON *.*, SELECT ON system.* TO weak";
     lab.sql("s1r1", half_blind).await;
     let unseen = NODES.iter().flat_map(|(name, ..)| NEEDS_TABLES.map(|check| format!("unknown {check}: {name}")));
     let unseen: Vec<_> = unseen.collect();

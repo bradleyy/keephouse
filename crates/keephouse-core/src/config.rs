@@ -265,7 +265,7 @@ mod tests {
             provider = "aws"
             clickhouse_cluster = "m"
             max_backup_age_hours = 26
-            silence = [{ check = "node/memory-limit", subject = "ch-1a", reason = "the upgrade is planned" }]
+            silence = [{ check = "node/memory-limit", subject = "ch-1a", reason = "a bigger machine is ordered" }]
             [clusters.a.new_nodes]
             interserver_password = "/prod/interserver"
             cluster_secret = "/prod/cluster"
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(critical.clusters["a"].silence[0].severity, Severity::Critical);
         let error = Config::parse(&with("hunter2"), "kh.toml").unwrap_err().to_string();
         assert!(error.contains("`critical`") && !error.contains("hunter2"), "{error}");
-        let error = Config::parse(&text.replace("the upgrade is planned", " "), "kh.toml").unwrap_err();
+        let error = Config::parse(&text.replace("a bigger machine is ordered", " "), "kh.toml").unwrap_err();
         assert!(error.to_string().contains("reason"), "{error}");
     }
 

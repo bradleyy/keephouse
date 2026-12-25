@@ -60,7 +60,7 @@ pub async fn server(sql: &dyn Sql, node: &Node) -> Result<Server> {
 
 /// The system tables that somebody decides from. Every supported server has them, unlike those that come with a configured
 /// Keeper or with the first row in them.
-const TELLING: [&str; 43] = [
+const TELLING: [&str; 42] = [
     "replicas",
     "tables",
     "columns",
@@ -84,7 +84,6 @@ const TELLING: [&str; 43] = [
     "distributed_ddl_queue",
     "errors",
     "functions",
-    "kafka_consumers",
     "macros",
     "merge_tree_settings",
     "named_collections",

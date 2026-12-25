@@ -607,7 +607,7 @@ async fn a_row_policy_on_any_system_table_that_a_check_reads_is_a_gap() {
     let first = ["schema/drift", "access/drift"];
     let every = [
         ["parts", "tables", "columns", "databases", "detached_parts", "replicas", "replication_queue", "mutations"],
-        ["merges", "disks", "storage_policies", "dictionaries", "kafka_consumers", "macros", "functions", "errors"],
+        ["merges", "disks", "storage_policies", "dictionaries", "processes", "macros", "functions", "errors"],
         [
             "merge_tree_settings",
             "replicated_merge_tree_settings",
