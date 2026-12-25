@@ -6,9 +6,6 @@ use crate::journal::{Call, Kind};
 pub enum Fault {
     /// The call fails and changes nothing, but the error does not say so.
     Fails(String),
-    /// The call never leaves, and the caller is told: [`Error::NotSent`](keephouse_core::Error::NotSent). Only for
-    /// scripts, files and SQL.
-    NotSent(String),
     /// The script runs nothing and exits with this status and error text. Only for [`Kind::Run`].
     Exits(i32, String),
     /// The call changes nothing and never answers. A call with its own timeout then times out.

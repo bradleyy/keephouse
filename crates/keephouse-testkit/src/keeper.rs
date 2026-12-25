@@ -1,14 +1,12 @@
-//! The simulated Keeper ensemble, with the traps that experiments on real ones showed.
+//! The simulated Keeper ensemble, with the traps that real ones have shown. `tests/keeper.rs` has the record.
 //!
 //! - A removal that destroys the quorum is accepted. After that every client call hangs.
-//! - An add is accepted and then forgotten when the joiner does not listen yet.
 //! - A removed member goes on saying that it follows, and hangs its clients.
 //! - Without a leader a member says no more than that it waits. The leader of two members is the
 //!   exception: it never gives up, so it goes on saying that it leads, or that it is alone.
-//! - The member needs a moment to notice. Until then its clients hang, and get their answer if a leader is back in
-//!   time. After that it turns new ones away at once.
-//! - One that is started and hears from no leader keeps its client port closed for three minutes. After that it
-//!   answers, and says that it waits.
+//! - A member needs a moment to notice that its leader is gone. Until then its clients hang, after that it turns
+//!   new ones away at once.
+//! - One that is started and hears from no leader keeps its client port closed for three minutes.
 //! - A joiner calls itself a follower long before it has the data.
 //! - A key that is deleted and created again starts at version 0 again.
 
@@ -49,9 +47,6 @@ pub struct Keeper {
     pub(crate) sessions: BTreeMap<ReplicaKey, Instant>,
     /// Index of the last committed log entry.
     pub committed: u64,
-    /// A majority came together in which nobody had the newest entries, so acknowledged writes are
-    /// gone. This is what replacing members carelessly leads to; it never goes back to `false`.
-    pub lost_writes: bool,
     pub(crate) leader: Option<u32>,
     /// Since when nobody leads.
     leaderless: Option<Instant>,
@@ -74,8 +69,6 @@ enum Change {
 pub struct KeeperNode {
     /// `server_id` in its own configuration.
     pub id: u32,
-    /// `enable_reconfiguration` in its own configuration.
-    pub reconfiguration: bool,
     /// The ids in `raft_configuration` in its own configuration. A new machine starts with the members of that moment
     /// and itself.
     pub lists: BTreeSet<u32>,
@@ -91,7 +84,7 @@ pub struct KeeperNode {
 impl KeeperNode {
     pub(crate) fn new(id: u32, ensemble: &Keeper, now: Instant) -> Self {
         let lists = ensemble.members.keys().copied().chain([id]).collect();
-        Self { id, reconfiguration: true, lists, committed: 0, joined: false, opens_at: None, catches_up_at: now }
+        Self { id, lists, committed: 0, joined: false, opens_at: None, catches_up_at: now }
     }
 }
 
@@ -141,8 +134,7 @@ impl State {
     }
 
     /// Keeper voters that are up now.
-    #[must_use]
-    pub fn keeper_up(&self) -> Vec<u32> {
+    pub(crate) fn keeper_up(&self) -> Vec<u32> {
         self.keeper.voters().filter(|m| self.machine_of(m).is_some()).map(|m| m.id).collect()
     }
 
@@ -217,14 +209,7 @@ impl State {
         if let Change::Add(member) = change
             && let Some(machine) = self.machine_of(member).map(|m| m.id.clone())
         {
-            let machine = self.machine_mut(machine.as_str());
-            let aborts = aborts_when_added_again(machine.keeper_version());
-            if let Some(joiner) = machine.keeper.as_mut() {
-                joiner.catches_up_at = catches_up_at;
-                if aborts && joiner.joined {
-                    machine.services.insert(KEEPER_UNIT.to_owned(), false);
-                }
-            }
+            self.machine_mut(machine.as_str()).keeper.iter_mut().for_each(|k| k.catches_up_at = catches_up_at);
         }
         // The leader keeps the entry that it just committed, also when it is about to step down.
         let committed = self.keeper.committed;
@@ -251,7 +236,7 @@ impl State {
         self.keeper.leader = best;
         let newest = best.map_or(0, |id| self.log_of(id));
         if newest < self.keeper.committed {
-            self.keeper.lost_writes = true;
+            // Nobody in this majority has the newest entries, so they are gone.
             self.keeper.committed = newest;
             if newest == 0 {
                 self.keeper.keys.clear();
@@ -326,9 +311,6 @@ fn check_joiner(state: &State, via: &Node, member: &Member, joiner: &Node) -> Re
     if keeper.committed > 0 {
         return unfit("it was in an ensemble before and would keep the data of that one");
     }
-    if !keeper.reconfiguration {
-        return unfit("enable_reconfiguration is not true there");
-    }
     if keeper.id != *id {
         return unfit(&format!("its server_id is {}, and its tag says {id}", keeper.id));
     }
@@ -391,18 +373,9 @@ fn role(state: &State, node: &Node, keeper: &KeeperNode, version: &str) -> Membe
 }
 
 /// The member that was just removed goes on answering the leader. This version takes it for a
-/// follower, so it calls a stuck leader `leader`. 26.3, 26.8, 26.10 and 26.11 do not: see
-/// `tests/keeper.rs`.
+/// follower, so it calls a stuck leader `leader`. 26.3, 26.8, 26.10 and 26.11 do not.
 fn counts_a_removed_follower(version: &str) -> bool {
     version.starts_with("26.12.")
-}
-
-/// Whether a process that was a member before, and has not been started again since, aborts when it is
-/// added again, however long after its removal: "Trying to commit a ZXID 1 while the next ZXID to
-/// commit is 5". It works once it is started again. systemd may do that by itself, the simulator does
-/// not. 26.8, 26.10, 26.11 and 26.12 have no such trouble.
-fn aborts_when_added_again(version: &str) -> bool {
-    version.starts_with("26.3.")
 }
 
 impl SimCluster {
@@ -442,9 +415,6 @@ impl SimCluster {
         check: impl Fn(&State) -> Result<()>,
     ) -> Result<()> {
         self.keeper_call(kind, via, text, |state, now| {
-            if process(state, via).is_ok_and(|k| !k.reconfiguration) {
-                return Err(failed(via, "Coordination error: Unimplemented"));
-            }
             let members = state.keeper.projected();
             let sound = match &change {
                 Change::Add(new) => !members.values().any(|m| m.id == new.id || m.host == new.host),
@@ -454,12 +424,6 @@ impl SimCluster {
                 return Err(failed(via, "Coordination error: Bad arguments"));
             }
             check(state)?;
-            if let Change::Add(new) = &change
-                && state.machine_of(new).is_none()
-            {
-                // Nobody listens there. Keeper says OK, tries once and forgets it.
-                return Ok(());
-            }
             let after = state.keeper.pending.last().map_or(now, |(at, _)| now.max(*at));
             let at = after + state.timing.keeper_change;
             state.keeper.pending.push((at, change.clone()));
@@ -498,7 +462,7 @@ impl KeeperApi for SimCluster {
                 role,
                 last_committed,
                 version,
-                reconfiguration_enabled: Some(keeper.reconfiguration),
+                reconfiguration_enabled: Some(true),
             })
             .into()
         })
@@ -508,10 +472,8 @@ impl KeeperApi for SimCluster {
     async fn request_add(&self, via: &Node, member: &Member, joiner: &Node) -> Result<()> {
         let kind = if member.votes { "participant" } else { "learner" };
         let text = format!("server.{}={}:{};{kind}", member.id, member.host, member.raft_port);
-        self.reconfigure(Kind::KeeperAdd, via, text, Change::Add(member.clone()), |state| {
-            if state.checks_joiners { check_joiner(state, via, member, joiner) } else { Ok(()) }
-        })
-        .await
+        let check = |state: &State| check_joiner(state, via, member, joiner);
+        self.reconfigure(Kind::KeeperAdd, via, text, Change::Add(member.clone()), check).await
     }
 
     async fn request_remove(&self, via: &Node, id: u32) -> Result<()> {

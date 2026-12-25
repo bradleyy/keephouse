@@ -207,15 +207,6 @@ impl Journal {
         self.0.iter().any(|call| call.done_at.is_some_and(|calls| calls <= at) && fits(call))
     }
 
-    /// # Panics
-    /// When any call was destructive, whether it succeeded or not.
-    #[track_caller]
-    pub fn assert_nothing_destructive(&self) {
-        if let Some(call) = self.0.iter().find(|call| call.is_destructive()) {
-            panic!("destructive call: {call}\n{self}");
-        }
-    }
-
     /// Code under test may turn an error into "could not check", which would hide that the test
     /// forgot a responder. This finds those.
     ///
