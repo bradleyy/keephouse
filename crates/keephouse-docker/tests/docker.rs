@@ -669,8 +669,16 @@ async fn a_name_moves_to_another_node() {
                 }
             }
             // Both are whole again: way out, port on this computer, and Keeper.
-            for node in cluster.status().await.unwrap() {
-                assert_eq!(node.health, Health::Healthy, "{node:#?}");
+            let start = Instant::now();
+            for id in [&keeper.id, &old.id, &new.id] {
+                let look = async || cluster.status().await.unwrap().into_iter().find(|n| n.node.id == *id).unwrap();
+                let mut node = look().await;
+                // The new server may still be starting.
+                while node.health != Health::Healthy {
+                    assert!(start.elapsed() < MINUTE, "{node:#?}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    node = look().await;
+                }
                 sh(&node.node, "ip route get 1.1.1.1").await;
             }
             // Nor does it matter whether the node runs.

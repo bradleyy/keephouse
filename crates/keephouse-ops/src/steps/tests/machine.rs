@@ -188,6 +188,16 @@ async fn nobody_asks_for_a_name_that_is_not_set_yet() {
     run(&sim, vec![Box::new(MoveName::new("s1r9.sim", to))]).await.unwrap();
 }
 
+/// In Docker a machine has no address when a run was killed that had just taken it out of its network to give it the name.
+#[tokio::test(start_paused = true)]
+async fn a_name_moves_to_a_machine_that_has_no_address_at_the_moment() {
+    let sim = cluster();
+    let to = Target::of(&sim.node("s1r2"));
+    sim.with(|state| state.machine_mut("s1r2").address.clear());
+    run(&sim, vec![Box::new(MoveName::new("s1r1.sim", to))]).await.unwrap();
+    assert!(sim.node("s1r2").address.is_some());
+}
+
 /// ClickHouse remembers addresses, and would go on talking to the old machine.
 #[tokio::test(start_paused = true)]
 async fn every_server_forgets_the_old_address_of_a_name() {

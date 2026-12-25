@@ -533,6 +533,10 @@ impl Cloud for SimCluster {
                 return Ok(NameUpdate::NotManaged).into();
             }
             state.names.insert(host.to_owned(), id.clone());
+            let machine = state.machine_mut(id.as_str());
+            if machine.address.is_empty() {
+                machine.address = "10.0.1.1".into();
+            }
             Ok(NameUpdate::Updated).into()
         })
         .await

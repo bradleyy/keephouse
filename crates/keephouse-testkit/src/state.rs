@@ -71,6 +71,7 @@ pub struct Machine {
     /// truth on the node itself is in [`ClickHouse::macros`] and [`KeeperNode::id`], so they can disagree.
     pub tags: BTreeMap<String, String>,
     /// Address of this very machine.
+    /// Empty while it has none, as in Docker until `point_name` puts it back into its network.
     pub address: String,
     pub zone: String,
     pub image: String,
@@ -869,7 +870,7 @@ impl Machine {
             replica,
             keeper_id,
             host,
-            address: self.is_live().then(|| self.address.clone()),
+            address: Some(self.address.clone()).filter(|address| self.is_live() && !address.is_empty()),
             phase,
             operation,
             data_disks: (!self.disks_unknown).then(|| self.disks.iter().map(Disk::seen).collect()),
