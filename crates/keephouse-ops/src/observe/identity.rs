@@ -26,12 +26,10 @@ pub enum Identity {
 }
 
 /// Every id the machine has for itself, one per line, then its host name. The asset tag is the
-/// instance id on Nitro machines. A container finds its id in the paths that Docker mounts into it.
-const OWN_ID: &str = r#"own=$(cat /sys/devices/virtual/dmi/id/board_asset_tag 2>/dev/null)
-case $own in
-  i-*) ;;
-  *) own=$(grep -oE '/containers/[0-9a-f]{64}/' /proc/self/mountinfo | cut -d/ -f3 | sort -u) ;;
-esac
+/// instance id on Nitro machines. A container finds its id in the paths that Docker mounts into it, and also sees the
+/// asset tag of the machine below it.
+const OWN_ID: &str = r#"own=$(grep -s '^i-' /sys/devices/virtual/dmi/id/board_asset_tag || true
+  grep -oE '/containers/[0-9a-f]{64}/' /proc/self/mountinfo | cut -d/ -f3 | sort -u)
 if [ -z "$own" ]; then
   token=$(curl -sf -m 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token) &&
     own=$(curl -sf -m 3 -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
