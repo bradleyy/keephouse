@@ -16,7 +16,7 @@ fn rows(columns: &[&str], rows: Vec<Vec<Value>>) -> Rows {
 }
 
 /// One server that keeps the ledger as ClickHouse does: a second insert with the same token is dropped. It refuses to make
-/// the table `refused`, and no other statement reaches it.
+/// the table `refused`, and no other statement reaches it. Only its database `shop` has a table.
 pub(crate) struct Server {
     /// With the time, in milliseconds since 1970.
     pub rows: std::sync::Mutex<Vec<(i64, Value)>>,
@@ -58,6 +58,9 @@ impl Sql for Server {
         let entry = |row: &Value, value: String| vec![json!("entry"), row["run"].clone(), json!(value)];
         if sql.contains("'table', engine") {
             out.push(vec![json!("table"), json!("MergeTree"), json!("")]);
+        } else if sql.contains("'tables'") {
+            let is_there = u8::from(query.params["database"] == "shop");
+            out.push(vec![json!("tables"), json!(""), json!(is_there.to_string())]);
         } else if sql.contains("'last'") {
             for (at, row) in all.iter().filter(|(_, row)| row["event"] != "beat") {
                 out.push(entry(row, json!([row["seq"], row["epoch"], at, row["detail"]]).to_string()));

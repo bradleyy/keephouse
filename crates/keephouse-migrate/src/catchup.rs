@@ -34,7 +34,6 @@ pub mod report;
 use std::collections::BTreeSet;
 
 use futures_util::future::join_all;
-use keephouse_core::sql::literal;
 use keephouse_core::{Error, Refusal, Result};
 use tokio::time::Instant;
 
@@ -185,7 +184,7 @@ impl Engine {
     /// When no server can read the ledger.
     pub async fn emptied(&self, set: &Set, name: impl Fn(&str) -> &str) -> Result<Option<Refusal>> {
         let database = &self.cluster.database;
-        let look = cluster::Look::default().param("database", literal(database)).select(
+        let look = cluster::Look::default().param("database", database).select(
             "SELECT 'tables', '', toJSONString(toUInt32(count())) FROM system.tables WHERE database = {database:String}",
         );
         // What is wrong with a host that does not answer is said elsewhere.
@@ -213,9 +212,10 @@ impl Engine {
             }
         }
         let many = if names.len() == 1 { "1 migration is".into() } else { format!("{} migrations are", names.len()) };
+        let place = if sights.iter().all(Result::is_ok) { "" } else { " on any host that answers" };
         let reason = format!(
-            "{many} applied to the database `{database}`, and it has no table: it was deleted and created again, or its \
-             tables were"
+            "{many} applied to the database `{database}`, and it has no table{place}: it was deleted and created again, \
+             or its tables were"
         );
         let commands: Vec<String> = names.iter().map(|id| format!("`kh migrate settle {id} --not-run`")).collect();
         let fix = format!("If `{database}` is the right one, say so with {}", commands.join(", "));
@@ -258,10 +258,15 @@ fn outstanding(now: &Comparison, before: &[Waiting], at: jiff::Timestamp) -> Vec
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use jiff::Timestamp;
 
+    use super::book::tests::{applied, done, id, intent};
     use super::report::{Cause, Gap, What};
     use super::*;
+    use crate::action::{Action, Name, Thing};
+    use crate::ledger::tests::server;
 
     #[test]
     fn who_is_outstanding_and_since_when() {
@@ -292,5 +297,26 @@ mod tests {
         let all = outstanding(&comparison, &before, now);
         let all: Vec<(&str, Timestamp)> = all.iter().map(|w| (w.host.as_str(), w.since)).collect();
         assert_eq!(all, [("still", long_ago), ("new", now), ("left", now)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_database_without_tables_is_emptied() {
+        for (database, is_emptied) in [("shop", false), ("other", true)] {
+            let (server, cluster) = server().await;
+            let name = Name { database: Some(database.into()), name: "a".into() };
+            let create = Action::Create { thing: Thing::Table, name, engine: None, if_absent: false };
+            let records = [intent(id("0001", 1), create, vec![]), done(id("0001", 1), &[]), applied("0001")];
+            for (seq, record) in (1..).zip(&records) {
+                let detail = serde_json::to_string(record).unwrap();
+                let row = serde_json::json!({ "seq": seq, "epoch": 1, "run": "r", "event": "x", "detail": detail });
+                server.rows.lock().unwrap().push((seq, row));
+            }
+            let mut cluster = Arc::into_inner(cluster).unwrap();
+            cluster.database = database.into();
+            let listener = Arc::new(|_: &_| ());
+            let engine = Engine { cluster: cluster.into(), options: Options::default(), listener };
+            let found = engine.emptied(&Set::default(), |id| id).await.unwrap();
+            assert_eq!(found.map(|refusal| refusal.rule), is_emptied.then(|| "database-emptied".into()));
+        }
     }
 }

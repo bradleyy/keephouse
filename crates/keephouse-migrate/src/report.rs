@@ -370,6 +370,11 @@ mod tests {
             (Error::Refused(refusals()), "no-down", "a; b"),
             (Error::Halted { next: "s/1#2".into(), refusals: refusals() }, "no-down", "s/1#2: a; b"),
             (Error::Locked("x".into()), "locked", "another keephouse run holds the lock: x"),
+            (
+                Error::Stopped { next: "s/1".into() },
+                "stopped",
+                "stopped before `s/1`; run the same command again to continue",
+            ),
             (Error::Config("no urls".into()), "configuration", "no urls"),
             (Error::NotFound("a server to ask".into()), "no-connection", "a server to ask not found"),
             (Error::NotFound("the migration s/9".into()), "error", "the migration s/9 not found"),
