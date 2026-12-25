@@ -10,8 +10,8 @@ Database: shop, on ch-1-1:9000, ch-1-2:9000
      Undo: kh migrate down 0002_add_sku
   2. 0003_retype
      - line 3: ALTER TABLE events MODIFY COLUMN sku LowCardinality(String)
-       Writes columns again: 2000000 rows, 1.5 GiB, about 90 s, needs 1.5 GiB
-       free and has 1.0 TiB.
+       Writes columns again: 2000000 rows, 1.5 GiB, needs 1.5 GiB free and has
+       1.0 TiB.
        Queries go on meanwhile.
      Undo: only by hand, because the file has no `-- down` part
   3. 0004_drop, from where it stopped

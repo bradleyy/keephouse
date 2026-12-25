@@ -331,8 +331,7 @@ defined without it.
 #### For repair and a full check
 
 `kh migrate repair` must not take what is hidden from it for missing, so it needs to see everything. Without these rights it
-refuses and names what it lacks. `kh migrate check` then still compares what it can see, and names the hosts that it could
-not look at.
+refuses and names what it lacks. `kh migrate check` then says that it did not compare the hosts.
 
 ```sql
 GRANT SHOW DATABASES, SHOW TABLES, SHOW DICTIONARIES, SHOW COLUMNS ON *.* TO migrator;
