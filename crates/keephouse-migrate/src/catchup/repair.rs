@@ -16,11 +16,9 @@ use super::host::{View, tuples};
 use super::report::{Comparison, Done, Gap, Outcome, Outstanding, Remedy};
 use super::{CatchUp, Look, Scope, outstanding};
 use crate::action::Action;
-use crate::engine::Engine;
 use crate::facts::server_problem;
 use crate::files::{Direction, Set};
 use crate::ledger::{Ledger, Record, Session};
-use crate::report::Event;
 
 /// Creating a replicated table waits for Keeper.
 const STATEMENT: Duration = Duration::from_secs(600);
@@ -53,14 +51,6 @@ impl From<String> for Failure {
     }
 }
 
-/// The lock, without a look at that of the node operations.
-async fn lock_beside_nodes(engine: &Engine) -> Result<Session> {
-    let options = &engine.options;
-    let waiting = |holder: &str| (engine.listener)(&Event::WaitingForLock { holder: holder.to_owned() });
-    let (cluster, patience, place) = (engine.cluster.clone(), options.wait_for_lock, &options.place);
-    Session::acquire(cluster, options.lease, patience, place, Some(Direction::Up), waiting).await
-}
-
 /// Without the text of the statement, which the server likes to repeat.
 fn failure(error: Error) -> Failure {
     match error {
@@ -81,41 +71,17 @@ impl CatchUp {
     /// # Errors
     /// When no host answers, or somebody else has the lock. Running it again continues.
     pub async fn repair(&self, set: &Set, shown: Option<&Comparison>) -> Result<Outcome> {
-        self.run(set, shown, &Scope::default(), true).await
-    }
-
-    /// The same for one host, by its name in the cluster, for an operation on the nodes that has
-    /// just added or replaced it. The caller holds the lock for node operations, so this does not
-    /// give way to it.
-    ///
-    /// # Errors
-    /// As [`Self::repair`], and when the cluster has no such host.
-    pub async fn repair_host(&self, set: &Set, host: &str) -> Result<Outcome> {
-        let scope = Scope { host: Some(host.to_owned()) };
-        self.run(set, None, &scope, false).await
-    }
-
-    async fn run(&self, set: &Set, shown: Option<&Comparison>, scope: &Scope, give_way: bool) -> Result<Outcome> {
-        let crew = self.crew().await?;
-        let first = self.settled(&crew, set, scope).await?;
-        if !first.views.iter().any(|view| scope.has(view)) {
-            let host = scope.host.clone().unwrap_or_default();
-            return Err(Error::NotFound(format!("the host {host} in the cluster, as `remote_servers` has it,")));
-        }
+        let (crew, scope) = (self.crew().await?, Scope::default());
+        let first = self.settled(&crew, set, &scope).await?;
         let now = self.comparison(&first);
         let agreed = agreed(shown.unwrap_or(&now));
-        let in_scope = |fix: &Fix| scope.has(&first.views[fix.host]);
-        if !first.examined.fixes.iter().any(in_scope) && self.is_noted(&first, &now) {
+        if first.examined.fixes.is_empty() && self.is_noted(&first, &now) {
             return Ok(Outcome { done: Vec::new(), now });
         }
         let mut done = Vec::new();
         self.make_room(&crew, &first, &agreed, &mut done).await?;
-        let session = if give_way {
-            crew.engine.lock(Some(Direction::Up)).await?
-        } else {
-            lock_beside_nodes(&crew.engine).await?
-        };
-        let work = self.rounds(&crew, &session, set, &agreed, scope, done);
+        let session = crew.engine.lock(Some(Direction::Up)).await?;
+        let work = self.rounds(&crew, &session, set, &agreed, &scope, done);
         let result = session.while_held(work).await;
         crew.engine.unlock(&session, &result).await;
         result

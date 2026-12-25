@@ -82,8 +82,8 @@ We found no other tool that does these. They are what keephouse is being built f
 1. **It brings a node up to date with the migrations.** `ON CLUSTER` does not repair a node that was away too long, and
    ClickHouse's own documentation says that a
    [replacement starts without databases and tables](https://clickhouse.com/docs/resources/support-center/knowledge-base/troubleshooting/on-cluster-ddl-fails-after-replacing-failed-replica).
-   `kh migrate repair` compares each replica with the migration history and fills the gaps, and `kh node replace` uses the
-   same code. chinit is near: it copies missing tables from a peer, but it does not know about migrations.
+   `kh migrate repair` compares each replica with the migration history and fills the gaps, and `kh node replace` copies the
+   schema of another replica. chinit is near: it copies missing tables from a peer, but it does not know about migrations.
 2. **Migrations and node changes keep out of each other's way.** Each side looks at the other's lock before it begins, so
    a schema change and a node replacement cannot overlap.
 3. **It says what a migration costs before you agree**, from the real size of the tables: which steps rewrite data, and
