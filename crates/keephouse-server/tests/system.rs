@@ -417,7 +417,6 @@ async fn users_and_what_they_see(lab: &Lab) {
         ("system.replicas", "database != 'eng'", "tenant", false),
         ("system.disks", "name = 'x'", "filtered", false),
         ("system.server_settings", "0", "tenant", false),
-        ("system.kafka_consumers", "0", "filtered", false),
         ("system.*", "database = 'acme'", "ALL EXCEPT ops", false),
         ("system.tables", "0", "by_role", true),
         ("system.tables", "0", "ALL EXCEPT filtered", true),

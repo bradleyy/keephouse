@@ -167,20 +167,11 @@ fn leaders<'v, 's>(voters: &'v [Voter<'s>]) -> Vec<&'v Voter<'s>> {
     voters.iter().filter(|v| v.says().is_some_and(leads)).collect()
 }
 
-const NO_KEEPER: &str = "no machine of this cluster is tagged as a Keeper node, so kh cannot look at Keeper";
-
 pub(super) async fn quorum(look: &Look<'_>) -> Seen {
     let mut gaps = Gaps::default();
-    if look.keepers().is_empty() {
-        gaps.add("", NO_KEEPER);
-        return (Vec::new(), gaps);
-    }
     let ensemble = match look.ensemble().await {
         Ok(ensemble) => ensemble,
-        Err(error) => {
-            gaps.add("", error);
-            return (Vec::new(), gaps);
-        }
+        Err(error) => return not_looked(gaps, error),
     };
     if ensemble.members().is_empty() {
         let mut findings = Vec::new();
@@ -355,22 +346,17 @@ fn judge_voters(voters: &[Voter], doubts: &[String]) -> Judged {
     Judged { findings, away, strangers }
 }
 
+/// Nothing found, for want of the ensemble.
+fn not_looked(mut gaps: Gaps, error: Error) -> Seen {
+    gaps.add("", error);
+    (Vec::new(), gaps)
+}
+
 pub(super) async fn leader(look: &Look<'_>) -> Seen {
     let mut gaps = Gaps::default();
-    if look.keepers().is_empty() {
-        gaps.add("", NO_KEEPER);
-        return (Vec::new(), gaps);
-    }
-    let ensemble = match look.ensemble().await {
-        Ok(ensemble) if !ensemble.members().is_empty() => ensemble,
-        Ok(_) => {
-            gaps.add("", "no Keeper lists its members, see keeper/quorum");
-            return (Vec::new(), gaps);
-        }
-        Err(error) => {
-            gaps.add("", error);
-            return (Vec::new(), gaps);
-        }
+    let ensemble = match look.listed_ensemble().await {
+        Ok(ensemble) => ensemble,
+        Err(error) => return not_looked(gaps, error),
     };
     ensemble.note_silent(look, &mut gaps);
     let voters = ensemble.voters(look);
@@ -457,15 +443,8 @@ fn judge_followers(voters: &[Voter<'_>]) -> Vec<Finding> {
 pub(super) async fn reconfiguration(look: &Look<'_>) -> Seen {
     let mut gaps = Gaps::default();
     let ensemble = match look.ensemble().await {
-        Ok(ensemble) if !look.keepers().is_empty() => ensemble,
-        Ok(_) => {
-            gaps.add("", NO_KEEPER);
-            return (Vec::new(), gaps);
-        }
-        Err(error) => {
-            gaps.add("", error);
-            return (Vec::new(), gaps);
-        }
+        Ok(ensemble) => ensemble,
+        Err(error) => return not_looked(gaps, error),
     };
     let mut findings = Vec::new();
     for node in look.keepers() {
@@ -494,10 +473,8 @@ pub(super) async fn reconfiguration(look: &Look<'_>) -> Seen {
 
 /// The merged configuration that Keeper and ClickHouse write for themselves.
 ///
-/// Keeper writes it into its storage folder when it starts and at every change after that, so that one counts. At the start
-/// it also writes one next to its configuration, if it may write there. That one says where the storage is, but may be old.
-/// Without it, only the main file can say so. Other files next to that one may name another folder, so the one that the
-/// package uses, /var/lib/clickhouse/coordination, is tried as well.
+/// The one in Keeper's storage folder is kept up to date. The one next to its configuration says where that folder is,
+/// but may be old or missing; then the main file says it, or it is the folder of the package.
 ///
 /// The files hold passwords, so only the parts with member names leave the node. Comments go first, because the
 /// packaged files have examples in them.
@@ -583,16 +560,9 @@ pub(super) async fn config_files(look: &Look<'_>) -> Seen {
         Ok(parse_files(&output.stdout))
     };
     let (files, mut gaps) = ask_each(look.cx.topology.live(), ask).await;
-    let ensemble = match look.ensemble().await {
-        Ok(ensemble) if !ensemble.members().is_empty() => ensemble,
-        Ok(_) => {
-            gaps.add("", "no Keeper lists its members, see keeper/quorum");
-            return (Vec::new(), gaps);
-        }
-        Err(error) => {
-            gaps.add("", error);
-            return (Vec::new(), gaps);
-        }
+    let ensemble = match look.listed_ensemble().await {
+        Ok(ensemble) => ensemble,
+        Err(error) => return not_looked(gaps, error),
     };
     let members = ensemble.members();
     let named: BTreeSet<&str> = files.iter().flat_map(|(_, files)| files).flat_map(File::hosts).collect();

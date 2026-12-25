@@ -1,9 +1,7 @@
 //! Checks of one machine at a time: its disks, limits and logs, and the work ClickHouse does on it.
 //!
 //! A warning nobody acts on hides the ones that matter, so a check speaks up only when a number crossed a
-//! line that has a consequence. Left out for that reason: everything `system.warnings` says about defaults,
-//! logs without a TTL that are still small, detached parts that are only leftovers, single queries that ran
-//! out of memory, Kafka consumers without a partition, and Keeper errors during a start.
+//! line that has a consequence. What `system.warnings` says about defaults is left out for that reason.
 
 mod backups;
 mod disks;
@@ -12,7 +10,6 @@ mod docker;
 mod facts;
 mod lifecycle;
 mod limits;
-mod local;
 mod logs;
 mod parts;
 mod workload;
@@ -55,26 +52,13 @@ pub fn checks(max_backup_age: Option<Duration>) -> Vec<Box<dyn Check>> {
             "settings that lose acknowledged rows at the next stop",
             Server(|at| Box::pin(lifecycle::shutdown(at))),
         ),
-        check(
-            "node/crashes",
-            "servers that crashed or were killed, and what they left on disk",
-            Server(|at| Box::pin(lifecycle::crashes(at))),
-        ),
-        check(
-            "node/version",
-            "ClickHouse versions that get no more fixes",
-            Server(|at| Box::pin(lifecycle::version(at))),
-        ),
+        check("node/crashes", "servers that crashed or were killed", Server(|at| Box::pin(lifecycle::crashes(at)))),
         check(
             "node/data-disk",
             "data on the root disk, on a disk that failed, or below a late mount",
             Server(|at| Box::pin(disks::data_disk(at))),
         ),
-        check(
-            "node/disk-space",
-            "data disks without room to grow or to merge",
-            Server(|at| Box::pin(disks::space(at))),
-        ),
+        check("node/disk-space", "data disks that are nearly full", Server(|at| Box::pin(disks::space(at)))),
         check(
             "node/os-disk",
             "root, log and Keeper disks that fill up, and any disk out of inodes",
@@ -88,11 +72,9 @@ pub fn checks(max_backup_age: Option<Duration>) -> Vec<Box<dyn Check>> {
         check("node/broken-parts", "data set aside because it was damaged", Server(|at| Box::pin(parts::detached(at)))),
         check(
             "node/mutations",
-            "ALTER UPDATE and DELETE work that fails or stands still",
+            "ALTER UPDATE and DELETE work that fails or takes more than a day",
             Server(|at| Box::pin(parts::mutations(at))),
         ),
-        check("node/long-merges", "merges that take unusually long", Server(|at| Box::pin(parts::long_merges(at)))),
-        check("node/server-log", "server logs that grow without a limit", Server(|at| Box::pin(logs::server_log(at)))),
         check(
             "node/system-logs",
             "ClickHouse's own log tables that never shrink",
@@ -105,7 +87,7 @@ pub fn checks(max_backup_age: Option<Duration>) -> Vec<Box<dyn Check>> {
         ),
         check(
             "node/os-settings",
-            "operating system settings that hurt ClickHouse",
+            "limits on open files and memory mappings that are too low",
             Server(|at| Box::pin(limits::os(at))),
         ),
         check(
@@ -113,18 +95,7 @@ pub fn checks(max_backup_age: Option<Duration>) -> Vec<Box<dyn Check>> {
             "dictionaries that do not load or no longer update",
             Server(|at| Box::pin(workload::dictionaries(at))),
         ),
-        check("node/kafka", "Kafka tables that no longer take in messages", Server(|at| Box::pin(workload::kafka(at)))),
-        check(
-            "node/errors",
-            "recent errors that point at damage or overload",
-            Server(|at| Box::pin(workload::errors(at))),
-        ),
         check("node/backups", "shards without a recent backup", Cluster(|cx, s| Box::pin(backups::overdue(cx, s)))),
-        check(
-            "node/functions",
-            "SQL functions that some servers lack",
-            Cluster(|cx, _| Box::pin(local::functions(cx))),
-        ),
     ]
 }
 

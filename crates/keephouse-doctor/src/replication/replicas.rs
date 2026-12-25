@@ -10,7 +10,7 @@ use keephouse_server::system::{self, Replica};
 use serde::Deserialize;
 
 use super::facts::{CHANGES_MACHINES, Look, Place, RESTARTS, array};
-use super::{Seen, ago, ddl, finding};
+use super::{Seen, ago, finding};
 use crate::Gaps;
 use keephouse_core::text::brief;
 
@@ -287,8 +287,9 @@ fn judge_lag(replica: &Replica, unread: Option<&Unread>, node: &Node, uptime: u6
         on(replica, node),
         "the replica is behind: queries on it miss recent rows",
         evidence,
-        "Look at replication/stuck-queue and replication/interserver for what holds it up. If they find nothing, copying \
-         may have been stopped by hand: SYSTEM START FETCHES and SYSTEM START REPLICATION QUEUES undo that",
+        "Look at replication/stuck-queue for what holds it up, and whether this server reaches the others on port 9009. If \
+         neither helps, copying may have been stopped by hand: SYSTEM START FETCHES and SYSTEM START REPLICATION QUEUES \
+         undo that",
     ))
 }
 
@@ -365,7 +366,9 @@ fn judge_stuck(stuck: &Stuck, node: &Node) -> Finding {
         _ => (
             Severity::Critical,
             "the replica keeps failing to copy data, so it is missing rows",
-            "Fix what the error names; for connection errors see replication/interserver. It tries again on its own"
+            "Fix what the error names. If it cannot connect, the server that has the part must be reached on port 9009 under \
+             its interserver_http_host; if the password is wrong, every server needs the same interserver_http_credentials. \
+             It tries again on its own"
                 .into(),
         ),
     };
@@ -413,7 +416,7 @@ pub(super) async fn ghosts(look: &Look<'_>) -> Seen {
     let addressed = hosts.iter().flat_map(BTreeMap::values).map(|host| (host.as_str(), ""));
     let places = look.places(addressed).await;
     let shards = if unclaimed.is_empty() { BTreeMap::new() } else { look.shards().await };
-    let (mut live, mut found) = (Vec::new(), Vec::new());
+    let (mut live, mut findings) = (Vec::new(), Vec::new());
     for lost in unclaimed {
         let host = hosts.as_ref().ok().and_then(|hosts| hosts.get(&lost.folder())).map(String::as_str);
         let place = match (host, &hosts) {
@@ -433,8 +436,8 @@ pub(super) async fn ghosts(look: &Look<'_>) -> Seen {
             }
             Behind::Nobody(note) if lost.active => live.push(judge_foreign(&lost, host, note)),
             Behind::Another(machine, has) => match still_deletes(look, machine, &lost).await {
-                Ok(true) => found.push((lost.table.clone(), judge_dropped(&lost, host, machine))),
-                Ok(false) => found.push((lost.table.clone(), judge_ghost(&lost, host, Some((machine, has))))),
+                Ok(true) => findings.push(judge_dropped(&lost, host, machine)),
+                Ok(false) => findings.push(judge_ghost(&lost, host, Some((machine, has)))),
                 Err(error) => gaps.add(
                     &machine.name,
                     format!("whether it still deletes the table that was the replica {}: {error}", lost.folder()),
@@ -443,11 +446,10 @@ pub(super) async fn ghosts(look: &Look<'_>) -> Seen {
             Behind::Nobody(note) => {
                 let mut ghost = judge_ghost(&lost, host, None);
                 ghost.evidence.extend(note);
-                found.push((lost.table.clone(), ghost));
+                findings.push(ghost);
             }
         }
     }
-    let mut findings = ddl::allow_for_queue(look, found).await;
     findings.extend(database_ghosts(look, &silent, &mut gaps).await);
     look.allow_for(CHANGES_MACHINES, &mut findings).await;
     findings.extend(live);
@@ -589,9 +591,8 @@ fn judge_dropped(lost: &Unclaimed, host: Option<&str>, machine: &Node) -> Findin
         evidence,
         format!(
             "If it was dropped by mistake, UNDROP TABLE {} on {} brings it back with its rows as long as it is listed there. \
-             Otherwise wait until it is gone from that list, by default 8 minutes after the drop, and until Keeper no longer \
-             lists the replica. Create the table again only then: a new one would lose its place in Keeper when the server \
-             deletes the old one",
+             Otherwise create it again only when it is gone from that list, by default 8 minutes after the drop, and Keeper \
+             no longer lists the replica: a new one would lose its place in Keeper when the server deletes the old one",
             quoted(&lost.database, &lost.table),
             machine.name
         ),
@@ -611,10 +612,9 @@ fn judge_ghost(lost: &Unclaimed, host: Option<&str>, machine: Option<(&Node, Str
             evidence.into_iter().chain([format!("{} answers, and {has}", machine.name)]).collect(),
             format!(
                 "If the server came up with an empty disk, first see that replication/parts-nobody-has finds nothing. Then \
-                 run {drop}, and create the table on {} again with the same UUID. If that fails because the directory for \
-                 its data already exists (error 57), there are two causes. The server may still delete a table that was \
-                 dropped: wait until it is gone from system.dropped_tables. Or a CREATE was cut short there: move the \
-                 directory out of the way first",
+                 run {drop}, and create the table on {} again with the same UUID. If its directory already exists (error \
+                 57), wait until the table is gone from system.dropped_tables, or move away what a CREATE that was cut \
+                 short left there",
                 machine.name
             ),
         );
@@ -775,15 +775,13 @@ async fn describe_copy(look: &Look<'_>, node: &Node, replica: &Replica) -> Strin
     format!("{} is {} with {size}, started {started}", node.name, replica.replica_name)
 }
 
-/// What to do about two servers under one name. Either may have rows that the other lacks, whichever started
-/// last, so nothing may be wiped before they were compared.
 /// Inserting into the old table instead looks simpler, but a new replica cannot fetch its parts: the one that the twin
 /// lacked has an empty one in its place in Keeper.
 pub(super) const SEPARATE_TWINS: &str = "Delete nothing yet: each server can have rows that the other lacks. Stop inserts, \
-    and take a snapshot of the data disks of both. On the server that the name belongs to, create every replicated table \
-    once more, with another name and a Keeper path of its own. Insert into it all rows of the old table, and with remote() \
-    those that only the other server has. Put it in place with EXCHANGE TABLES. Only then stop the other server, give it \
-    a replica macro of its own and an empty data directory, and start it as a new replica. Drop the old tables last";
+    and take a snapshot of the data disks of both. On the server that the name belongs to, copy every replicated table, and \
+    with remote() the rows that only the other server has, into a new one with a Keeper path of its own, and swap the two \
+    with EXCHANGE TABLES. Only then stop the other server, give it a replica macro of its own and an empty data directory, \
+    and start it as a new replica. Drop the old tables last";
 
 fn judge_twins(subject: &str, evidence: Vec<String>) -> Finding {
     finding(

@@ -2,71 +2,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures_util::future::join_all;
 use keephouse_core::check::{Finding, Severity};
 use keephouse_core::sql::Query;
 use keephouse_core::{Error, Node, Phase, Result};
 use keephouse_server::system::ClusterMember;
 use serde::Deserialize;
 
-use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback, shell};
+use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback};
 use super::replicas::SEPARATE_TWINS;
 use super::{Seen, ago, finding, names};
-
-/// Tables to name per server.
-const NAMED: usize = 5;
-
-/// Something that will have another identity when the server starts next, because its macros changed.
-#[derive(Debug, Clone, Deserialize)]
-struct Moved {
-    name: String,
-    /// Its place in Keeper and its name there: as they are in use, and as they would be read now.
-    now: String,
-    next: String,
-    /// `next` could not be worked out and is what the engine says.
-    is_unread: bool,
-    /// Of the tables or of the databases.
-    count: u64,
-}
-
-/// Compares the arguments of an engine, which hold macros, with what the server made of them when it loaded the
-/// table or the database. `{things}` is [`TABLES`] or [`DATABASES`]; both pick the two arguments that name a
-/// replica, because an engine can have others. A macro that is gone stays as it is, and so differs.
-const JUDGED: &str = r"SELECT name, now, if(is_unread, concat('its engine is `', engine_full, '`'), next) AS next, is_unread,
-    count() OVER (PARTITION BY is_unread) AS count
-FROM (
-    SELECT *, toBool(empty(wanted)) AS is_unread FROM (
-        SELECT *, arrayStringConcat(arrayMap(text -> arrayFold((said, m) -> replaceAll(said, concat('{', m.1, '}'), m.2),
-            arrayConcat(own, (SELECT groupArray((macro, substitution)) FROM system.macros),
-                [('server_uuid', toString(serverUUID()))]),
-            replaceAll(replaceAll(text, '\\\'', '\''), '\\\\', '\\')), wanted), ' as ') AS filled,
-            if(is_table, concat('/', trim(LEADING '/' FROM replaceRegexpOne(replaceAll(filled, '/ as ', ' as '),
-                '^[^/]*:/', '/'))), filled) AS next
-        FROM ({things})
-    )
-)
-WHERE is_unread OR next != now
-ORDER BY is_unread, name LIMIT {named:UInt32} BY is_unread";
-
-/// The tables of a `Replicated` database get their macros from the database.
-const TABLES: &str = r"SELECT true AS is_table, concat('table ', t.database, '.', t.name) AS name, t.engine_full AS engine_full,
-        concat(r.zookeeper_path, ' as ', r.replica_name) AS now,
-        [('uuid', toString(t.uuid)), ('database', t.database), ('table', t.name)] AS own,
-        extractGroups(t.engine_full, '^[^(]*\\(\'((?:[^\'\\\\]|\\\\.)*)\', \'((?:[^\'\\\\]|\\\\.)*)\'') AS wanted
-    FROM system.tables AS t INNER JOIN system.replicas AS r ON r.database = t.database AND r.table = t.name
-    WHERE t.engine LIKE 'Replicated%'
-        AND t.database NOT IN (SELECT name FROM system.databases WHERE engine = 'Replicated')";
-
-const DATABASES: &str = r"SELECT false AS is_table, concat('database ', d.name) AS name, d.engine_full AS engine_full,
-        concat(r.shard_name, ' as ', r.replica_name) AS now,
-        [('uuid', toString(d.uuid)), ('database', d.name)] AS own,
-        extractGroups(d.engine_full,
-            '^[^(]*\\(\'(?:[^\'\\\\]|\\\\.)*\', \'((?:[^\'\\\\]|\\\\.)*)\', \'((?:[^\'\\\\]|\\\\.)*)\'') AS wanted
-    FROM system.databases AS d INNER JOIN system.database_replicas AS r ON r.database = d.name
-    WHERE d.engine = 'Replicated'";
+use crate::common::shell;
+use crate::gaps::shows_all_rows;
 
 pub(super) async fn macros(look: &Look<'_>) -> Seen {
-    let (answers, mut gaps) = look.servers_say(|node| look.basics(node)).await;
+    let ask = |node| async move {
+        shows_all_rows(&*look.cx.sql, node, &["macros"]).await?;
+        look.basics(node).await
+    };
+    let (answers, gaps) = look.servers_say(ask).await;
     let known: Vec<_> = answers.iter().map(|(node, basics)| (*node, &**basics)).collect();
     let mut findings = judge_macros(&known);
     for ((shard, replica), twins) in identities(&known).into_iter().filter(|(_, nodes)| nodes.len() > 1) {
@@ -76,30 +29,6 @@ pub(super) async fn macros(look: &Look<'_>) -> Seen {
             evidence.push(format!("{} has {holds}, started {} ago", node.name, ago(basics.uptime_secs)));
         }
         findings.push(judge_twins(names(twins.iter().map(|(node, _)| *node)), evidence));
-    }
-    let asked = answers.iter().map(|(node, _)| async move { (*node, moved(look, node).await) });
-    for (node, answers) in join_all(asked).await {
-        let (mut unread, mut moved) = (Vec::new(), Vec::new());
-        for answer in answers {
-            match answer {
-                Ok(things) => {
-                    for thing in things {
-                        if thing.is_unread { &mut unread } else { &mut moved }.push(thing);
-                    }
-                }
-                Err(error) => gaps.add(&node.name, error),
-            }
-        }
-        findings.extend(judge_moved(node, &moved));
-        if let Some(first) = unread.first() {
-            gaps.add(
-                &node.name,
-                format!(
-                    "cannot tell which replica {} of its tables and databases will be after a restart, such as {}: {}",
-                    first.count, first.name, first.next
-                ),
-            );
-        }
     }
     (findings, gaps)
 }
@@ -144,16 +73,6 @@ fn judge_twins(subject: String, evidence: Vec<String>) -> Finding {
     )
 }
 
-/// Without Keeper a server knows this of its tables and not of its databases, so there is an answer for each.
-async fn moved(look: &Look<'_>, node: &Node) -> Vec<Result<Vec<Moved>>> {
-    if let Err(error) = look.shows_all_tables(node).await {
-        return vec![Err(error)];
-    }
-    let ask = |things| look.rows(node, Query::new(JUDGED.replace("{things}", things)).param("named", NAMED));
-    let (tables, databases) = tokio::join!(ask(TABLES), ask(DATABASES));
-    vec![tables, databases]
-}
-
 fn judge_macros(servers: &[(&Node, &Basics)]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (node, basics) in servers {
@@ -186,23 +105,6 @@ fn judge_macros(servers: &[(&Node, &Basics)]) -> Vec<Finding> {
         ));
     }
     findings
-}
-
-fn judge_moved(node: &Node, moved: &[Moved]) -> Option<Finding> {
-    let is_table = |m: &&Moved| m.name.starts_with("table ");
-    let (table, database) = (moved.iter().find(is_table), moved.iter().find(|m| !is_table(m)));
-    let count = table.or(database)?.count + table.and(database).map_or(0, |m| m.count);
-    let mut evidence: Vec<_> =
-        moved.iter().map(|m| format!("{} is {} and would be {}", m.name, m.now, m.next)).collect();
-    evidence.push(format!("{count} in all"));
-    Some(finding(
-        Severity::Critical,
-        &node.name,
-        "the macros changed since the tables were loaded: after the next start they are another replica and take no \
-         inserts, or the server does not start at all",
-        evidence,
-        "Put the old values back into <macros> before anything restarts this server",
-    ))
 }
 
 pub(super) async fn remote_servers(look: &Look<'_>) -> Seen {
@@ -365,8 +267,8 @@ pub(super) async fn tags(look: &Look<'_>) -> Seen {
         }
     }
     if !look.keepers().is_empty() {
-        match look.ensemble().await {
-            Ok(ensemble) if !ensemble.members().is_empty() => {
+        match look.listed_ensemble().await {
+            Ok(ensemble) => {
                 ensemble.note_silent(look, &mut gaps);
                 for node in look.keepers() {
                     let member = ensemble.members().iter().find(|m| ensemble.runs(m) == Some(&node.id));
@@ -379,7 +281,7 @@ pub(super) async fn tags(look: &Look<'_>) -> Seen {
                     }
                 }
             }
-            _ => gaps.add("", "no Keeper lists its members, so the keeper-id tags were not compared"),
+            Err(error) => gaps.add("", format!("the keeper-id tags were not compared: {error}")),
         }
     }
 

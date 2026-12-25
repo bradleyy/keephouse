@@ -35,18 +35,12 @@ impl Gaps {
         self.0.is_empty()
     }
 
-    /// After a second look: the gaps of the first stay, except at the places that the second one saw.
-    pub(crate) fn keep_unseen(&mut self, first: Self) {
-        // A gap without a place is about the whole check.
-        let is_unseen = |gap: &Gap| self.0.iter().any(|now| now.place == gap.place || now.place.is_empty());
-        let unseen = first.0.into_iter().filter(is_unseen).collect();
-        self.add_new(Self(unseen));
-    }
-
-    /// Without those that are there already.
-    pub(crate) fn add_new(&mut self, more: Self) {
-        for gap in more.0 {
-            if !self.0.contains(&gap) {
+    /// Take the gaps of an earlier look too: `all`, or those at places that this one did not see either.
+    pub(crate) fn keep(&mut self, first: Self, all: bool) {
+        for gap in first.0 {
+            // A gap without a place is about the whole check.
+            let is_unseen = all || self.0.iter().any(|now| now.place == gap.place || now.place.is_empty());
+            if is_unseen && !self.0.contains(&gap) {
                 self.0.push(gap);
             }
         }

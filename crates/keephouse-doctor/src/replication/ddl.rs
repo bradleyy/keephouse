@@ -9,7 +9,7 @@ use keephouse_core::{Error, Node};
 use keephouse_server::system::ClusterMember;
 use serde::Deserialize;
 
-use super::facts::{Look, Place, array};
+use super::facts::{Look, Place};
 use super::{Seen, ago, finding};
 use crate::Gaps;
 use crate::gaps::shows_all_rows;
@@ -149,47 +149,6 @@ SELECT host, last_entry AS entry, normalizeQuery(last_query) AS statement, toBoo
 FROM (SELECT *, countIf(done AND code = 0) OVER (PARTITION BY last_entry) AS worked_on FROM latest)
 WHERE (code != 0 AND created > now() - INTERVAL 1 DAY) OR (NOT done AND created < now() - {secs:UInt32})
 ORDER BY entry, host";
-
-/// Takes the alarm out of findings about objects, given by name, that a waiting `ON CLUSTER` statement is about.
-/// A server that was down catches up one statement after the other. What waits too long is for [`stuck`].
-pub(super) async fn allow_for_queue(look: &Look<'_>, found: Vec<(String, Finding)>) -> Vec<Finding> {
-    #[derive(Deserialize)]
-    struct Waiting {
-        name: String,
-        hosts: Vec<String>,
-    }
-    let alarms: Vec<_> = found.iter().filter(|(_, f)| f.severity > Severity::Info).map(|(n, _)| n.clone()).collect();
-    if alarms.is_empty() {
-        return found.into_iter().map(|(_, finding)| finding).collect();
-    }
-    let names = array(alarms);
-    let mut waiting = BTreeMap::new();
-    for node in look.servers() {
-        // The statements stay on the server, because they can hold passwords.
-        let query = Query::new(
-            r"SELECT name, arraySort(groupUniqArray(ifNull(host, ''))) AS hosts
-            FROM system.distributed_ddl_queue ARRAY JOIN {names:Array(String)} AS name
-            WHERE ifNull(toString(status), '') != 'Finished' AND query_create_time > now() - {secs:UInt32}
-                AND match(query, concat('(^|\\W)', regexpQuoteMeta(name), '(\\W|$)'))
-            GROUP BY name",
-        );
-        let query = query.param("names", &names).param("secs", PATIENCE_SECS);
-        if let Ok(rows) = look.rows::<Waiting>(node, query).await {
-            waiting = rows.into_iter().map(|w| (w.name, w.hosts)).collect();
-            break;
-        }
-    }
-    let allow = |(name, mut finding): (String, Finding)| {
-        if let Some(hosts) = waiting.get(&name).filter(|_| finding.severity > Severity::Info) {
-            finding.severity = Severity::Info;
-            finding.evidence.push(format!("an ON CLUSTER statement about it has yet to run on {}", hosts.join(", ")));
-            finding.fix =
-                Some("Run the check again in a minute. cluster/stuck-ddl finds statements that do not run".into());
-        }
-        finding
-    };
-    found.into_iter().map(allow).collect()
-}
 
 /// The hosts in `remote_servers`, from the first server that answers.
 async fn known_hosts(look: &Look<'_>) -> Result<Vec<ClusterMember>, Error> {

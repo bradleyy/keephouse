@@ -1,4 +1,4 @@
-//! Limits of the machine and of its operating system.
+//! Limits on what the server may use.
 
 use keephouse_core::Result;
 use keephouse_core::check::{Finding, Looked, Severity};
@@ -59,20 +59,16 @@ fn judge_memory(at: &At, memory: &Memory) -> Option<Finding> {
 }
 
 const OS_SETTINGS: &str = r#"
-printf 'huge_pages\t%s\n' "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
-printf 'overcommit\t%s\n' "$(cat /proc/sys/vm/overcommit_memory)"
-printf 'clock\t%s\n' "$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)"
 printf 'max_maps\t%s\n' "$(cat /proc/sys/vm/max_map_count)"
 if [ -n "$pid" ]; then
   printf 'files\t%s\n' "$(awk '/^Max open files/ { print $4 }' "/proc/$pid/limits")"
-  printf 'swapped\t%s\n' "$(awk '/^VmSwap/ { print $2 }' "/proc/$pid/status")"
   printf 'maps\t%s\n' "$(wc -l <"/proc/$pid/maps" 2>/dev/null)"
 fi"#;
 
 pub(super) async fn os(at: At<'_>) -> Result<Looked> {
-    let facts = at.facts("read settings of the operating system", &[FIND_SERVER, OS_SETTINGS].concat(), &[]).await?;
-    if facts.number("overcommit").is_none() || facts.text("files").is_none() || facts.number("maps").is_none() {
-        return at.unclear("cannot read the settings and limits of the running server in /proc");
+    let facts = at.facts("read the limits of the running server", &[FIND_SERVER, OS_SETTINGS].concat(), &[]).await?;
+    if facts.text("files").is_none() || facts.number("maps").is_none() || facts.number("max_maps").is_none() {
+        return at.unclear("cannot read the limits of the running server in /proc");
     }
     Ok(judge_os(&at, &facts).into())
 }
@@ -82,23 +78,6 @@ fn judge_os(at: &At, facts: &Facts) -> Vec<Finding> {
     let mut add = |severity, message: &str, evidence: String, fix: &str| {
         findings.push(at.finding(severity, message, vec![evidence], fix));
     };
-    if facts.text("huge_pages").is_some_and(|modes| modes.contains("[always]")) {
-        add(
-            Severity::Warning,
-            "transparent huge pages are always on; ClickHouse uses more memory and has pauses",
-            "/sys/kernel/mm/transparent_hugepage/enabled is always".into(),
-            "Write madvise to that file, and make it last with a file in /etc/tmpfiles.d that has the line: w \
-             /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise",
-        );
-    }
-    if facts.number("overcommit") == Some(2) {
-        add(
-            Severity::Critical,
-            "the kernel refuses memory that ClickHouse reserves but does not use, so queries fail with much memory free",
-            "vm.overcommit_memory is 2".into(),
-            "Set vm.overcommit_memory = 0 in a file in /etc/sysctl.d, then run sysctl --system",
-        );
-    }
     if let (Some(maps), Some(max)) = (facts.number("maps"), facts.number("max_maps"))
         && percent(maps, max) >= 50
     {
@@ -117,23 +96,6 @@ fn judge_os(at: &At, facts: &Facts) -> Vec<Finding> {
             "the server may open too few files; under load inserts and merges fail with Too many open files",
             format!("limit of the running server: {files}"),
             "Set LimitNOFILE=1048576 in the [Service] part of clickhouse-server.service, and restart",
-        );
-    }
-    if let Some(swapped) = facts.number("swapped").filter(|kib| *kib >= 256 << 10) {
-        add(
-            Severity::Warning,
-            "part of ClickHouse's memory is swapped out, which makes it slow without any error",
-            format!("{} in swap", size(swapped * 1024)),
-            "Switch swap off (swapoff -a, and remove it from /etc/fstab), after a look at node/memory-limit",
-        );
-    }
-    if let Some(clock) = facts.text("clock").filter(|clock| ["xen", "hpet", "acpi_pm"].contains(clock)) {
-        add(
-            Severity::Warning,
-            "the machine uses a slow clock; ClickHouse reads it all the time, and every query gets slower",
-            format!("clock source: {clock}"),
-            "Write tsc to /sys/devices/system/clocksource/clocksource0/current_clocksource, and add clocksource=tsc to \
-             the kernel's command line",
         );
     }
     findings
@@ -164,18 +126,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_of_a_usual_machine_are_fine() {
-        const USUAL: &str = "huge_pages\talways [madvise] never\novercommit\t0\nclock\ttsc\nmax_maps\t65530\n\
-            files\t1048576\nswapped\t0\nmaps\t2000";
+    fn a_usual_machine_has_room_for_files_and_mappings() {
         let desk = Desk::default();
-        let judge = |from: &str, to: &str| judge_os(&desk.at(), &Facts::parse(&USUAL.replace(from, to)));
-        assert_eq!(judge("", ""), []);
-        assert_eq!(judge("files\t1048576", "files\tunlimited"), []);
-        assert_eq!(judge("tsc", "nitro"), []);
-        assert_eq!(judge("swapped\t0", "swapped\t100000"), []);
-        assert_eq!(judge("swapped\t0", "swapped\t300000")[0].evidence, ["293.0 MiB in swap"]);
-        assert_eq!(judge("maps\t2000", "maps\t33000")[0].severity, Severity::Warning);
-        assert_eq!(judge("maps\t2000", "maps\t53000")[0].severity, Severity::Critical);
-        assert_eq!(judge("files\t1048576", "files\t65536").len(), 1);
+        let judge = |files: &str, maps: u64| {
+            let facts = Facts::parse(&format!("max_maps\t65530\nfiles\t{files}\nmaps\t{maps}"));
+            judge_os(&desk.at(), &facts).into_iter().map(|finding| finding.severity).collect::<Vec<_>>()
+        };
+        assert_eq!((judge("1048576", 2000), judge("unlimited", 2000)), (vec![], vec![]));
+        assert_eq!(judge("65536", 2000), [Severity::Warning]);
+        assert_eq!(judge("1048576", 33000), [Severity::Warning]);
+        assert_eq!(judge("1048576", 53000), [Severity::Critical]);
     }
 }

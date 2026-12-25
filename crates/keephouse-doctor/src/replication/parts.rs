@@ -90,10 +90,10 @@ enum Depth {
 
 /// The query behind [`missing`].
 ///
-/// A part is not missing when one with a wider range of blocks exists. Both kinds are sorted by their first
-/// block, and the largest last block seen so far tells whether one of those before covers this one. To
-/// compare each with each would need the product of their numbers in memory. The version of a mutation does
-/// not matter: whoever has the rows can change them too.
+/// A part is not missing when one with a wider range of blocks exists. Both kinds are sorted by their first block, and
+/// the largest last block so far tells whether an earlier one covers this one: comparing each with each would need
+/// the product of their numbers in memory. The version of a mutation does not matter: whoever has the rows can change
+/// them too.
 ///
 /// `ATTACH PARTITION ... FROM` is on record like `REPLACE PARTITION`, but its range is the first block only and it
 /// drops nothing.
@@ -510,12 +510,11 @@ fn judge_offline(table: &Table, missing: &Missing, forgotten: Option<(u64, u64)>
              away, or these rows are nowhere else",
             evidence,
             format!(
-                "Look for the parts by name in system.part_log on the running servers, as far back as it goes. One that is \
-                 there was held and then dropped or merged, so nothing is lost. For the others bring {holder} back with its \
-                 disk. It then sets them aside in system.detached_parts under names that begin with clone_: take that \
-                 prefix off the directory, and run ALTER TABLE {} ATTACH PART with the rest of the name. Do that with no \
-                 other part named clone_: the running servers have its rows too. Until then do \
-                 not run SYSTEM DROP REPLICA {} and do not delete that disk",
+                "Look for the parts by name in system.part_log on the running servers: one that is there was dropped or \
+                 merged, and nothing is lost. For the others bring {holder} back with its disk. It sets them aside in \
+                 system.detached_parts as clone_ and the name: take clone_ off the directory, and run ALTER TABLE {} \
+                 ATTACH PART. Leave every other clone_ part, the running servers have its rows. Until then do not run \
+                 SYSTEM DROP REPLICA {} and do not delete that disk",
                 table.quoted(),
                 literal(holder)
             ),
@@ -617,10 +616,9 @@ fn judge_lost(replica: &Replica, node: &Node, when: Result<u64, &str>) -> Findin
         "ClickHouse gave up waiting for parts that no replica had and put empty ones in their place, so rows are missing \
          while every other number looks healthy",
         evidence,
-        "The rows may still be on a disk that ClickHouse does not ask: look for them on stopped servers and old disks and \
-         in system.detached_parts on every server, and delete none of these before. If they are not there, restore them \
-         from a backup or from their source. To insert the same rows again set deduplicate_insert = 'disable', or \
-         ClickHouse drops them as duplicates. The counter never goes back; the finding becomes information after 30 days",
+        "Look for the rows on stopped servers, on old disks and in system.detached_parts on every server, and delete none of \
+         these before. If they are not there, restore them from a backup or from their source. To insert the same rows \
+         again set deduplicate_insert = 'disable', or ClickHouse drops them as duplicates",
     )
 }
 
