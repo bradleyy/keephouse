@@ -176,7 +176,7 @@ impl Both {
     async fn check(&self, project: Bootstrapper<WithApps>) -> Result<ExitCode> {
         let engine = self.run.engine().await?;
         let set = &self.run.set;
-        let mut report = engine.check(set).await?;
+        let mut report = self.run.check(&engine).await?;
         if APP.is_wanted(set) || !self.gates.is_empty() {
             let there = match open(project).await {
                 Ok(sql) => applied_in(sql.as_ref()).await.map(|there| there.ok_or_else(|| unknown(sql.as_ref()))),

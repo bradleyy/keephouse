@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use keephouse_core::check::Severity;
+use keephouse_core::check::{Finding, Severity};
 use keephouse_core::sql::{Query, Rows};
 use keephouse_core::{Error, ExitCode, Refusal, Result};
 use keephouse_migrate::catchup::CatchUp;
@@ -275,6 +275,30 @@ impl Run {
             self.out.warn(&format!("Warning: {refusal}"));
         }
         Ok(if status.unchecked.is_empty() { ExitCode::Ok } else { ExitCode::Failure })
+    }
+
+    /// What is wrong on the side of ClickHouse. A database that was made anew counts, though its ledger is in order.
+    ///
+    /// # Errors
+    /// When the servers cannot be asked.
+    pub async fn check(&self, engine: &Engine) -> Result<CheckReport> {
+        let mut report = engine.check(&self.set).await?;
+        match self.emptied(engine).await {
+            Ok(None) => (),
+            Ok(Some(Refusal { rule, reason, fix })) => report.findings.push(Finding {
+                check: format!("migrations/{rule}"),
+                severity: Severity::Critical,
+                subject: self.settings.database.clone(),
+                message: reason,
+                evidence: Vec::new(),
+                fix,
+            }),
+            Err(error) => report.unchecked.push(Unchecked {
+                subject: format!("whether `{}` was deleted and created again", self.settings.database),
+                reason: error.to_string(),
+            }),
+        }
+        Ok(report)
     }
 
     /// Show what `check` has found.

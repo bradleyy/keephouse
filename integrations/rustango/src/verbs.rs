@@ -193,7 +193,7 @@ impl Both {
 
     async fn check(&self) -> Result<ExitCode> {
         let engine = self.run.engine().await?;
-        let mut report = engine.check(&self.run.set).await?;
+        let mut report = self.run.check(&engine).await?;
         if self.needs.is_linked(&self.run.set) {
             match self.databases.read(false).await {
                 Ok(ledgers) => self.compare(&engine, &ledgers, &mut report).await?,
