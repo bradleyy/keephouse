@@ -280,8 +280,8 @@ heard of every record, or the operation is refused (`migration-lock-unknown`).
 A migration sees the lock of node operations only through ClickHouse. With a `<root>` in the `<zookeeper>` setting of the
 servers it cannot see it. The node operation warns about that when it starts: run no migration until it has ended.
 
-After a test database was dropped, tell the ledger to forget it. Otherwise a new one of the same name counts as
-migrated.
+After a test database was dropped, tell the ledger to forget it with `Engine::forget`. Otherwise a run in a new one of the
+same name is refused with `database-emptied`.
 
 ### One server becomes a cluster
 
