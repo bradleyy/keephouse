@@ -229,6 +229,8 @@ fn system_commands_take_the_clause_after_their_words() {
         "SYSTEM DROP REPLICA| 'r1' FROM TABLE t",
         "SYSTEM STOP MERGES| ON VOLUME policy.volume",
         "SYSTEM RELOAD DICTIONARY| `dictionary`",
+        "SYSTEM STOP MERGES| logs",
+        "SYSTEM FLUSH DISTRIBUTED| logs.events",
         "SYSTEM DROP FORMAT SCHEMA CACHE FOR Protobuf",
         "SYSTEM DROP QUERY CACHE TAG 'x'|",
         "SYSTEM DROP FILESYSTEM CACHE 'x'|",
