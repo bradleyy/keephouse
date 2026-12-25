@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures_util::future::join_all;
 use keephouse_core::check::{CheckCx, Severity};
 use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::{ClusterName, Error, Node, NodeId, NodeState, Phase, Result, Role, Topology};
+use keephouse_core::{ClusterName, Error, Node, Phase, Result, Role, Topology};
 use keephouse_doctor::replication::checks;
 use keephouse_doctor::report::{Limits, Report, run};
 use keephouse_keeper::KeeperClient;
@@ -23,6 +23,11 @@ use keephouse_server::{Credentials, ExecSql};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, MutexGuard, RwLock, oneshot};
+
+use engine::{docker_ok, node};
+
+#[path = "common/docker.rs"]
+mod engine;
 
 const OLD: &str = "clickhouse/clickhouse-server:26.3.84.3";
 const LTS: &str = "clickhouse/clickhouse-server:26.8.74.6";
@@ -38,34 +43,6 @@ const BEFORE_KEEPER: Duration = Duration::from_secs(20);
 
 /// One cluster at a time, or the servers of all tests together need more memory than the machine has.
 static TURN: Mutex<()> = Mutex::const_new(());
-
-async fn docker(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // The command may end without reading everything.
-    let _ = stdin.write_all(input.as_bytes()).await;
-    drop(stdin);
-    let output = child.wait_with_output().await.unwrap();
-    Output {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        truncated: false,
-    }
-}
-
-async fn docker_ok(args: &[&str], input: &str) -> String {
-    let output = docker(args, input).await;
-    assert!(output.success(), "docker {args:?} {input}: {}{}", output.stdout, output.stderr);
-    output.stdout.trim().to_owned()
-}
 
 /// One shell in each container that stays open and runs scripts side by side. `docker exec` does the same,
 /// but on a machine with many busy containers each one takes seconds to start.
@@ -606,26 +583,7 @@ const USERS: &str = "<clickhouse>
 </clickhouse>";
 
 fn topology(prefix: &str) -> Topology {
-    let nodes = NODES.map(|(name, shard, keeper)| Node {
-        id: NodeId::new(format!("{prefix}-{name}")),
-        cluster: ClusterName::new("test"),
-        name: name.into(),
-        roles: [Some(Role::Server), keeper.map(|_| Role::Keeper)].into_iter().flatten().collect(),
-        shard: Some(shard.into()),
-        replica: Some(name.into()),
-        keeper_id: keeper,
-        host: name.into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
-    });
+    let nodes = NODES.map(|(name, shard, keeper)| node(&format!("{prefix}-{name}"), name, shard, keeper));
     Topology { cluster: ClusterName::new("test"), nodes: nodes.into() }
 }
 
