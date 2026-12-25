@@ -60,8 +60,8 @@ mod tests {
     /// Look at a server whose last good backup ended three hours ago.
     async fn backups_with(change: impl FnOnce(&mut ClusterConfig)) -> Result<Report> {
         let sim = SimCluster::shape(1, 1).build();
-        sim.on_sql("SELECT uptime() ... FROM system.databases", |_, _| {
-            Ok(row(&[("uptime_secs", json!(9000)), ("databases", json!([["app", 1]]))]))
+        sim.on_sql("SELECT groupArray(...) AS databases FROM system.databases", |_, _| {
+            Ok(row(&[("databases", json!([["app", 1]]))]))
         });
         sim.on_sql("SELECT sum(rows) AS rows FROM system.parts ...", |_, _| Ok(row(&[("rows", json!(5))])));
         sim.on_sql("SELECT name FROM system.tables WHERE database = 'system' ...", |_, _| {

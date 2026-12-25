@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use keephouse_core::check::{Check, CheckCx, Finding, Looked, Severity};
+use keephouse_core::check::{Check, CheckCx, Finding, Looked};
 use keephouse_core::{Node, Result, Topology};
 use tokio::time::Instant;
 
 use crate::Gaps;
+use crate::common::{ago, finding};
 use facts::{Look, Shared};
 
 #[must_use]
@@ -144,28 +145,6 @@ fn with_unique_names(cx: &CheckCx) -> CheckCx {
         sql: cx.sql.clone(),
         exec: cx.exec.clone(),
         keeper: cx.keeper.clone(),
-    }
-}
-
-/// A finding without its id, which [`Entry`] fills in.
-fn finding(
-    severity: Severity,
-    subject: impl Into<String>,
-    message: impl Into<String>,
-    evidence: Vec<String>,
-    fix: impl Into<String>,
-) -> Finding {
-    let fix = Some(fix.into());
-    Finding { check: String::new(), severity, subject: subject.into(), message: message.into(), evidence, fix }
-}
-
-/// A duration as people say it.
-fn ago(secs: u64) -> String {
-    match secs {
-        0..120 => format!("{secs} s"),
-        120..7200 => format!("{} min", secs / 60),
-        7200..172_800 => format!("{} h", secs / 3600),
-        _ => format!("{} days", secs / 86400),
     }
 }
 

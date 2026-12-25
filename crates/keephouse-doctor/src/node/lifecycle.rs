@@ -5,8 +5,9 @@ use keephouse_core::check::{Finding, Looked, Severity};
 use keephouse_server::system;
 use serde::Deserialize;
 
-use super::facts::{At, FIND_SERVER, Facts, ago, finding, first_few, many};
+use super::facts::{At, FIND_SERVER, Facts, first_few, many};
 use crate::Gaps;
+use crate::common::{ago, finding};
 use keephouse_core::text::{brief, one_line};
 
 const DAY: u64 = 86_400;

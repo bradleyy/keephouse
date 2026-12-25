@@ -5,7 +5,8 @@ use keephouse_core::check::{Finding, Looked, Severity};
 use keephouse_core::sql::literal;
 use serde::Deserialize;
 
-use super::facts::{At, ago, finding, many, percent, size};
+use super::facts::{At, many, percent, size};
+use crate::common::{ago, finding};
 use keephouse_core::text::{brief, statement};
 
 const HOUR: u64 = 3600;

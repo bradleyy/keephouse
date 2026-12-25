@@ -4,8 +4,9 @@ use keephouse_core::Result;
 use keephouse_core::check::{Looked, Severity};
 use serde::Deserialize;
 
-use super::facts::{At, ago, finding};
+use super::facts::At;
 use crate::Gaps;
+use crate::common::{ago, finding};
 use keephouse_core::text::brief;
 
 pub(super) async fn dictionaries(at: At<'_>) -> Result<Looked> {

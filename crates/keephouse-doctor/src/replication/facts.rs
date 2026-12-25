@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use keephouse_core::check::{CheckCx, Finding, Severity};
@@ -15,40 +14,12 @@ use keephouse_schema::{Inventory, Secrets};
 use keephouse_server::system::{self, ClusterMember, Replica};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::OnceCell;
 
 use super::keeper::Ensemble;
 use super::replicas::takes_inserts;
+use crate::common::{HIDES_TABLES, Recent, loaded};
 use crate::gaps::shows_all_rows;
 use crate::{Gaps, ask_each};
-
-/// How long an answer is good for. Long enough for the checks of one run, which start together, and too
-/// short for a later run to see it.
-const FRESH: Duration = Duration::from_secs(10);
-
-type Answer<T> = Arc<OnceCell<Result<Arc<T>, String>>>;
-
-/// The last answers to one question, by node. On a cluster with thousands of tables `system.replicas`
-/// costs Keeper a request per table, so eight checks must not each read it.
-struct Recent<T>(Mutex<BTreeMap<String, (Instant, Answer<T>)>>);
-
-impl<T> Default for Recent<T> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
-}
-
-impl<T> Recent<T> {
-    async fn get(&self, key: &str, read: impl Future<Output = Result<T>>) -> Result<Arc<T>> {
-        let answer = {
-            let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            known.retain(|_, (asked, _)| asked.elapsed() < FRESH);
-            known.entry(key.to_owned()).or_insert_with(|| (Instant::now(), Answer::default())).1.clone()
-        };
-        let answer = answer.get_or_init(|| async { read.await.map(Arc::new).map_err(|e| e.to_string()) }).await;
-        answer.clone().map_err(|reason| Error::Other(reason.into()))
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Shared {
@@ -173,21 +144,8 @@ impl<'a> Look<'a> {
     pub async fn shows_all_tables(&self, node: &Node) -> Result<()> {
         let sql = &*self.cx.sql;
         let read = async {
-            let loading = system::loading(sql, node).await?;
-            if loading.waiting > 0 {
-                let started = super::ago(self.basics(node).await?.uptime_secs);
-                let message = format!(
-                    "the server started {started} ago and is still loading its tables: {} jobs to go",
-                    loading.waiting
-                );
-                return Err(Error::Other(message.into()));
-            }
-            if !system::sees_every_table(sql, node).await? {
-                let message = "the ClickHouse user that kh uses may not see every table; run GRANT SHOW ON *.* TO that user, and drop row \
-                     policies on system tables that apply to it";
-                return Err(Error::Other(message.into()));
-            }
-            Ok(())
+            loaded(sql, node).await?;
+            if system::sees_every_table(sql, node).await? { Ok(()) } else { Err(Error::Other(HIDES_TABLES.into())) }
         };
         self.shared.shows_tables.get(node.id.as_str(), read).await.map(|_| ())
     }
@@ -223,8 +181,22 @@ impl<'a> Look<'a> {
         self.shared.inventories.get(node.id.as_str(), Inventory::read(&*self.cx.sql, node, Secrets::Avoid)).await
     }
 
+    /// An error only when no node is tagged as a Keeper.
     pub async fn ensemble(&self) -> Result<Arc<Ensemble>> {
+        if self.keepers().is_empty() {
+            let reason = "no machine of this cluster is tagged as a Keeper node, so kh cannot look at Keeper";
+            return Err(Error::Other(reason.into()));
+        }
         self.shared.ensemble.get("", async { Ok(Ensemble::read(self).await) }).await
+    }
+
+    /// The ensemble, for a check that needs its member list.
+    pub async fn listed_ensemble(&self) -> Result<Arc<Ensemble>> {
+        let ensemble = self.ensemble().await?;
+        if ensemble.members().is_empty() {
+            return Err(Error::Other("no Keeper lists its members, see keeper/quorum".into()));
+        }
+        Ok(ensemble)
     }
 
     /// The servers of each shard: the shard a server says it is in, or the one on its tag when it does
@@ -426,37 +398,12 @@ mod tests {
         assert_eq!(shell("it's $(here)"), r"'it'\''s $(here)'");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_answer_serves_everybody_who_asks_at_the_time() {
-        let recent = Recent::<u32>::default();
-        let asked = std::sync::atomic::AtomicU32::new(0);
-        let read = |answer: Result<u32>| {
-            let asked = &asked;
-            async move {
-                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                answer
-            }
-        };
-        assert_eq!(*recent.get("a", read(Ok(1))).await.unwrap(), 1);
-        assert_eq!(*recent.get("a", read(Ok(2))).await.unwrap(), 1);
-        assert_eq!(*recent.get("b", read(Ok(3))).await.unwrap(), 3);
-        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
-        // A failure is shared too, or eight checks would each wait for the same dead query.
-        let failed = recent.get("c", read(Err(Error::NotFound("x".into())))).await;
-        assert!(failed.is_err() && recent.get("c", read(Ok(4))).await.is_err());
-    }
-
     #[tokio::test]
     async fn a_server_that_cannot_show_all_its_tables_is_not_believed() {
         use keephouse_core::sql::Rows;
         use serde_json::json;
         let answer = async |loading: u32, may_show: u32| {
             let sim = keephouse_testkit::SimCluster::shape(1, 1).build();
-            sim.on_sql("SELECT version() AS version, ...", move |_, _| {
-                let columns = ["version", "server_uuid", "uptime_secs", "time_zone", "utc_offset_secs", "macros"];
-                let row = vec![json!("26.3"), json!("u"), json!(90), json!("UTC"), json!(0), json!({})];
-                Ok(Rows { columns: columns.map(str::to_owned).to_vec(), rows: vec![row] })
-            });
             sim.on_sql("SELECT ... FROM system.asynchronous_loader AS l", move |_, _| {
                 let columns = ["waiting", "failed", "failures"].map(str::to_owned).to_vec();
                 Ok(Rows { columns, rows: vec![vec![json!(loading), json!(0), json!([])]] })

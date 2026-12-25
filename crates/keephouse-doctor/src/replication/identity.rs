@@ -266,8 +266,8 @@ pub(super) async fn tags(look: &Look<'_>) -> Seen {
         }
     }
     if !look.keepers().is_empty() {
-        match look.ensemble().await {
-            Ok(ensemble) if !ensemble.members().is_empty() => {
+        match look.listed_ensemble().await {
+            Ok(ensemble) => {
                 ensemble.note_silent(look, &mut gaps);
                 for node in look.keepers() {
                     let member = ensemble.members().iter().find(|m| ensemble.runs(m) == Some(&node.id));
@@ -280,7 +280,7 @@ pub(super) async fn tags(look: &Look<'_>) -> Seen {
                     }
                 }
             }
-            _ => gaps.add("", "no Keeper lists its members, so the keeper-id tags were not compared"),
+            Err(error) => gaps.add("", format!("the keeper-id tags were not compared: {error}")),
         }
     }
 

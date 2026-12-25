@@ -1,24 +1,19 @@
 //! What every check of a node uses: asking its server, running a script on it, and wording a finding.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use keephouse_core::check::{CheckCx, Finding, Looked, Severity};
 use keephouse_core::exec::Script;
 use keephouse_core::sql::{Query, literal};
-use keephouse_core::{Error, Node, NodeId, Result};
+use keephouse_core::{Error, Node, Result};
 use keephouse_server::system::{self, Loading};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::OnceCell;
 
 use crate::Gaps;
+use crate::common::{HIDES_TABLES, Recent, finding, loaded};
 use crate::gaps::shows_all_rows;
-
-/// How long an answer is good for: long enough for the checks of one run, which start together, and too
-/// short for a later run to see it.
-const FRESH: Duration = Duration::from_secs(10);
 
 /// The start of a script that needs the server's process: sets `pid`, or leaves it empty. The server's
 /// watchdog and a Keeper of its own have other names. The one that systemd started comes first, and then
@@ -36,11 +31,9 @@ done
 /// A server always has a disk.
 pub(super) const NO_DISK: &str = "system.disks shows no local disk";
 
-type Answer = Arc<OnceCell<Result<Arc<Tables>, String>>>;
-
 #[derive(Default)]
 pub(super) struct Shared {
-    pub tables: Mutex<BTreeMap<NodeId, (Instant, Answer)>>,
+    pub tables: Recent<Tables>,
     /// As in [`crate::checks`].
     pub max_backup_age: Option<Duration>,
 }
@@ -105,35 +98,19 @@ impl At<'_> {
     }
 
     pub async fn tables(&self) -> Result<Arc<Tables>> {
-        let answer = {
-            let mut known = self.shared.tables.lock().unwrap_or_else(PoisonError::into_inner);
-            known.retain(|_, (asked, _)| asked.elapsed() < FRESH);
-            known.entry(self.node.id.clone()).or_insert_with(|| (Instant::now(), Answer::default())).1.clone()
-        };
-        let answer = answer.get_or_init(|| async { self.ask_tables().await.map(Arc::new).map_err(|e| e.to_string()) });
-        answer.await.clone().map_err(|reason| Error::Other(reason.into()))
-    }
-
-    async fn ask_tables(&self) -> Result<Tables> {
-        let databases = self.rows(
-            "SELECT uptime() AS uptime_secs, groupArray((name, engine IN ('Atomic', 'Ordinary', 'Replicated',
-                'Shared', 'Lazy', 'MaterializedPostgreSQL', 'Memory'))) AS databases
-            FROM system.databases",
-        );
-        let (loading, databases) = tokio::try_join!(system::loading(&*self.cx.sql, self.node), databases)?;
-        let databases: Databases =
-            databases.into_iter().next().ok_or_else(|| Error::Other("the server said nothing".into()))?;
-        // A query on `system.parts` now would hang until the last table is there.
-        if loading.waiting > 0 {
-            let message = format!(
-                "the server started {} ago and is still loading its tables: {} to go",
-                ago(databases.uptime_secs),
-                many(loading.waiting, "job")
+        let read = async {
+            let databases = self.rows(
+                "SELECT groupArray((name, engine IN ('Atomic', 'Ordinary', 'Replicated', 'Shared', 'Lazy',
+                    'MaterializedPostgreSQL', 'Memory'))) AS databases
+                FROM system.databases",
             );
-            return Err(Error::Other(message.into()));
-        }
-        let sees_all = system::sees_every_table(&*self.cx.sql, self.node).await?;
-        Ok(databases.tables(&loading, sees_all))
+            let (loading, databases) = tokio::try_join!(loaded(&*self.cx.sql, self.node), databases)?;
+            let databases: Databases =
+                databases.into_iter().next().ok_or_else(|| Error::Other("the server said nothing".into()))?;
+            let sees_all = system::sees_every_table(&*self.cx.sql, self.node).await?;
+            Ok(databases.tables(&loading, sees_all))
+        };
+        self.shared.tables.get(self.node.id.as_str(), read).await
     }
 
     /// Where ClickHouse keeps data, the default disk first, and what the server said when it did not tell. Then
@@ -230,7 +207,6 @@ impl At<'_> {
 
 #[derive(Debug, Deserialize)]
 struct Databases {
-    uptime_secs: u64,
     /// Name, and whether ClickHouse keeps its tables itself.
     databases: Vec<(String, u8)>,
 }
@@ -249,9 +225,7 @@ impl Databases {
             format!("database IN ({})", good.join(", "))
         };
         let missing = if !sees_all {
-            Some("the ClickHouse user that kh uses may not see every table; run GRANT SHOW ON *.* TO that user, and drop row \
-                  policies on system tables that apply to it"
-                .into())
+            Some(HIDES_TABLES.to_owned())
         } else if !bad.is_empty() {
             let bad: Vec<_> = bad.into_iter().map(String::as_str).collect();
             Some(format!("a table did not load, and ClickHouse hides the rest of its database: {}", bad.join(", ")))
@@ -292,28 +266,6 @@ impl Facts {
     #[cfg(test)]
     pub fn parse(text: &str) -> Self {
         Self(text.lines().map(|line| line.split('\t').map(|v| v.trim().to_owned()).collect()).collect())
-    }
-}
-
-/// A finding without its id, which the entry in the list of checks fills in.
-pub(super) fn finding(
-    severity: Severity,
-    subject: impl Into<String>,
-    message: impl Into<String>,
-    evidence: Vec<String>,
-    fix: impl Into<String>,
-) -> Finding {
-    let fix = Some(fix.into());
-    Finding { check: String::new(), severity, subject: subject.into(), message: message.into(), evidence, fix }
-}
-
-/// A duration as people say it.
-pub(super) fn ago(secs: u64) -> String {
-    match secs {
-        0..120 => format!("{secs} s"),
-        120..7200 => format!("{} min", secs / 60),
-        7200..172_800 => format!("{} h", secs / 3600),
-        _ => format!("{} days", secs / 86400),
     }
 }
 
@@ -387,19 +339,18 @@ mod tests {
             let columns = ["waiting", "failed", "failures"].map(Into::into).into();
             Ok(Rows { columns, rows: vec![vec![json!(12), json!(0), json!([])]] })
         });
-        sim.on_sql("SELECT uptime() ... FROM system.databases", |_, _| {
-            let columns = ["uptime_secs", "databases"].map(Into::into).into();
-            Ok(Rows { columns, rows: vec![vec![json!(130), json!([["system", 1]])]] })
+        sim.on_sql("SELECT groupArray(...) AS databases FROM system.databases", |_, _| {
+            Ok(Rows { columns: vec!["databases".into()], rows: vec![vec![json!([["system", 1]])]] })
         });
         let cx = sim.check_cx();
         let shared = Shared::default();
         let at = At { cx: &cx, node: &cx.topology.nodes[0], shared: &shared };
         for _ in 0..2 {
             let error = at.tables().await.unwrap_err().to_string();
-            assert_eq!(error, "the server started 2 min ago and is still loading its tables: 12 jobs to go");
+            assert_eq!(error, "the server is still loading its tables: 12 jobs to go");
         }
-        // Not even for the right to list them, and the second check used the first one's answer.
-        assert_eq!(sim.journal().0.len(), 2);
+        // The second check used the first one's answer.
+        assert_eq!(sim.journal().0.len(), 1);
     }
 
     #[tokio::test]
@@ -449,7 +400,7 @@ mod tests {
         let failure = |job: &&str| FailedLoad { job: (*job).into(), given_up: false, reason: "broken".into() };
         let failures: Vec<_> = failed.iter().map(failure).collect();
         let loading = Loading { waiting: 0, failed: failures.len() as u64, failures };
-        Databases { uptime_secs: 1, databases }.tables(&loading, sees_all)
+        Databases { databases }.tables(&loading, sees_all)
     }
 
     #[test]
@@ -482,6 +433,5 @@ mod tests {
         assert_eq!(size((1 << 30) - 1), "1.0 GiB");
         assert_eq!(size(u64::MAX), "16384.0 PiB");
         assert_eq!((percent(1, 3), percent(5, 0), percent(u64::MAX, 1)), (33, 500, u64::MAX));
-        assert_eq!([ago(119), ago(120), ago(7200), ago(172_800)], ["119 s", "2 min", "2 h", "2 days"]);
     }
 }

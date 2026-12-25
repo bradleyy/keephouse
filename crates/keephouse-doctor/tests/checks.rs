@@ -193,7 +193,7 @@ async fn what_the_tags_were_not_compared_with_is_a_gap() {
 
     has_gap(
         &ask(&with_keeper(&sim, Told::just(&roles, &[])), "cluster/tags").await,
-        "so the keeper-id tags were not compared",
+        "the keeper-id tags were not compared",
     );
 
     // An operation has marked a node, and nobody can say whether it still runs.
@@ -341,8 +341,8 @@ async fn a_member_that_nobody_knows_enough_about_is_a_gap() {
 
 /// Let every server list the databases `app` and `system`.
 fn databases(sim: &SimCluster) {
-    sim.on_sql("SELECT uptime() ... FROM system.databases", |_, _| {
-        Ok(row(&[("uptime_secs", json!(9000)), ("databases", json!([["app", 1], ["system", 1]]))]))
+    sim.on_sql("SELECT groupArray(...) AS databases FROM system.databases", |_, _| {
+        Ok(row(&[("databases", json!([["app", 1], ["system", 1]]))]))
     });
 }
 

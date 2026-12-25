@@ -6,8 +6,9 @@ use keephouse_core::check::{Finding, Looked, Severity};
 use keephouse_core::{Result, Role};
 use serde::Deserialize;
 
-use super::facts::{At, FIND_SERVER, Facts, NO_DISK, Place, ago, finding, many, percent, size};
+use super::facts::{At, FIND_SERVER, Facts, NO_DISK, Place, many, percent, size};
 use crate::Gaps;
+use crate::common::{ago, finding};
 
 pub(super) async fn data_disk(at: At<'_>) -> Result<Looked> {
     // A server that is down because its disk is missing must still be looked at.

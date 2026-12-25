@@ -8,8 +8,9 @@ use keephouse_core::text::brief;
 use keephouse_core::{Node, Result};
 use serde::Deserialize;
 
-use super::facts::{At, Shared, ago, finding};
+use super::facts::{At, Shared};
 use crate::ask_each;
+use crate::common::{ago, finding};
 
 const DAY: u64 = 86_400;
 
@@ -242,8 +243,8 @@ mod tests {
                 let rows = Rows { columns: columns.iter().map(ToString::to_string).collect(), rows: vec![row] };
                 move |_: &mut keephouse_testkit::Ask, _: &keephouse_core::sql::Query| Ok(rows.clone())
             };
-            let databases = vec![json!(100), json!([["app", 1]])];
-            sim.on_sql("SELECT uptime() ... FROM system.databases", one(&["uptime_secs", "databases"], databases));
+            let databases = one(&["databases"], vec![json!([["app", 1]])]);
+            sim.on_sql("SELECT groupArray(...) AS databases FROM system.databases", databases);
             sim.on_sql("CHECK GRANT ...", one(&["result"], vec![json!(1)]));
             sim.on_sql("SELECT sum(rows) ...", one(&["rows"], vec![json!(5)]));
             sim.on_sql("SELECT name FROM system.tables ...", |_, _| {

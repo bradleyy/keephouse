@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::ask::{Asker, Lines};
+use crate::common::{HIDES_TABLES, loaded};
 use crate::report::Limits;
 use crate::{no_machines, version_note};
 use keephouse_core::text::brief;
@@ -277,20 +278,13 @@ async fn tables(sql: &dyn Sql, node: &Node) -> Result<Tables> {
     struct Offset {
         utc_offset_secs: i64,
     }
-    // While tables load, and for good once one failed to load, a query on `system.replicas` hangs or
-    // fails, although the server answers everything else.
-    let loading = system::loading(sql, node).await?;
-    if loading.waiting > 0 {
-        return Err(Error::Other(format!("it is still loading its tables, {} jobs to go", loading.waiting).into()));
-    }
-    if loading.failed > 0 {
+    // Once a table failed to load, a query on `system.replicas` fails for good.
+    if loaded(sql, node).await?.failed > 0 {
         let reason = "some table failed to load, and ClickHouse then does not list any; kh doctor says which";
         return Err(Error::Other(reason.into()));
     }
     if !system::sees_every_table(sql, node).await? {
-        let reason = "the ClickHouse user may not see every table; grant it SHOW ON *.*, and drop row policies on system tables that apply \
-                      to it";
-        return Err(Error::Other(reason.into()));
+        return Err(Error::Other(HIDES_TABLES.into()));
     }
     let mut replicas = system::replicas(sql, node).await?;
     if replicas.iter().any(|r| r.log_entries_behind > Some(0)) {

@@ -12,14 +12,12 @@ pub(super) async fn mixed(look: &Look<'_>) -> Seen {
     let (answers, mut gaps) = look.servers_say(|node| look.basics(node)).await;
     let mut findings = Vec::new();
     findings.extend(judge_versions("ClickHouse", answers.iter().map(|(node, b)| (*node, b.version.as_str()))));
-    match look.ensemble().await {
-        Ok(ensemble) => {
-            ensemble.note_silent(look, &mut gaps);
-            let known = ensemble.statuses.iter().filter_map(|(id, s)| Some((id, s.as_ref().ok()?)));
-            let nodes = known.filter_map(|(id, s)| Some((look.keepers().into_iter().find(|n| n.id == *id)?, s)));
-            findings.extend(judge_versions("Keeper", nodes.map(|(node, s)| (node, s.version.as_str()))));
-        }
-        Err(error) => gaps.add("Keeper", error),
+    // Without one there is no Keeper to compare.
+    if let Ok(ensemble) = look.ensemble().await {
+        ensemble.note_silent(look, &mut gaps);
+        let known = ensemble.statuses.iter().filter_map(|(id, s)| Some((id, s.as_ref().ok()?)));
+        let nodes = known.filter_map(|(id, s)| Some((look.keepers().into_iter().find(|n| n.id == *id)?, s)));
+        findings.extend(judge_versions("Keeper", nodes.map(|(node, s)| (node, s.version.as_str()))));
     }
     look.allow_for(RESTARTS, &mut findings).await;
     (findings, gaps)
