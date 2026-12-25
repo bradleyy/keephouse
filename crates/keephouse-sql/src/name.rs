@@ -1,42 +1,11 @@
 //! Names of objects, as the server sees them.
 
-/// A name without its quotes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Name {
-    Plain(String),
-    /// The parameter in `{table:Identifier}`. The real name is only known when the statement runs.
-    Parameter(String),
-}
-
-/// The name of a table, view, database, user or any other object.
+/// The name of a table, view, database, user or any other object, without quotes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ObjectName {
     /// `None` when the statement does not say, and for objects that do not live in a database.
-    pub database: Option<Name>,
-    pub name: Name,
-}
-
-impl ObjectName {
-    /// A name in a string, such as the `'db.name'` of a dictionary or a SYSTEM command.
-    pub(crate) fn in_string(text: String) -> Self {
-        match text.split_once('.') {
-            Some((database, name)) if !name.contains('.') => {
-                Self { database: Some(Name::Plain(database.to_owned())), name: Name::Plain(name.to_owned()) }
-            }
-            _ => Self { database: None, name: Name::Plain(text) },
-        }
-    }
-
-    /// The name as `ENGINE = Alias` and `loop` take it: they cut it at the first dot, whatever the quotes say.
-    pub(crate) fn cut_at_first_dot(self) -> Self {
-        let text = match self {
-            Self { database: Some(Name::Plain(database)), name: Name::Plain(name) } => format!("{database}.{name}"),
-            Self { database: None, name: Name::Plain(name) } => name,
-            _ => return self,
-        };
-        let (database, name) = text.split_once('.').map_or((None, text.as_str()), |(db, name)| (Some(db), name));
-        Self { database: database.map(|db| Name::Plain(db.to_owned())), name: Name::Plain(name.to_owned()) }
-    }
+    pub database: Option<String>,
+    pub name: String,
 }
 
 /// The value of a string or quoted name. `None` for `x'41'` and `b'01'`, and for bytes that are not

@@ -4,189 +4,171 @@ expression: "report(&common::script(name))"
 ---
 1:1 SELECT 1
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 2:1 SELECT 'a\';b', '\\'
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 2:23 SELECT 'x''; -- y', "co;l", `b\`;t`, `d``;q`
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 3:1 SELECT $$a; 'b' -- c\n$$, $t_1$ x; $$ ; $t$ $t_1$
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 5:1 SELECT 1 AS a$b, 2 AS c$$
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 6:1 SELECT /* a; /* b; */ c; */ 1
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 7:1 SELECT 1
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 8:3 SELECT 2
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 9:3 SELECT 3
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 11:1 SELECT arrayMap(x->-x, [1]), 5-(-3), 3 − 1
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 12:1 SELECT ‘a;'b’ AS x, 1 AS “q;r”
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 13:1 SELECT '🎉;é' AS `naïve;`
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 14:1 SELECT x'3B', b'00111011', 0x1F, 1_000, 0b11, .5e-3, 1e+5, t.1.1, (1, (2, 3)).2.1 FROM (SELECT (1, 2
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 15:1 SELECT {a:String}, {b:Array(UInt8)}, {c : Map(String, Tuple(x UInt8, y String))}
   Select
   parameter a: String
   parameter b: Array(UInt8)
   parameter c: Map(String, Tuple(x UInt8, y String))
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 16:1 SELECT a ? 'x;' : 'y;', b::DateTime('UTC'), [1,2][1], map('a;', 1)['a;'] FROM (SELECT 1 a, '2020-01-
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 17:1 WITH 1 AS insert SELECT insert
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 18:1 (SELECT 1) UNION ALL (SELECT 2)
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 19:1 FROM t SELECT 1
   Select
-    reads [t]
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 20:1 SELECT count() FROM t GROUP BY parallel WITH TOTALS
   Select
-    reads [t]
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 21:1 SELECT count() FROM t GROUP BY parallel WITH ROLLUP
   Select
-    reads [t]
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 22:1 SELECT count() FROM t GROUP BY parallel WITH CUBE
   Select
-    reads [t]
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 23:1 SELECT insert INTO OUTFILE '/tmp/x' FORMAT CSV
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 24:1 SELECT　1
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 25:1 SELECT 2 INTO OUTFILE '/tmp/x;y' FORMAT CSV SETTINGS format_csv_delimiter = ';'
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 26:1 SET max_threads = 1, param_x = ';'
   Set
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 27:1 SET role = 1
   Set
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 28:1 USE shop
-  Use [shop]
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  Use
+  no ON CLUSTER
 
 29:1 SHOW TABLES
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 30:1 DESCRIBE TABLE t
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 31:1 EXISTS TABLE t
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 32:1 CHECK TABLE t
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 33:1 EXPLAIN PLAN header = 1, actions = 1 SELECT 1
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 34:1 EXPLAIN AST CREATE TABLE x (a Int8) ENGINE = Null
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 35:1 EXPLAIN INSERT INTO t SELECT 1 FORMAT Null
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 36:1 BEGIN TRANSACTION
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 36:20 COMMIT
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 36:28 ROLLBACK
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 37:1 SET TRANSACTION SNAPSHOT 1
-  Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  Set
+  no ON CLUSTER
 
 38:1 SHOW CREATE TABLE t FORMAT TSVRaw
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 39:1 CREATE TABLE a (x Int8) ENGINE = Null PARALLEL WITH CREATE TABLE b (x Int8) ENGINE = Null
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 40:1 EXECUTE AS ann SELECT 1
   Other
-    reads and what is unclear
-  cannot add ON CLUSTER: keephouse does not know this kind of statement; write the clause yourself
+  no ON CLUSTER
 
 41:1 SELECT 2
   Select
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER

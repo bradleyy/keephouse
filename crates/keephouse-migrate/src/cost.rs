@@ -19,9 +19,7 @@ use std::time::Duration;
 use keephouse_core::sql::{Query, Rows, ident, literal};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Refusal};
-use keephouse_sql::{
-    AlterCommand, AlterKind, Column, ColumnDefault, DefaultKind, Description, Kind, Name as Word, split,
-};
+use keephouse_sql::{AlterCommand, AlterKind, Column, ColumnDefault, DefaultKind, Description, Kind, split};
 
 pub(crate) use convert::Conversion;
 pub(crate) use live::Table;
@@ -234,7 +232,7 @@ fn work(action: &Action, step: &Step, table: &Table) -> Work {
 
 fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
     use AlterKind as A;
-    let named = &command.name.as_ref().and_then(word).unwrap_or_default();
+    let named = command.name.as_deref().unwrap_or_default();
     let read_by = |expression: Option<&String>| match expression {
         Some(text) => {
             let scan = Scan::new(text);
@@ -260,7 +258,6 @@ fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
         A::MaterializeProjection => read_by(table.projections.get(named)),
         A::Update => {
             let Some(set) = &command.updates else { return Work::Everything };
-            let set: Vec<String> = set.iter().filter_map(word).collect();
             // What is computed from these columns is written again with them.
             let more = table.indexes.values().chain(table.projections.values()).filter(|expression| {
                 let expression = Scan::new(expression);
@@ -269,7 +266,7 @@ fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
             more.map(|expression| read_by(Some(expression))).fold(Work::Columns(set.clone()), Work::with)
         }
         // To another table of the same server it only gets other names.
-        A::MovePartition if command.table.is_some() => Work::Nothing,
+        A::MovePartition if command.has_other_table => Work::Nothing,
         A::MovePartition if scan.has("TO SHARD") => Work::Unknown,
         A::MovePartition => Work::Partition,
         A::FetchPartition => Work::Unknown,
@@ -292,13 +289,6 @@ fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
     }
 }
 
-fn word(name: &Word) -> Option<String> {
-    match name {
-        Word::Plain(name) => Some(name.clone()),
-        Word::Parameter(_) => None,
-    }
-}
-
 /// The columns that an ALTER modifies or a CREATE TABLE lists. `None` when keephouse cannot make them out.
 fn stated(step: &Step) -> Option<Vec<Column>> {
     let found = described(step)?;
@@ -316,8 +306,7 @@ fn stated_type(column: &Column) -> Option<String> {
 
 /// The column as the table has it now.
 fn live<'a>(table: &'a Table, stated: &Column) -> Option<&'a live::Column> {
-    let name = word(&stated.name)?;
-    table.columns.iter().find(|column| column.name == name)
+    table.columns.iter().find(|column| column.name == stated.name)
 }
 
 /// The columns that get another type.

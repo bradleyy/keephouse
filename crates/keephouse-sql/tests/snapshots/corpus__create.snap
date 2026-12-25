@@ -24,7 +24,6 @@ expression: "report(&common::script(name))"
 
 21:1 CREATE TABLE t AS shop.events ENGINE = Distributed('{cluster}', currentDatabase(), events, cityHash6
   Create(Table) [t] engine=Distributed
-    reads [events]
   CREATE TABLE t<< ON CLUSTER 'new'>> AS shop.events ENGI
 
 22:1 CREATE TABLE t AS numbers(10)
@@ -45,43 +44,42 @@ expression: "report(&common::script(name))"
 
 26:1 CREATE TABLE t CLONE AS shop.events
   Create(Table) [t]
-    reads [shop].[events]
-  cannot add ON CLUSTER: ClickHouse does not take it with CLONE AS, which could duplicate rows; create an empty table ON CLUSTER, then copy the rows on one replica of each shard
+  no ON CLUSTER
 
 27:1 CREATE TABLE t (a Int8) ENGINE = MergeTree ORDER BY a AS SELECT clone AS a FROM (SELECT 1 AS clone)
   Create(Table) [t] engine=MergeTree
   CREATE TABLE t<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
 
 28:1 CREATE TABLE {table:Identifier} (a Int8) ENGINE = Memory
-  Create(Table) [{table}] engine=Memory
+  Other
   parameter table: Identifier
-  E {table:Identifier}<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+  no ON CLUSTER
 
 29:1 CREATE TABLE {db:Identifier}.{table:Identifier} (a Int8) ENGINE = Memory
-  Create(Table) [{db}].[{table}] engine=Memory
+  Other
   parameter db: Identifier
   parameter table: Identifier
-  }.{table:Identifier}<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+  no ON CLUSTER
 
 30:1 CREATE TEMPORARY TABLE t (a Int8) ENGINE = Memory
-  Create(Table) [t] temporary engine=Memory
-  cannot add ON CLUSTER: temporary tables and views exist in one session only
+  Temporary
+  no ON CLUSTER
 
 31:1 ATTACH TABLE t
-  Attach(Table) [t]
-  ATTACH TABLE t<< ON CLUSTER 'new'>>
+  Attach
+  no ON CLUSTER
 
 32:1 ATTACH TABLE shop.t UUID '00000000-0000-0000-0000-000000000001' (a Int8) ENGINE = Memory
-  Attach(Table) [shop].[t] engine=Memory
-  0-0000-000000000001'<< ON CLUSTER 'new'>> (a Int8) ENGINE = M
+  Attach
+  no ON CLUSTER
 
 33:1 ATTACH TABLE t FROM '/data/t' (a Int8) ENGINE = File(CSV)
-  Attach(Table) [t] engine=File
-  BLE t FROM '/data/t'<< ON CLUSTER 'new'>> (a Int8) ENGINE = F
+  Attach
+  no ON CLUSTER
 
 34:1 ATTACH TABLE t AS NOT REPLICATED
-  Attach(Table) [t]
-   t AS NOT REPLICATED<< ON CLUSTER 'new'>>
+  Attach
+  no ON CLUSTER
 
 35:1 create table T/**/on/**/cluster/**/C/**/(a Int8)engine=Memory
   Create(Table) [T] engine=Memory cluster=C
@@ -93,7 +91,6 @@ expression: "report(&common::script(name))"
 
 39:1 CREATE OR REPLACE VIEW shop.v ON CLUSTER c AS SELECT * FROM t WHERE a = {a:Int8}
   Create(View) [shop].[v] or_replace cluster=c
-    reads [t]
   parameter a: Int8
    REPLACE VIEW shop.v<< ON CLUSTER 'new'>> AS SELECT * FROM t 
 
@@ -103,7 +100,6 @@ expression: "report(&common::script(name))"
 
 41:1 CREATE MATERIALIZED VIEW v TO shop.t (a UInt64) AS SELECT sumState(x) AS a FROM src GROUP BY y
   Create(MaterializedView) [v]
-    reads [src]
    MATERIALIZED VIEW v<< ON CLUSTER 'new'>> TO shop.t (a UInt64
 
 42:1 CREATE MATERIALIZED VIEW IF NOT EXISTS v ENGINE = AggregatingMergeTree ORDER BY a POPULATE AS SELECT
@@ -123,12 +119,12 @@ expression: "report(&common::script(name))"
    MATERIALIZED VIEW v<< ON CLUSTER 'new'>> REFRESH AFTER 1 DAY
 
 46:1 ATTACH MATERIALIZED VIEW v UUID '00000000-0000-0000-0000-000000000001' TO INNER UUID '00000000-0000-
-  Attach(MaterializedView) [v] engine=Memory
-  0-0000-000000000001'<< ON CLUSTER 'new'>> TO INNER UUID '0000
+  Attach
+  no ON CLUSTER
 
 47:1 CREATE TEMPORARY VIEW v AS SELECT 1
-  Create(View) [v] temporary
-  cannot add ON CLUSTER: temporary tables and views exist in one session only
+  Temporary
+  no ON CLUSTER
 
 50:1 CREATE DATABASE shop
   Create(Database) [shop]
@@ -139,12 +135,11 @@ expression: "report(&common::script(name))"
   E IF NOT EXISTS shop<< ON CLUSTER 'new'>> ENGINE = Replicated
 
 52:1 ATTACH DATABASE shop ENGINE = Atomic
-  Attach(Database) [shop] engine=Atomic
-  ATTACH DATABASE shop<< ON CLUSTER 'new'>> ENGINE = Atomic
+  Attach
+  no ON CLUSTER
 
 53:1 CREATE DICTIONARY d (id UInt64, name String DEFAULT '?;' EXPRESSION upper(name) HIERARCHICAL)\nPRIMA
   Create(Dictionary) [d]
-    reads and what is unclear
   CREATE DICTIONARY d<< ON CLUSTER 'new'>> (id UInt64, name St
 
 55:1 CREATE OR REPLACE DICTIONARY shop.d ON CLUSTER c (id UInt64) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FL

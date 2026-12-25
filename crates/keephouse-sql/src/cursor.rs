@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::lexer::{Token, TokenKind};
-use crate::name::{Name, ObjectName, unquote};
+use crate::name::{ObjectName, unquote};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Cursor<'a> {
@@ -36,13 +36,6 @@ impl<'a> Cursor<'a> {
 
     pub fn back(&mut self) {
         self.at = self.at.saturating_sub(1);
-    }
-
-    /// Without the `COMMENT 'x'` that ends some statements.
-    pub fn without_comment(self) -> Self {
-        let [.., before, last] = self.tokens else { return self };
-        let is_comment = last.kind == TokenKind::String && self.text(*before).eq_ignore_ascii_case("COMMENT");
-        self.until(self.tokens.len() - if is_comment { 2 } else { 0 })
     }
 
     /// Move past one token, or past a whole bracketed group.
@@ -129,11 +122,6 @@ impl<'a> Cursor<'a> {
     pub fn since(&self, start: &Self) -> Range<usize> {
         let first = start.peek().map_or(self.text.len(), |t| t.start);
         first..self.tokens[..self.at.min(self.tokens.len())].last().map_or(first, |t| t.end.max(first))
-    }
-
-    /// The bytes of everything that is left.
-    pub fn rest(&self) -> Range<usize> {
-        Self { at: self.tokens.len(), ..*self }.since(self)
     }
 
     pub fn slice(&self, bytes: Range<usize>) -> &'a str {
@@ -233,37 +221,20 @@ impl<'a> Cursor<'a> {
         Some((self.text(name), kind))
     }
 
-    pub fn name(&mut self) -> Option<Name> {
-        if let Some((name, _)) = self.parameter() {
-            return Some(Name::Parameter(name.to_owned()));
-        }
-        self.identifier().map(Name::Plain)
-    }
-
     /// `[database.]name`. Data lakes have dots in table names, so in `a.b.c` the table is `b.c`.
     pub fn object_name(&mut self) -> Option<ObjectName> {
-        let first = self.name()?;
+        let first = self.identifier()?;
         if !self.sign(".") {
             return Some(ObjectName { database: None, name: first });
         }
-        let mut name = self.name()?;
-        while self.sign(".") {
-            name = match (name, self.name()?) {
-                (Name::Plain(a), Name::Plain(b)) => Name::Plain(format!("{a}.{b}")),
-                _ => return None,
-            };
-        }
-        Some(ObjectName { database: Some(first), name })
+        Some(ObjectName { database: Some(first), name: self.dotted_name()? })
     }
 
     /// The name of a column, index or projection. The parts of a nested column are joined by dots.
-    pub fn column_name(&mut self) -> Option<Name> {
-        let mut name = self.name()?;
+    pub fn dotted_name(&mut self) -> Option<String> {
+        let mut name = self.identifier()?;
         while self.sign(".") {
-            name = match (name, self.name()?) {
-                (Name::Plain(a), Name::Plain(b)) => Name::Plain(format!("{a}.{b}")),
-                _ => return None,
-            };
+            name = format!("{name}.{}", self.identifier()?);
         }
         Some(name)
     }

@@ -136,7 +136,7 @@ fn statement() -> impl Strategy<Value = String> {
 fn known() -> impl Strategy<Value = String> {
     let all: Vec<String> = common::SCRIPTS
         .iter()
-        .chain(&["reads", "states"])
+        .chain(&["states"])
         .flat_map(|name| split(&common::script(name)).unwrap().iter().map(|s| s.text.to_owned()).collect::<Vec<_>>())
         .collect();
     select(all)
@@ -154,15 +154,9 @@ fn words(text: &str) -> String {
     (0..tokens.len()).map(|at| tokens.text(at)).collect::<Vec<_>>().join(" ")
 }
 
-/// A description without places and spacing, and next to it what is at the places.
-fn comparable(statement: &Statement<'_>) -> (Description, Vec<String>) {
+/// A description without spacing.
+fn comparable(statement: &Statement<'_>) -> Description {
     let mut d = statement.describe();
-    let mut places = Vec::new();
-    let mut take = |place: &mut std::ops::Range<usize>| {
-        places.push(words(&statement.text[std::mem::take(place)]));
-    };
-    d.reads.sources.iter_mut().for_each(|source| take(&mut source.at));
-    d.reads.unclear.iter_mut().for_each(take);
     let shorten = |column: &mut Column| {
         let default = column.default.as_mut().and_then(|default| default.expression.as_mut());
         for text in default.into_iter().chain(&mut column.type_name).chain(&mut column.ttl) {
@@ -170,10 +164,7 @@ fn comparable(statement: &Statement<'_>) -> (Description, Vec<String>) {
         }
     };
     d.columns.iter_mut().flatten().chain(d.commands.iter_mut().filter_map(|c| c.column.as_mut())).for_each(shorten);
-    for rule in d.ttl.iter_mut().chain(d.commands.iter_mut().filter_map(|c| c.ttl.as_mut())).flatten() {
-        rule.expression = words(&rule.expression);
-    }
-    (d, places)
+    d
 }
 
 fn check_tokens(text: &str) {
@@ -288,16 +279,8 @@ proptest! {
         let statement = only(&sql);
         let Ok(rewritten) = statement.with_on_cluster(&cluster) else { return Ok(()) };
         let new = only(&rewritten);
-        let (mut expected, places) = comparable(&statement);
-        expected.on_cluster = Some(cluster.clone());
-        let (found, new_places) = comparable(&new);
-        prop_assert_eq!(found, expected);
-        // Only what is unclear as a whole has the clause in it.
-        let has_clause = |place: &String| place.contains("ON CLUSTER");
-        for (place, new_place) in places.iter().zip(&new_places) {
-            prop_assert!(place == new_place || has_clause(new_place), "{} {}", place, new_place);
-        }
-        prop_assert_eq!(places.len(), new_places.len());
+        let expected = Description { on_cluster: Some(cluster.clone()), ..comparable(&statement) };
+        prop_assert_eq!(comparable(&new), expected);
         prop_assert_eq!(new.with_on_cluster(&cluster).unwrap(), rewritten.clone());
 
         // Take the clause out again, or put the old name back.

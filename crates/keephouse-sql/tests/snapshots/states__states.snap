@@ -89,7 +89,6 @@ CREATE TABLE a (d Date /* , no Int8 */, -- x Int8,
     column d <Date>
     column x <Int8> Default <4>
     column y <Int8>
-    ttl Delete <d /* TO DISK 'x' */ + INTERVAL 1 DAY>
 CREATE TABLE a (x Int8, y Int8, INDEX i x TYPE minmax GRANULARITY 2, CONSTRAINT c CHECK x > 1, PROJECTION p (SELECT x ORDER BY y), PRIMARY KEY (x)) ENGINE = MergeTree ORDER BY x
     column x <Int8>
     column y <Int8>
@@ -122,127 +121,93 @@ CREATE TABLE a (d Date, x Int8, y Int8) ENGINE = MergeTree ORDER BY x TTL d + IN
     column d <Date>
     column x <Int8>
     column y <Int8>
-    ttl Delete <d + INTERVAL 1 DAY>
 CREATE TABLE a (d Date, x Int8, y Int8) ENGINE = MergeTree ORDER BY x TTL d + INTERVAL 1 DAY DELETE, d + INTERVAL 2 DAY DELETE WHERE y = 1 AND x IN (1, 2), d + toIntervalDay(3) WHERE y = 2 SETTINGS index_granularity = 1
     column d <Date>
     column x <Int8>
     column y <Int8>
-    ttl Delete <d + INTERVAL 1 DAY>, Delete <d + INTERVAL 2 DAY>, Delete <d + toIntervalDay(3)>
 CREATE TABLE a (d Date, x Int8, y Int8) ENGINE = MergeTree ORDER BY x TTL d + INTERVAL 1 DAY TO DISK 'default', d + INTERVAL 2 DAY TO VOLUME 'default', d + INTERVAL 1 WEEK RECOMPRESS CODEC(ZSTD(9), LZ4)
     column d <Date>
     column x <Int8>
     column y <Int8>
-    ttl ToDisk <d + INTERVAL 1 DAY>, ToVolume <d + INTERVAL 2 DAY>, Recompress <d + INTERVAL 1 WEEK>
 CREATE TABLE a (d Date, x Int8, y Int8) ENGINE = MergeTree ORDER BY (x, d) TTL d + INTERVAL 1 DAY GROUP BY x, d SET y = max(y), d + INTERVAL 2 DAY
     column d <Date>
     column x <Int8>
     column y <Int8>
-    ttl GroupBy <d + INTERVAL 1 DAY>, Delete <d + INTERVAL 2 DAY>
 CREATE TABLE a (d Date, x Int8, y Int8) ENGINE = MergeTree ORDER BY x TTL d + INTERVAL 1 DAY GROUP BY x SET y = max(y), d = min(d)
     column d <Date>
     column x <Int8>
     column y <Int8>
-    ttl GroupBy <d + INTERVAL 1 DAY>
 CREATE TABLE a (d Date, x Int8, y Int8) ENGINE = MergeTree ORDER BY x TTL d + INTERVAL 1 DAY TO DISK IF EXISTS 'none', toDate('2020-01-01') + x
     column d <Date>
     column x <Int8>
     column y <Int8>
-    ttl ToDisk <d + INTERVAL 1 DAY>, Delete <toDate('2020-01-01') + x>
 CREATE TABLE a AS b
-    as Table(ObjectName { database: None, name: Plain("b") })
 CREATE TABLE a AS shop.b ENGINE = Memory
-    as Table(ObjectName { database: Some(Plain("shop")), name: Plain("b") })
 CREATE TABLE a CLONE AS shop.b
-    as Clone(ObjectName { database: Some(Plain("shop")), name: Plain("b") })
+    filled
 CREATE TABLE a CLONE AS b ENGINE = MergeTree ORDER BY x
-    as Clone(ObjectName { database: None, name: Plain("b") })
+    filled
 CREATE TABLE a AS remote('h', shop.t)
-    as Function
 CREATE TABLE a AS numbers(3)
-    as Function
 CREATE TABLE a ENGINE = Memory AS SELECT 1 AS x
-    as Query
+    filled
 CREATE TABLE a ENGINE = Memory AS (SELECT 1 AS x UNION ALL SELECT 2)
-    as Query
+    filled
 CREATE TABLE a ENGINE = Memory AS WITH q AS (SELECT 1) SELECT * FROM q
-    as Query
+    filled
 CREATE TABLE a (x Int8, y Int8 DEFAULT 1) ENGINE = Memory AS SELECT 1 AS x, 2 AS y
-    as Query
+    filled
     column x <Int8>
     column y <Int8> Default <1>
 CREATE TABLE a ENGINE = Memory EMPTY AS SELECT 1 AS x
-    as EmptyQuery
 CREATE TABLE empty ENGINE = Memory AS SELECT 1 AS x
-    as Query
+    filled
 CREATE TABLE a ENGINE = MergeTree ORDER BY empty AS SELECT 1 AS empty
-    as Query
+    filled
 CREATE TABLE a (empty Int8) ENGINE = MergeTree ORDER BY empty EMPTY AS SELECT 1 AS empty
-    as EmptyQuery
     column empty <Int8>
 CREATE TABLE a (x Int8) ENGINE = MergeTree ORDER BY x TTL toDate(x) EMPTY AS SELECT 1 AS x
-    as EmptyQuery
     column x <Int8>
-    ttl Delete <toDate(x)>
 CREATE OR REPLACE TABLE a (x Int8) ENGINE = Memory
     column x <Int8>
 CREATE TABLE IF NOT EXISTS a ON CLUSTER c (x Int8 DEFAULT 1) ENGINE = Memory
     column x <Int8> Default <1>
 ATTACH TABLE a (x Int8 DEFAULT 1) ENGINE = Memory
-    column x <Int8> Default <1>
 CREATE VIEW v AS SELECT 1
-    as Query
 CREATE VIEW v (x Int8) AS SELECT 1
-    as Query
     column x <Int8>
 CREATE VIEW v (a, `b c`) AS SELECT 1, 2
-    as Query
     column a
     column b c
 CREATE OR REPLACE VIEW v AS SELECT 1 COMMENT 'c'
-    as Query
 CREATE MATERIALIZED VIEW v TO shop.t AS SELECT 1
-    as Query
     to shop.t
 CREATE MATERIALIZED VIEW v TO t (x Int8, y String) AS SELECT 1
-    as Query
     to t
     column x <Int8>
     column y <String>
 CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY x POPULATE AS SELECT 1 AS x
     populate
-    as Query
 CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY x TTL d + INTERVAL 1 DAY SETTINGS index_granularity = 1 POPULATE AS SELECT 1 AS x
     populate
-    as Query
-    ttl Delete <d + INTERVAL 1 DAY>
 CREATE MATERIALIZED VIEW v (populate Int8) ENGINE = MergeTree ORDER BY populate AS SELECT 1 AS populate
-    as Query
     column populate <Int8>
 CREATE MATERIALIZED VIEW populate ENGINE = Memory AS SELECT 1 AS populate
-    as Query
 CREATE MATERIALIZED VIEW v ENGINE = Memory AS SELECT populate FROM t
-    as Query
 CREATE MATERIALIZED VIEW v ENGINE = Memory EMPTY AS SELECT 1
-    as EmptyQuery
 CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR ENGINE = Memory AS SELECT 1
     refresh
-    as Query
 CREATE MATERIALIZED VIEW v REFRESH AFTER 1 HOUR APPEND TO shop.t EMPTY AS SELECT 1
     refresh
-    as EmptyQuery
     to shop.t
 CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY OFFSET 1 HOUR DEPENDS ON x, shop.y SETTINGS refresh_retries = 1 TO t AS SELECT 1
     refresh
-    as Query
     to t
 CREATE MATERIALIZED VIEW refresh TO t AS SELECT 1
-    as Query
     to t
 CREATE MATERIALIZED VIEW v TO t SQL SECURITY DEFINER AS SELECT 1
-    as Query
     to t
 CREATE MATERIALIZED VIEW v TO t DEFINER = ann SQL SECURITY DEFINER AS SELECT 1
-    as Query
     to t
 ALTER TABLE t ADD COLUMN x Int8
     AddColumn column x <Int8>
@@ -292,37 +257,37 @@ ALTER TABLE t ALTER COLUMN b TYPE Int64 DEFAULT 4, ALTER COLUMN s DEFAULT 'q'
     ModifyColumn column b <Int64> Default <4>
     ModifyColumn column s Default <'q'>
 ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY
-    ModifyTtl ttl Delete <d + INTERVAL 1 DAY>
+    ModifyTtl deletes
 ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY DELETE WHERE b = 1, d + INTERVAL 2 DAY TO DISK 'default'
-    ModifyTtl ttl Delete <d + INTERVAL 1 DAY>, ToDisk <d + INTERVAL 2 DAY>
+    ModifyTtl deletes
 ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY TO VOLUME 'default', d + INTERVAL 2 DAY RECOMPRESS CODEC(ZSTD(1))
-    ModifyTtl ttl ToVolume <d + INTERVAL 1 DAY>, Recompress <d + INTERVAL 2 DAY>
+    ModifyTtl
 ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY GROUP BY a SET b = max(b), d = any(d)
-    ModifyTtl ttl GroupBy <d + INTERVAL 1 DAY>
+    ModifyTtl deletes
 ALTER TABLE t ADD COLUMN x Int8, MODIFY TTL d + INTERVAL 1 DAY
     AddColumn column x <Int8>
-    ModifyTtl ttl Delete <d + INTERVAL 1 DAY>
+    ModifyTtl deletes
 ALTER TABLE t REMOVE TTL
     RemoveTtl
 ALTER TABLE t MATERIALIZE TTL
     MaterializeTtl
 ALTER TABLE t UPDATE b = 1 WHERE a = 1
-    Update updates [Plain("b")]
+    Update updates ["b"]
 ALTER TABLE t UPDATE b = b + 1, s = 'x, d = 1' WHERE a IN (1, 2), DELETE WHERE b = 1
-    Update updates [Plain("b"), Plain("s")]
+    Update updates ["b", "s"]
     Delete
 ALTER TABLE t UPDATE `s` = 'x', b = (SELECT 1) IN PARTITION 1 WHERE a = 1
-    Update updates [Plain("s"), Plain("b")]
+    Update updates ["s", "b"]
 ALTER TABLE t UPDATE b = 1 IN PARTITION ID 'x' WHERE 1
-    Update updates [Plain("b")]
+    Update updates ["b"]
 ALTER TABLE t REPLACE PARTITION 1 FROM shop.u
-    ReplacePartition table shop.u
+    ReplacePartition with another table
 ALTER TABLE t ATTACH PARTITION tuple() FROM u
-    AttachPartitionFrom table u
+    AttachPartitionFrom with another table
 ALTER TABLE t ATTACH PARTITION ALL FROM `odd name`
-    AttachPartitionFrom table odd name
+    AttachPartitionFrom with another table
 ALTER TABLE t MOVE PARTITION 1 TO TABLE shop.u
-    MovePartition table shop.u
+    MovePartition with another table
 ALTER TABLE t MOVE PARTITION 1 TO DISK 'default'
     MovePartition
 UPDATE t SET b = 1 WHERE a = 1
