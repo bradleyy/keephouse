@@ -3,13 +3,12 @@
 //! Every node is asked on its own, never through `remote_servers`, because that may be what is broken.
 //! What only takes time after a restart is reported as information, not as a problem. And a cluster in use
 //! changes between two answers: a table that is being created exists on some nodes only. So a finding
-//! counts when two looks in a row show it, a few seconds apart, and what one look could not see may show in the next.
+//! counts when two looks show it, a few seconds apart.
 
 mod ddl;
 mod drift;
 mod facts;
 mod identity;
-mod interserver;
 mod keeper;
 mod parts;
 mod replicas;
@@ -31,7 +30,7 @@ use facts::{Look, Shared};
 
 #[must_use]
 pub fn checks() -> Vec<Box<dyn Check>> {
-    let shared = Arc::<[Shared; 3]>::default();
+    let shared = Arc::<[Shared; 2]>::default();
     let check = |id, about, make| -> Box<dyn Check> { Box::new(Entry { id, about, make, shared: shared.clone() }) };
     vec![
         check("replication/unreplicated-table", "tables whose rows are on one machine only", |l| {
@@ -47,9 +46,6 @@ pub fn checks() -> Vec<Box<dyn Check>> {
         check("replication/ghost-replica", "replicas in Keeper without a machine", |l| Box::pin(replicas::ghosts(l))),
         check("replication/different-paths", "copies of a table that do not replicate to each other", |l| {
             Box::pin(replicas::different_paths(l))
-        }),
-        check("replication/interserver", "servers that cannot copy data from each other", |l| {
-            Box::pin(interserver::unreachable(l))
         }),
         check("schema/drift", "tables, views and functions that differ between nodes", |l| Box::pin(drift::schema(l))),
         check("access/drift", "users and grants that differ between nodes, except for passwords", |l| {
@@ -68,7 +64,7 @@ pub fn checks() -> Vec<Box<dyn Check>> {
         check("keeper/reconfiguration", "Keeper members can be replaced without downtime", |l| {
             Box::pin(keeper::reconfiguration(l))
         }),
-        check("cluster/macros", "shard and replica macros that are missing, shared or changed", |l| {
+        check("cluster/macros", "shard and replica macros that are missing or shared", |l| {
             Box::pin(identity::macros(l))
         }),
         check("cluster/remote-servers", "nodes that see the cluster differently", |l| {
@@ -79,16 +75,12 @@ pub fn checks() -> Vec<Box<dyn Check>> {
             Box::pin(identity::auto_scaling(l))
         }),
         check("cluster/versions", "nodes on different versions", |l| Box::pin(versions::mixed(l))),
-        check("cluster/compatibility-pin", "old servers are protected from new data formats", |l| {
-            Box::pin(versions::compatibility_pin(l))
-        }),
-        check("cluster/clocks", "clocks and time zones that differ", |l| Box::pin(versions::clocks(l))),
+        check("cluster/clocks", "time zones that differ", |l| Box::pin(versions::time_zones(l))),
     ]
 }
 
 const BETWEEN_LOOKS: Duration = Duration::from_secs(5);
-/// A look that takes longer has met a server that keeps us waiting. The next one would wait as long, and a check does not
-/// have the time for that.
+/// A look that takes longer has met a server that keeps us waiting, and a check has no time to wait for it twice.
 const SLOW: Duration = Duration::from_secs(15);
 
 /// What a check found, and where it could not look.
@@ -99,7 +91,7 @@ struct Entry {
     about: &'static str,
     make: for<'a> fn(&'a Look<'a>) -> BoxFuture<'a, Seen>,
     /// For each look.
-    shared: Arc<[Shared; 3]>,
+    shared: Arc<[Shared; 2]>,
 }
 
 #[async_trait]
@@ -114,43 +106,25 @@ impl Check for Entry {
 
     async fn run(&self, cx: &CheckCx) -> Result<Looked> {
         let cx = &with_unique_names(cx);
-        let [first, second, third] = &*self.shared;
+        let [first, second] = &*self.shared;
         let started = Instant::now();
         let first = Look::new(cx, first, None);
         let (mut findings, mut gaps) = (self.make)(&first).await;
         if !findings.is_empty() || (!gaps.is_empty() && started.elapsed() < SLOW) {
             gaps.so_far(&findings);
             tokio::time::sleep(BETWEEN_LOOKS).await;
-            let before = std::mem::take(&mut findings);
-            let unseen = std::mem::take(&mut gaps);
-            let second = Look::new(cx, second, Some(&first));
-            (findings, gaps) = (self.make)(&second).await;
-            // What the first look could not see may have been there all the time, or be over in a moment. A third look tells.
-            let is_unclear = !unseen.is_empty() && !findings.iter().all(|finding| is_among(&before, finding));
-            gaps.keep_unseen(unseen);
-            if is_unclear {
-                gaps.so_far(&findings);
-                tokio::time::sleep(BETWEEN_LOOKS).await;
-                let (after, more) = (self.make)(&Look::new(cx, third, Some(&second))).await;
-                let seen = findings.len();
-                findings.retain(|finding| is_among(&before, finding) || is_among(&after, finding));
-                // One that did not show again is over, or this look could not see it.
-                if findings.len() < seen {
-                    gaps.add_new(more);
-                }
-            } else {
-                findings.retain(|finding| is_among(&before, finding));
-            }
+            let (before, unseen) = (findings, gaps);
+            (findings, gaps) = (self.make)(&Look::new(cx, second, Some(&first))).await;
+            let seen = findings.len();
+            findings.retain(|finding| before.iter().any(|b| b.subject == finding.subject));
+            // The first look may have missed what is new now, so the check has not passed.
+            gaps.keep(unseen, findings.len() < seen);
         }
         for finding in &mut findings {
             self.id.clone_into(&mut finding.check);
         }
         Ok(gaps.finish(findings))
     }
-}
-
-fn is_among(findings: &[Finding], finding: &Finding) -> bool {
-    findings.iter().any(|f| f.subject == finding.subject)
 }
 
 /// The checks compare servers by name, and nothing keeps the Name tags of two machines apart.
@@ -255,28 +229,18 @@ mod tests {
     async fn the_second_look_drops_what_is_over_and_nothing_else() {
         const LOADS: (&str, &str) = ("it is still loading its tables", "s1r1");
         type Case = (&'static [Told], &'static [&'static str], &'static [&'static str]);
-        let cases: [Case; 17] = [
+        let cases: [Case; 13] = [
             (&[&[("info", "a"), ("info", "b")], &[("info", "b")]], &["b"], &[]),
-            // Seen for the first time by a look that could see no more than the one before.
             (&[&[("info", "a")], &[("info", "a"), ("critical", "b")]], &["a"], &[]),
-            // The first look could not see everything, so a third one tells what lasts.
-            (&[&[("info", "a"), LOADS], &[("info", "a"), ("critical", "b")], &[("critical", "b")]], &["a", "b"], &[]),
-            (&[&[("info", "a"), LOADS], &[("info", "a"), ("critical", "b")], &[("critical", "c")]], &["a"], &[]),
-            (
-                &[&[("info", "a"), LOADS], &[("critical", "b")], &[("critical", "b"), ("no answer", "s1r2")]],
-                &["b"],
-                &[],
-            ),
-            (&[&[("info", "a"), LOADS], &[("critical", "b")], &[("no answer", "s1r2")]], &[], &["s1r2"]),
-            (&[&[("info", "a"), LOADS], &[("critical", "b"), LOADS], &[]], &[], &["s1r1"]),
+            // The first look could not see everything, so nobody knows whether b lasts.
+            (&[&[("info", "a"), LOADS], &[("info", "a"), ("critical", "b")]], &["a"], &["s1r1"]),
+            (&[&[LOADS], &[("critical", "b")]], &[], &["s1r1"]),
             (&[&[("info", "a"), LOADS], &[LOADS]], &[], &["s1r1"]),
-            // A look that found nothing, but could not see everything.
             (&[&[LOADS], &[]], &[], &[]),
             (&[&[LOADS], &[LOADS]], &[], &["s1r1"]),
             // There is no time to wait for a server again, unless there is a finding to confirm.
             (&[&[("waits", ""), LOADS]], &[], &["s1r1"]),
             (&[&[("waits", ""), LOADS, ("info", "a")], &[("info", "a")]], &["a"], &[]),
-            (&[&[LOADS], &[("critical", "b")], &[("critical", "b")]], &["b"], &[]),
             (&[&[("info", "a"), LOADS], &[("no answer", "s1r2")]], &[], &["s1r2"]),
             // The second look saw nothing at all, so not s1r1 either.
             (&[&[("info", "a"), LOADS], &[("Keeper is away", "")]], &[], &["everything", "s1r1"]),
@@ -303,17 +267,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_look_that_never_ends_leaves_what_the_ones_before_saw() {
-        let first: Told = &[("critical", "app.a on s1r1"), ("no answer", "s1r2")];
-        let second: Told = &[("critical", "app.b on s1r2"), ("no answer", "s1r1")];
-        for (looks, subject, place) in
-            [(vec![first], "app.a on s1r1", "s1r2"), (vec![first, second], "app.b on s1r2", "s1r1")]
-        {
-            let report = report([looks, vec![&[("never ends", "")]]].concat()).await;
-            let found = &report.problems[0].findings[0];
-            assert_eq!(found.subject, subject);
-            assert_eq!(found.evidence, ["seen once: there was no time left to look again"]);
-            assert!(report.unchecked.iter().any(|gap| gap.places == [place]), "{:?}", report.unchecked);
-        }
+    async fn a_look_that_never_ends_leaves_what_the_first_saw() {
+        let report = report(vec![&[("critical", "a"), ("no answer", "s1r2")], &[("never ends", "")]]).await;
+        let found = &report.problems[0].findings[0];
+        assert_eq!(found.subject, "a");
+        assert_eq!(found.evidence, ["seen once: there was no time left to look again"]);
+        assert!(report.unchecked.iter().any(|gap| gap.places == ["s1r2"]), "{:?}", report.unchecked);
     }
 }

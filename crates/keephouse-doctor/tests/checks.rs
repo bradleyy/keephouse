@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{LOADER, Told, cluster, replicas, row};
@@ -410,36 +410,6 @@ async fn the_log_of_backups_is_read_as_far_back_as_the_limit_allows() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn servers_that_were_not_probed_are_a_gap() {
-    let probed = async |active: bool| {
-        let sim = known_cluster();
-        sim.on_sql("SELECT value FROM system.zookeeper WHERE path = ...", |_, _| {
-            Ok(row(&[("value", json!("host: x\nport: 9009\nscheme: http"))]))
-        });
-        let probes = Arc::new(AtomicU32::new(0));
-        let count = probes.clone();
-        sim.on_sql("SELECT * FROM url(...)", move |ask, _| {
-            count.fetch_add(1, Ordering::Relaxed);
-            let node = ask.machine().name().into();
-            Err(Error::Sql { node, code: Some(86), message: "No part (NO_SUCH_DATA_PART)".into() })
-        });
-        replicas(&sim, move |name| {
-            let shard = &name[..2];
-            let is_active = |replica: &str| active || name.ends_with(replica);
-            let peers = json!({format!("{shard}r1"): is_active("r1"), format!("{shard}r2"): is_active("r2")});
-            vec![("replica_is_active", peers)]
-        });
-        let report = ask(&sim.check_cx(), "replication/interserver").await;
-        (told(&report), report, probes.load(Ordering::Relaxed))
-    };
-    let (told, _, probes) = probed(true).await;
-    assert_eq!((told, probes), (vec![], 4));
-    let (told, report, probes) = probed(false).await;
-    assert_eq!((told, probes), (vec!["gap s1r1, s1r2, s2r1, s2r2".into()], 0));
-    has_gap(&report, "Keeper does not list its replica of `app`.`events` as active");
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_table_without_keeper_says_nothing_about_its_queue_or_its_age() {
     let sim = known_cluster();
     replicas(&sim, |name| match name {
@@ -457,7 +427,7 @@ async fn a_table_without_keeper_says_nothing_about_its_queue_or_its_age() {
     ] {
         sim.on_sql(hopeless, |_, _| Ok(Rows::default()));
     }
-    for id in ["different-paths", "ghost-replica", "interserver", "lag", "lost-parts", "parts-nobody-has"] {
+    for id in ["different-paths", "ghost-replica", "lag", "lost-parts", "parts-nobody-has"] {
         let report = ask(&sim.check_cx(), &format!("replication/{id}")).await;
         let gap = report.unchecked.iter().find(|gap| gap.reason.contains("1 table(s) get no answer from Keeper"));
         assert_eq!(gap.map(|gap| &gap.places[..]), Some(&["s1r1".to_owned()][..]), "{id}: {report:#?}");
@@ -473,13 +443,10 @@ async fn a_table_without_keeper_says_nothing_about_its_queue_or_its_age() {
 /// another one, and still the checks have to come to an end with their answers.
 #[tokio::test(start_paused = true)]
 async fn a_table_that_is_without_keeper_for_a_moment_is_no_gap() {
-    const CHECKS: [&str; 6] =
-        ["different-paths", "ghost-replica", "interserver", "lag", "lost-parts", "parts-nobody-has"];
-    // The names that s1r1 has for its table without Keeper, look by look, and whether it is still loading in the first one.
-    // Then it shows its tables in the second look for the first time, and nobody knows for how long they are like that.
-    for (names, loads, is_gap) in
-        [(["t_1", "t_2", "t_3"], 0, false), (["t_1", "t_1", "t_1"], 0, true), (["t_1", "t_2", "t_3"], 1, true)]
-    {
+    const CHECKS: [&str; 5] = ["different-paths", "ghost-replica", "lag", "lost-parts", "parts-nobody-has"];
+    // The names that s1r1 has for its table without Keeper in each look, and whether it is still loading in the first one.
+    // Then nobody knows for how long the table of the second look is like that.
+    for (names, loads, is_gap) in [(["t_1", "t_2"], 0, false), (["t_1", "t_1"], 0, true), (["t_1", "t_2"], 1, true)] {
         for id in CHECKS {
             let sim = known_cluster();
             let loading = AtomicUsize::new(loads);
@@ -610,8 +577,6 @@ async fn a_row_policy_on_any_system_table_that_a_check_reads_is_a_gap() {
         let sim = known_cluster();
         databases(&sim);
         policy_on(&sim, hidden);
-        // Only a cluster with two versions and a log of backups has a use for some of them.
-        sim.with(|s| s.machine_mut("s1r1").clickhouse.version = "26.12.5.12".into());
         sim.on_sql("SELECT sum(rows) AS rows FROM system.parts ...", |_, _| Ok(row(&[("rows", json!(5))])));
         sim.on_sql("SELECT name FROM system.tables WHERE ...", |_, _| Ok(row(&[("name", json!("backup_log"))])));
         // What the configuration says of the data stands in for system.disks.
@@ -628,7 +593,7 @@ async fn a_row_policy_on_any_system_table_that_a_check_reads_is_a_gap() {
         ("node/memory-limit", &["server_settings", "asynchronous_metrics"]),
         ("cluster/remote-servers", &["clusters"]),
         ("cluster/stuck-ddl", &["distributed_ddl_queue"]),
-        ("cluster/compatibility-pin", &["merge_tree_settings", "settings_changes", "settings_profile_elements"]),
+        ("cluster/macros", &["macros"]),
         ("node/backups", &["backup_log"]),
     ] {
         for table in tables {
@@ -639,7 +604,7 @@ async fn a_row_policy_on_any_system_table_that_a_check_reads_is_a_gap() {
         assert!(!reasons(id, "none").await.contains("row policy"), "{id}");
     }
     // These ask first whether every table shows, which looks at all the system tables that every server has.
-    let first = ["cluster/macros", "schema/drift", "access/drift"];
+    let first = ["schema/drift", "access/drift"];
     let every = [
         ["parts", "tables", "columns", "databases", "detached_parts", "replicas", "replication_queue", "mutations"],
         ["merges", "disks", "storage_policies", "dictionaries", "kafka_consumers", "macros", "functions", "errors"],
@@ -832,13 +797,6 @@ async fn no_report_repeats_the_data_in_a_stored_error() {
     let failure = json!([["load table app.events", false, ERROR]]);
     let says = row(&[("waiting", json!(0)), ("failed", json!(1)), ("failures", failure)]);
     unloaded.on_sql(LOADER, move |_, _| Ok(says.clone()));
-    let apart = with("zookeeper_exception", &[]);
-    apart.on_sql("SELECT value FROM system.zookeeper WHERE path = ...", |_, _| {
-        Ok(row(&[("value", json!("host: x\nport: 9009\nscheme: http"))]))
-    });
-    apart.on_sql("SELECT * FROM url(...)", |ask, _| {
-        Err(Error::Sql { node: ask.machine().name().into(), code: Some(210), message: ERROR.into() })
-    });
     let unsaved = known_cluster();
     databases(&unsaved);
     unsaved.on_sql("SELECT sum(rows) AS rows FROM system.parts ...", |_, _| Ok(row(&[("rows", json!(5))])));
@@ -859,7 +817,6 @@ async fn no_report_repeats_the_data_in_a_stored_error() {
         ("replication/readonly-replica", readonly),
         ("replication/lag", behind),
         ("node/tables-not-loaded", unloaded),
-        ("replication/interserver", apart),
     ] {
         let report = ask(&sim.check_cx(), id).await;
         let text = findings(&report).iter().flat_map(|f| f.evidence.clone()).collect::<Vec<_>>().join("\n");
@@ -880,7 +837,6 @@ fn access(sim: &SimCluster, entities: &'static [(&str, &str)], lines: fn(&str) -
         "SELECT count() AS n FROM system.functions ...",
         "SELECT value FROM system.server_settings ...",
         "SELECT toString(privilege) AS name, ... FROM system.privileges ...",
-        "SELECT name, arraySort(...) AS hosts FROM system.distributed_ddl_queue ...",
         "SELECT database, table, zookeeper_name AS keeper, ... FROM system.replicas",
     ] {
         sim.on_sql(nothing, |_, _| Ok(Rows::default()));
@@ -936,13 +892,14 @@ async fn rules_that_differ_in_a_value_only_are_told_without_it() {
     assert!(grant.subject.ends_with("... ON *.* TO kim"), "{grant:#?}");
     assert!(grant.evidence.iter().any(|line| line.contains("SHOW THING 20")), "{grant:#?}");
     assert!(!format!("{report:?}").contains("example.com"));
-}
+    assert_eq!(policy.severity, Severity::Critical);
 
-#[tokio::test(start_paused = true)]
-async fn a_version_that_nobody_can_read_is_a_gap() {
-    let sim = known_cluster();
-    sim.with(|state| state.machine_mut("s2r2").clickhouse.version = "latest".into());
-    has_gap(&ask(&sim.check_cx(), "cluster/compatibility-pin").await, "cannot read its version `latest`");
+    // Versions can print one rule in two ways, so during an upgrade this is no alarm.
+    sim.with(|s| s.machine_mut("s1r1").clickhouse.version = "26.12.5.12".into());
+    let report = ask(&sim.check_cx(), "access/drift").await;
+    let policy = findings(&report).into_iter().find(|f| f.subject.starts_with("row policy")).unwrap();
+    assert_eq!(policy.severity, Severity::Warning);
+    assert!(policy.evidence.last().unwrap().contains("run different versions"), "{policy:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -993,7 +950,6 @@ async fn a_statement_waits_for_a_host_that_nobody_could_ask_about() {
     assert_eq!(told(&ask(&sim.check_cx(), "cluster/stuck-ddl").await), Vec::<String>::new());
     sim.on_sql(HOSTS, |ask, _| Err(refused(ask.machine().name(), ACCESS_DENIED)));
     has_gap(&ask(&sim.check_cx(), "cluster/stuck-ddl").await, "no server could list remote_servers");
-    has_gap(&ask(&sim.check_cx(), "cluster/clocks").await, "could not compare their clocks: ClickHouse on");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1002,10 +958,6 @@ async fn a_replica_may_be_the_server_that_does_not_say_its_name() {
     replicas(&sim, |name| vec![("replica_is_active", json!({name: true, "gone": false}))]);
     sim.on_sql("SELECT path, extract(value, ...) AS host FROM system.zookeeper ...", |_, _| Ok(Rows::default()));
     sim.on_sql("SELECT d.name AS database, ...", |_, _| Ok(Rows::default()));
-    sim.on_sql(
-        "SELECT name, arraySort(...) AS hosts FROM system.distributed_ddl_queue ...",
-        |_, _| Ok(Rows::default()),
-    );
     let report = ask(&sim.check_cx(), "replication/ghost-replica").await;
     let ghost = "Warning replica gone of app.events";
     assert_eq!(told(&report), [ghost, ghost], "one for each shard");
@@ -1050,9 +1002,6 @@ async fn no_advice_puts_a_new_table_in_the_place_of_one_that_is_being_deleted() 
         let sim = known_cluster();
         sim.on_sql("SELECT path, extract(value, ...) AS host FROM system.zookeeper ...", |_, _| Ok(Rows::default()));
         sim.on_sql("SELECT d.name AS database, ...", |_, _| Ok(Rows::default()));
-        sim.on_sql("SELECT name, arraySort(...) AS hosts FROM system.distributed_ddl_queue ...", |_, _| {
-            Ok(Rows::default())
-        });
         sim.execute(&sim.node("s1r2"), &Query::new("DROP TABLE app.events")).await.unwrap();
         sim
     };
