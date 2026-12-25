@@ -44,7 +44,7 @@ use self::views::PauseViews;
 use crate::begin::OperationId;
 use crate::observe::{Service, ensemble, keeps_rows_alone, shard_peers};
 use crate::steps::{
-    CanReload, CheckFit, CloseListeners, Flush, HandOver, JoinTraffic, LeaveTraffic, Mark, MoveLeadership,
+    CanReload, CheckFit, CloseListeners, Flush, HandOver, JoinTraffic, LeaveTraffic, Mark, MoveLeadership, Named,
     StartService, StopService, Target, WaitQuiet, WaitReady,
 };
 
@@ -311,6 +311,9 @@ fn server_turn(operation: &OperationId, topology: &Topology, node: &Node, turn: 
     ]);
     if !shard_peers(topology, node).is_empty() {
         steps.push(BeforeStop::drain(target, operation, HandOver::before_restart(target.clone(), operation)));
+        // Emptying it may have taken an hour, and meanwhile somebody may have made a table.
+        let title = format!("Check once more that {} has every table of its shard", node.name);
+        steps.push(BeforeStop::drain(target, operation, Named::again(HasTables::new(target), title)));
     }
     steps.push(BeforeStop::stop(target, operation, (!is_lone).then(fit)));
     let mut way_back = turn.while_stopped;

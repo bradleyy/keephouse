@@ -96,7 +96,7 @@ async fn a_plan_that_leaves_nodes_out_says_so_first() {
     assert!(first.starts_with("Go on with s1r2, s2r1, s2r2 before this is solved: 1 tables on s2r1"), "{first}");
     let last = plan.steps.last().unwrap();
     assert_eq!(last.title(), "Go on with s1r2, s2r1, s2r2");
-    let others: Vec<_> = plan.steps.iter().map(|s| s.id()).filter(|id| !id.ends_with(":s1r1")).collect();
+    let others: Vec<_> = plan.steps.iter().map(|s| s.id()).filter(|id| !id.contains(":s1r1")).collect();
     assert_eq!(others, ["go-on"], "only s1r1 may be worked on");
     let error = plan.execute(&sim.op_cx()).await.unwrap_err();
     assert!(matches!(&error, Error::Halted { next, .. } if next == "go-on"), "{error}");
