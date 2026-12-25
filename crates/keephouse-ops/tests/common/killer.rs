@@ -29,12 +29,14 @@ pub struct Killer<'a> {
     cx: Box<dyn Fn() -> OpCx + 'a>,
     /// The steps that were killed, and whether they were still at work.
     pub killed: BTreeMap<String, bool>,
+    /// Never kill the last step. This is for a command that would begin anew after its end.
+    pub spares_the_end: bool,
     after: Vec<(&'static str, Then)>,
 }
 
 impl<'a> Killer<'a> {
     pub fn new(cx: impl Fn() -> OpCx + 'a) -> Self {
-        Self { cx: Box::new(cx), killed: BTreeMap::new(), after: vec![] }
+        Self { cx: Box::new(cx), killed: BTreeMap::new(), spares_the_end: false, after: vec![] }
     }
 
     /// What happens in the cluster once a run was killed in this step, before the next one begins. It can end what held
@@ -69,10 +71,13 @@ impl<'a> Killer<'a> {
         loop {
             let (sender, mut events) = mpsc::unbounded_channel();
             let (killed, held) = (&self.killed, self.after.iter().map(|(step, _)| *step).collect::<Vec<_>>());
+            let is_spared = |step: &str| self.spares_the_end && step.starts_with("mark-finished");
             let crash = async {
                 loop {
                     let step = match events.recv().await {
-                        Some(Event::StepStarted { step, .. }) if !killed.keys().any(|k| step.starts_with(k)) => step,
+                        Some(Event::StepStarted { step, .. }) if !killed.contains_key(&step) && !is_spared(&step) => {
+                            step
+                        }
                         Some(_) => continue,
                         None => std::future::pending().await,
                     };

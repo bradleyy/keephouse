@@ -34,8 +34,8 @@ async fn plan_removal(cx: &OpCx, op: &OperationId, node: &str, policy: RemovalPo
 /// Kill the command once in every step that it runs, and run it again, with a new plan, until it ends by itself.
 async fn with_crashes(cluster: &Docker, plan: impl AsyncFn(&OpCx) -> Result<Plan>) -> Result<()> {
     let mut killer = Killer::new(|| cluster.op_cx());
-    // Run again after that, the command adds another node.
-    killer.killed.insert("mark-finished".into(), true);
+    // Run again after its end, the command adds another node.
+    killer.spares_the_end = true;
     killer.run(async |cx| plan(&cx).await?.execute(&cx).await).await
 }
 
