@@ -289,22 +289,19 @@ impl Run<'_> {
                 Some(Err(problem)) => return Err(self.block(id, problem).await),
             };
             if let Err(problem) = self.caught_up(sent).await? {
-                // Some hosts may have it already.
-                return Err(if only.is_some() { self.block(id, problem).await } else { self.fail(id, problem).await });
+                return Err(self.give_up(id, only.as_deref(), problem).await);
             }
             let answer = match self.send(sent, targets.as_deref(), &mut lost).await? {
                 Ok(answer) => answer,
-                Err(problem) => return Err(self.fail(id, problem).await),
+                Err(problem) => return Err(self.give_up(id, only.as_deref(), problem).await),
             };
             match self.settle(sent, &answer).await? {
                 Verdict::Done { how, unchecked } => {
                     return self.done(id, &sent.intent.fingerprint, how, unchecked).await;
                 }
                 Verdict::NotRun(Some(problem)) => return Err(self.fail(id, problem).await),
-                Verdict::Partly { problem: Some(mut problem), lacking } => {
-                    let names = self.names(&lacking);
-                    problem.message = format!("on {names} only: {}", problem.message);
-                    return Err(self.block(id, problem).await);
+                Verdict::Partly { problem: Some(problem), lacking } => {
+                    return Err(self.give_up(id, Some(&lacking), problem).await);
                 }
                 Verdict::Partly { problem: None, lacking } => only = Some(lacking),
                 Verdict::Failing(problem) | Verdict::Unclear(problem) => return Err(self.block(id, problem).await),
@@ -313,7 +310,15 @@ impl Run<'_> {
         }
         let problem =
             Problem::new("no-connection", format!("the statement did not reach a server in {TRIES} tries: {lost}"));
-        Err(self.fail(id, problem.with_fix("Check the connection and run this again")).await)
+        let problem = problem.with_fix("Check the connection and run this again");
+        Err(self.give_up(id, only.as_deref(), problem).await)
+    }
+
+    /// `lacking` are the hosts without the effect, when others have it.
+    async fn give_up(&self, id: &StepId, lacking: Option<&[usize]>, mut problem: Problem) -> Halt {
+        let Some(lacking) = lacking else { return self.fail(id, problem).await };
+        problem.message = format!("it took effect, but not on {}: {}", self.names(lacking), problem.message);
+        self.block(id, problem).await
     }
 
     fn names(&self, hosts: &[usize]) -> String {
@@ -857,8 +862,98 @@ impl StepCx<'_> {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+    use keephouse_core::Node;
+    use keephouse_core::sql::{Rows, Sql};
+    use serde_json::json;
+
     use super::*;
-    use crate::action::Reach;
+    use crate::cluster::Target;
+    use crate::connect::node;
+
+    /// Two shards. The tables have changed places on `a`, and no statement reaches `b`. Keeps the ledger.
+    #[derive(Default)]
+    struct Half(std::sync::Mutex<Vec<Value>>);
+
+    #[async_trait]
+    impl Sql for Half {
+        async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
+            let is_a = node.name == "a";
+            let shard = if is_a { 1 } else { 2 };
+            let (columns, rows) = if query.sql.starts_with("SELECT hostName() AS host") {
+                (json!(["host", "port", "database", "engine"]), json!([[node.name, 9000, "d", "Atomic"]]))
+            } else if query.sql.starts_with("SELECT host_name") {
+                let hosts = json!([["a", 9000, 1, 1], ["b", 9000, 2, 1]]);
+                (json!(["host_name", "port", "shard_num", "replica_num"]), hosts)
+            } else if query.sql.starts_with("SELECT shard_num") {
+                (json!(["shard_num", "replica_num"]), json!([[shard, 1]]))
+            } else {
+                let (first, second) = if is_a { ("2", "1") } else { ("1", "2") };
+                let mut rows = vec![
+                    json!(["here", node.name, "26.12.1.1"]),
+                    json!(["self", "", format!("{shard}/1")]),
+                    json!(["table", "ReplicatedMergeTree", ""]),
+                    json!(["path", "/ledger", r#"["/ledger",0]"#]),
+                    json!(["last", "", "[0,0]"]),
+                    json!(["object", "0", json!([first, "", first]).to_string()]),
+                    json!(["object", "1", json!([second, "", second]).to_string()]),
+                ];
+                for row in
+                    self.0.lock().unwrap().iter().filter(|row| query.params.get("seq") == Some(&row["seq"].to_string()))
+                {
+                    rows.push(json!(["entry", row["run"], json!([0, row["detail"]]).to_string()]));
+                }
+                (json!(["kind", "name", "value"]), json!(rows))
+            };
+            Ok(Rows { columns: serde_json::from_value(columns).unwrap(), rows: serde_json::from_value(rows).unwrap() })
+        }
+
+        async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
+            let Some((_, row)) = query.sql.split_once("FORMAT JSONEachRow ") else {
+                return Err(Error::NotSent { node: node.name.clone(), message: "refused".into() });
+            };
+            self.0.lock().unwrap().push(serde_json::from_str(row).unwrap());
+            Ok(())
+        }
+    }
+
+    /// With the word that nothing changed, the next run would send it to `a` again.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_that_some_hosts_have_is_not_called_failed() {
+        let sql = Arc::new(Half::default());
+        let nodes = ["a", "b"].map(|name| node(name, name.into())).to_vec();
+        let target = Target { sql: sql.clone(), nodes, cluster: Some("main".into()) };
+        let cluster = Arc::new(Cluster::connect(target, &[]).await.unwrap());
+        let lease = Duration::from_secs(60);
+        let session = Session::acquire(cluster, lease, lease, "here", None, |_| ()).await.unwrap();
+        let (options, listener): (_, Listener) = (Options::default(), Arc::new(|_| ()));
+        let run = Run { options: &options, listener: &listener, session: &session };
+
+        let step = Step::read("EXCHANGE TABLES d.t AND d.u", 1).unwrap();
+        let object =
+            |id: &str| Some(crate::facts::Object { id: id.into(), engine: String::new(), definition: id.into() });
+        let before = |host: &str| Before { host: host.into(), objects: [object("1"), object("2")], mutations: vec![] };
+        let id = StepId { migration: "1_a".into(), direction: Direction::Up, step: 1, part: None };
+        // The second one cannot be sent at all.
+        let update = Action::Mutate { table: Name { database: None, name: "t".into() } };
+        for (action, why) in [
+            (step.action.clone(), "the statement did not reach a server in 3 tries"),
+            (update, "the statement has no plain WHERE"),
+        ] {
+            let intent = Intent {
+                fingerprint: step.fingerprint.clone(),
+                title: step.title.clone(),
+                action,
+                route: Route::Hosts { hosts: ["a:9000", "b:9000"].map(String::from).into() },
+                idempotent: false,
+                before: vec![before("a:9000"), before("b:9000")],
+            };
+            let sent = Sent { id: &id, step: &step, intent: &intent, tag: "tag".into(), since: 0 };
+            let ended = run.carry(&sent, Some(vec![1])).await.unwrap_err().into_error().to_string();
+            assert!(ended.contains(&format!("not on b:9000: {why}")), "{ended}");
+            assert_eq!(sql.0.lock().unwrap().last().unwrap()["event"], "blocked");
+        }
+    }
 
     #[test]
     fn what_a_step_was_interrupted_by_can_be_continued() {
