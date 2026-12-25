@@ -66,7 +66,8 @@ impl Sql for Server {
             let at = all.iter().map(|(at, _)| *at).max().unwrap_or(0);
             out.push(vec![json!("last"), json!(""), json!(json!([seq, self.now() - at]).to_string())]);
         } else if let Some(seq) = query.params.get("seq") {
-            for (at, row) in all.iter().filter(|(_, row)| row["seq"].to_string() == *seq) {
+            let seq: u64 = seq.parse().unwrap();
+            for (at, row) in all.iter().filter(|(_, row)| row["seq"] == seq) {
                 out.push(entry(row, json!([at, row["detail"]]).to_string()));
             }
         }
