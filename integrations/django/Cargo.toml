@@ -1,41 +1,22 @@
-[workspace]
-members = ["tests/judge"]
-resolver = "3"
-
 [package]
 name = "django-keephouse"
 description = "The engine of django-keephouse: runs the ClickHouse migrations of a Django project."
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.97"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 readme = "README.md"
 publish = false
 
-[lints.rust]
-unsafe_code = "forbid"
-unused_must_use = "deny"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-dbg_macro = "deny"
-expect_used = "warn"
-print_stderr = "warn"
-print_stdout = "warn"
-todo = "deny"
-unwrap_used = "warn"
+[lints]
+workspace = true
 
 [dependencies]
-keephouse-core = { version = "0.1.0", path = "../../crates/keephouse-core" }
-keephouse-migrate = { version = "0.1.0", path = "../../crates/keephouse-migrate" }
-keephouse-server = { version = "0.1.0", path = "../../crates/keephouse-server" }
-secrecy = { version = "0.10.3", features = ["serde"] }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
-tempfile = "3.27.0"
-tokio = { version = "1.55.0", default-features = false, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
-
-[profile.release]
-codegen-units = 1
-lto = true
-strip = true
+keephouse-core.workspace = true
+keephouse-migrate.workspace = true
+keephouse-server.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-std"] }

@@ -1,7 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-exclude = ["integrations"]
+# The adapters for Cot and rustango are workspaces of their own, so that the dependencies of those stay out of kh.
+members = [
+    "crates/*",
+    "integrations/django",
+    "integrations/django/tests/judge",
+    "integrations/shared",
+    "integrations/shared/tests/docker",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -98,3 +104,9 @@ opt-level = 1
 
 [profile.release]
 strip = "symbols"
+
+# The program in the wheel of django-keephouse.
+[profile.wheel]
+inherits = "release"
+codegen-units = 1
+lto = true
