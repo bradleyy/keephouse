@@ -222,6 +222,8 @@ async fn create(new: &NewContainer<'_>, name: &str, host: Option<&str>, slot: &s
     args.extend(["--tmpfs", "/run", "--tmpfs", "/run/lock"]);
     // On a real machine root can see the limits and open files of the server, and `kh doctor` looks at them.
     args.extend(["--cap-add", "SYS_PTRACE"]);
+    // Docker's own filter refuses `unshare` even to `docker exec --privileged`, and the trial of a new version needs it.
+    args.extend(["--security-opt", "seccomp=unconfined"]);
     // Room for a clean shutdown before Docker pulls the plug.
     args.extend(["--stop-timeout", "120", "--publish", "127.0.0.1::8123", "--publish", "127.0.0.1::9000"]);
     for mount in &mounts {
