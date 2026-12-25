@@ -80,8 +80,6 @@ pub(crate) struct Facts {
     pub behind: bool,
     /// A statement with the tag is at work.
     pub running: bool,
-    /// What the probe says, or why it could not be asked. `None` without a probe.
-    pub probe: Option<Result<bool, String>>,
     /// `None` until the query log was asked.
     pub trace: Option<Trace>,
 }
@@ -234,19 +232,6 @@ pub(crate) fn look(action: &Action, tag: Option<&str>, cluster: &Cluster, parts:
     look
 }
 
-/// Whether the user's probe says yes. It may use `{database:Identifier}` for the database of the
-/// connection, which the other hosts do not know when they are asked through one of them.
-pub(crate) fn look_at_probe(probe: &str, cluster: &Cluster) -> Look {
-    Look::default()
-        .param("database", cluster.database())
-        .select(format!("SELECT 'probe', '', toJSONString(tuple(*)) FROM ({probe}\n) LIMIT 2"))
-}
-
-pub(crate) fn probed(sight: &Sight) -> bool {
-    // Several rows, or none, cannot be a yes.
-    matches!(sight.of("probe").collect::<Vec<_>>().as_slice(), [(_, row)] if is_true(row))
-}
-
 /// What the query log has about a statement that was sent at `since`, in milliseconds, or later.
 pub(crate) fn look_at_log(tag: &str, since: i64) -> Look {
     Look::default()
@@ -356,12 +341,6 @@ impl Facts {
     }
 }
 
-/// The one value of a probe, as `[1]`, `["1"]` or `[true]`.
-fn is_true(row: &str) -> bool {
-    matches!(serde_json::from_str::<Vec<serde_json::Value>>(row).as_deref(), Ok([value])
-        if value.as_bool().or(value.as_f64().map(|n| n != 0.0)).unwrap_or(matches!(value.as_str(), Some("1" | "true"))))
-}
-
 pub(crate) fn is_so(change: &Change, now: &Facts) -> bool {
     match change {
         Change::Add { part, name, .. } => now.parts.has(*part, name),
@@ -442,20 +421,5 @@ mod tests {
         assert_eq!(said("Code: 6. DB::Exception: Cannot parse 'twelve' as UInt64 (CANNOT_PARSE_TEXT)"), expected);
         let without_code = said("Cannot parse 'twelve' as UInt64");
         assert!(without_code.contains("(CANNOT_PARSE_TEXT)") && !without_code.contains("twelve"), "{without_code}");
-    }
-
-    #[test]
-    fn a_probe_is_yes_only_for_one_true_value() {
-        for (row, expected) in [
-            ("[1]", true),
-            ("[true]", true),
-            ("[\"1\"]", true),
-            ("[0]", false),
-            ("[null]", false),
-            ("[1,1]", false),
-            ("[\"no\"]", false),
-        ] {
-            assert_eq!(is_true(row), expected, "{row}");
-        }
     }
 }

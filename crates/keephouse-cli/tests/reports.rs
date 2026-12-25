@@ -531,7 +531,7 @@ fn plan() -> migrate::Plan {
         step.title = "ALTER TABLE events MODIFY COLUMN sku LowCardinality(String)".into();
         step.rewrites = Rewrites::Columns;
         let (rows, bytes) = (Some(2_000_000), Some(1_610_612_736));
-        step.cost = Some(Cost { rows, bytes, needs_free: bytes, free: Some(1 << 40), seconds: Some(90) });
+        step.cost = Some(Cost { rows, bytes, needs_free: bytes, free: Some(1 << 40) });
         step.notes = vec!["Queries go on meanwhile.".into()];
     });
     let mut drop = with("0004_drop", Undo::Never, &|step| {

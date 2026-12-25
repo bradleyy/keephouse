@@ -229,8 +229,7 @@ impl Work {
             }
         }
         // Migrations need not leave a table behind, so what they should have left decides.
-        let says_so = ["migrations/object-missing", "migrations/host-lacks-object"];
-        let missing = self.compared(engine, sight).await?.0.iter().any(|f| says_so.contains(&f.check.as_str()));
+        let missing = engine.expects_tables(&self.chain.set).await?;
         // In the order in which they can go.
         let known = self.chain.migrations.iter().rev().map(|m| m.id.as_str()).filter(|id| applied.contains(id));
         let others = applied.iter().copied().filter(|id| self.chain.migrations.iter().all(|m| m.id != *id));

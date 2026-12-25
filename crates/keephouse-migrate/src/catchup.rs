@@ -1,28 +1,21 @@
 //! Brings a host up to date that missed migrations.
 //!
-//! ON CLUSTER does not reach every host for certain. A statement waits in a queue for a host that is
-//! away, but only for a while: after a week, or after a thousand newer statements, ClickHouse throws it
-//! out, and the host comes back without the change and without an error. A new machine in the place of an
-//! old one has none of the tables. And people change tables by hand.
-//!
-//! [`CatchUp::compare`] looks at each host, at the ledger and at the other hosts, and explains every
-//! difference. [`CatchUp::repair`] gives a host what it lacks:
+//! A statement ON CLUSTER waits for a host that is away, but after a week, or a thousand newer statements, ClickHouse
+//! throws it out without an error. A new machine in the place of an old one has no tables, and people change tables by
+//! hand. [`CatchUp::compare`] explains every difference between the hosts, and [`CatchUp::repair`] gives a host what it
+//! lacks:
 //!
 //! - It creates what is missing, from the definition on another host.
-//! - It renames, exchanges, alters or drops what is there only if the ledger says that this very host
-//!   missed that step, and if the object still is what it was right before it. The ledger has a hash of
-//!   each definition from that moment, and the UUID. A host that got later steps in the meantime looks like
-//!   nothing in the ledger, and then the server has to show that nobody else changed the table since. What
-//!   fits neither is left to a person.
-//! - It never runs a step that changes rows. A replicated table gets its rows and its mutations from the
-//!   other replicas. For the others the comparison says what is missing.
-//! - What somebody changed by hand it reports and leaves alone, and so everything that no migration made.
+//! - It renames, exchanges, alters or drops something only if the ledger says that this very host missed that step, and
+//!   if the object is what it was right before it, by its UUID and a hash of its definition. A host that got later steps
+//!   meanwhile looks like nothing in the ledger. Then the server has to show that nobody else changed the table since.
+//! - It never runs a step that changes rows. A replicated table gets them from the other replicas, and for the others
+//!   the comparison says what is missing.
+//! - What somebody changed by hand, and what no migration made, it reports and leaves alone.
 //!
-//! A host that still has statements in the queue is waited for, because it would run them after the
-//! repair. One that cannot be reached, or does not answer in time, is left out until the repair is over. It
-//! is written down in the ledger as outstanding, and the next repair takes it up. So is how far a repaired
-//! host has come, because the records of the steps that it missed never change. As everywhere in keephouse,
-//! the live state decides: a repair looks again after every round, and running it again after a crash
+//! It waits for a host with statements in the queue, because that would run them after the repair. One that does not
+//! answer is written down in the ledger as outstanding, for the next repair. So is how far a repaired host has come,
+//! because the records of the steps that it missed never change. It looks again after every round, and after a crash it
 //! continues.
 //!
 //! Beyond the rights for migrations, the user needs `SHOW DATABASES, SHOW TABLES, SHOW DICTIONARIES, SHOW COLUMNS
@@ -47,6 +40,7 @@ use tokio::time::Instant;
 use crate::cluster::Target;
 use crate::engine::{Engine, Listener, Options};
 use crate::files::Set;
+use crate::ledger::Ledger;
 use crate::route::Route;
 use book::{Book, Waiting};
 use crew::Crew;
@@ -177,6 +171,18 @@ impl CatchUp {
                 })
                 .collect(),
         }
+    }
+}
+
+impl Engine {
+    /// Whether the migrations should have left a table in their database, as the ledger has it.
+    ///
+    /// # Errors
+    /// When no server can read the ledger.
+    pub async fn expects_tables(&self, set: &Set) -> Result<bool> {
+        let (records, _) = Ledger::new(self.cluster.clone()).entries().await?;
+        let database = &self.cluster.database;
+        Ok(Book::read(records, set, database)?.expects_tables(database))
     }
 }
 

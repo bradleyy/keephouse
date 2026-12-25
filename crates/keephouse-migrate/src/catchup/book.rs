@@ -270,6 +270,16 @@ impl Book {
         Ok(book)
     }
 
+    /// Whether a table should be in this database.
+    pub fn expects_tables(&self, database: &str) -> bool {
+        // Nobody saw the end of it, so the table may never have been there. Any other open step found one.
+        let is_new = |deed: &Deed| deed.open && matches!(deed.action, Action::Create { .. } | Action::Replace { .. });
+        self.items.iter().any(|(item, expect)| {
+            let is_made = expect.present && !expect.deeds.last().is_some_and(|deed| is_new(&self.deeds[*deed]));
+            is_made && item.sort == Sort::Table && item.name.database.as_deref() == Some(database)
+        })
+    }
+
     /// The place for a note.
     pub fn note_id(&self) -> Option<StepId> {
         let migration = self.last_applied.clone()?;
@@ -499,9 +509,18 @@ pub(super) mod tests {
         assert!(!half.deeds[0].open && half.deeds[1].open);
         assert_eq!(half.last_applied.as_deref(), Some("0001"));
         assert_eq!(half.deeds[1].tag, "keephouse:d:0002:up1:1.6.");
+        assert!(half.expects_tables("d") && !half.expects_tables("other"));
+        let expects = |action| {
+            let records = [&records[..3], &[intent(id("0002", 1), action, vec![])]].concat();
+            book(records, &Set::default()).expects_tables("d")
+        };
+        assert!(expects(Action::Mutate { table: name("a") }));
+        assert!(!expects(Action::Drop { thing: Thing::Table, name: name("a"), if_present: false }));
 
         records.push(Record::Reverted { migration: "0001".into() });
-        assert_eq!(present(&book(records.clone(), &Set::default())), ["d.c"], "somebody said that it never ran");
+        let never = book(records.clone(), &Set::default());
+        assert_eq!(present(&never), ["d.c"], "somebody said that it never ran");
+        assert!(!never.expects_tables("d"), "nobody knows whether c was made");
         records.push(Record::Forgotten);
         assert_eq!(present(&book(records, &Set::default())), Vec::<String>::new());
     }

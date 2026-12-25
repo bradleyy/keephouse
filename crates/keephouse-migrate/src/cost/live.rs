@@ -139,22 +139,3 @@ impl Table {
         Some(this)
     }
 }
-
-/// Bytes per second in the merges and mutations of the last week, on the slowest host. `None` when a
-/// host has no record of any that says something.
-pub(crate) async fn speed(cluster: &Cluster) -> Option<u64> {
-    let look = Look::default().select(
-        "SELECT 'speed', '', toString(intDiv(sum(size_in_bytes) * 1000, sum(duration_ms) + 1)) FROM system.part_log \
-         WHERE event_date >= today() - 7 AND event_type = 'MergeParts' AND error = 0 AND size_in_bytes > 1000000 \
-         HAVING sum(size_in_bytes) > 100000000",
-    );
-    let mut slowest = None;
-    for (host, sight) in cluster.hosts().iter().zip(cluster.everywhere(&look).await) {
-        if !host.left_behind {
-            let sight = sight.ok()?;
-            let speed = sight.of("speed").find_map(|(_, value)| value.parse::<u64>().ok())?;
-            slowest = Some(slowest.map_or(speed, |s: u64| s.min(speed)));
-        }
-    }
-    slowest
-}

@@ -28,7 +28,7 @@ A file is a number, `_` and a name. The numbers give the order. Statements end w
 
 ALTER TABLE events ADD COLUMN sku String;
 
--- probe: SELECT (SELECT count() FROM {database:Identifier}.sku_names) = (SELECT count() FROM {database:Identifier}.old_names)
+-- idempotent: the table keeps one row for each sku
 INSERT INTO sku_names SELECT sku, name FROM old_names;
 
 -- down
@@ -38,14 +38,13 @@ ALTER TABLE events DROP COLUMN sku;
 | Comment | Where | Meaning |
 |---|---|---|
 | `-- requires: a, b` | above the first statement | These have to run first: other ClickHouse migrations, `rustango:<app>:<name>` or `cot:<app>:<name>`. Earlier files of the same folder are always required and need no mention. |
-| `-- probe: SELECT ...` | above an INSERT or another statement whose effect cannot be seen | Returns one true value once the statement took all of its effect, and false before. `count() > 0` does not do: an INSERT that fails half way leaves rows. Write `{database:Identifier}.` before the table: a host that is asked through another one does not know the connection's database. |
 | `-- idempotent` | above UPDATE, DELETE, INSERT and the like | Running it twice does no harm. |
 | `-- rebuild` | above a CREATE TABLE | Give the table this shape and keep its rows. See [Rebuilds](#rebuilds). |
 | `-- down` | on a line of its own | What follows undoes the file. Optional. |
 
-A comment that looks like one of these but is not written so, such as `-- require:` or `-- +goose Down`, is an error.
-So is every other comment that begins with the word `down`: if it were taken for a plain comment, applying the file would
-run what undoes it.
+One of these that is not written so, such as `-- requires 0001_events` without the colon, is an error. So is every other
+comment that begins with the word `down`, and `-- +goose Down`: if it were taken for a plain comment, applying the file
+would run what undoes it.
 
 Write statements without `ON CLUSTER`: keephouse adds it where it belongs. Names without a database mean the database
 of the connection. Comments and layout may change after a file was applied. Statements may not.
@@ -56,7 +55,7 @@ With several folders each gets a name, and a migration is then called `shop/0002
 
 keephouse refuses what it cannot run safely, with the file, the line and what to write instead: `CREATE TABLE ... AS
 SELECT` and `POPULATE` (they can stop half way), several tables in one RENAME, EXCHANGE or DROP, an ALTER that mixes
-schema changes with UPDATE or with settings, settings that keephouse chooses itself such as `mutations_sync` or
+schema changes with UPDATE or with settings, settings that keephouse needs for itself such as `log_comment` or
 `insert_deduplication_token`, `SET` and `USE`, users and named collections (they hold passwords), KILL,
 DETACH and backups.
 
@@ -93,7 +92,7 @@ A step ends as
 
 | | |
 |---|---|
-| done | Every host shows it. Hosts that could not be asked are listed as unchecked. For an INSERT without a probe, the server's word is all there is. |
+| done | Every host shows it. Hosts that could not be asked are listed as unchecked. For an INSERT, the server's word is all there is. |
 | failed | It changed nothing. Correct the step and run it again. |
 | blocked | A person has to act. The message says why. |
 
@@ -137,8 +136,8 @@ So keephouse writes down which hosts were left behind. Every plan, run, `status`
 
 An INSERT whose connection breaks may have written some rows, and it may still arrive. keephouse waits as long as it
 takes for a run to count as dead, one minute. Then it reads the server's query log, and if that does not settle it, the
-step is blocked. Look at the data and use `kh migrate settle`, or give such statements a probe. `settle` takes no answer
-while the statement is still at work, or while a host cannot be asked about that.
+step is blocked. Look at the data and use `kh migrate settle`. It takes no answer while the statement is still at work, or
+while a host cannot be asked about that. A statement with `-- idempotent` is sent again instead.
 
 keephouse turns the query log on for its own statements. If the user's profile forbids that, a step fails and says so.
 
@@ -333,8 +332,7 @@ defined without it.
 #### For repair and a full check
 
 `kh migrate repair` must not take what is hidden from it for missing, so it needs to see everything. Without these rights it
-refuses and names what it lacks. `kh migrate check` then still compares what it can see, and names the hosts that it could
-not look at.
+refuses and names what it lacks. `kh migrate check` then says that it did not compare the hosts.
 
 ```sql
 GRANT SHOW DATABASES, SHOW TABLES, SHOW DICTIONARIES, SHOW COLUMNS ON *.* TO migrator;
@@ -376,7 +374,7 @@ date and rows that somebody has to send again. `failed` has `rule`, `message`, `
 and, if known, `fix`, `clickhouse_code` and the step.
 
 `how` is `seen` (every host shows it), `already` (it was so before), `unchanged` (the server took it and nothing had to
-change), `probe`, `reply` (only the server's word), `log` (from the query log, after the reply was lost) or `person`.
+change), `reply` (only the server's word), `log` (from the query log, after the reply was lost) or `person`.
 
 | Exit code | |
 |---|---|
@@ -397,7 +395,6 @@ Rules that refuse a plan or a step:
 | `host-down`, `missing-right`, `cannot-look`, `old-server`, `cluster-not-named`, `needs-every-host` | not every host can be reached or changed |
 | `already-there`, `not-there`, `hosts-differ`, `read-only`, `one-host-only`, `replica-behind`, `cannot-see-definition` | the tables are not as the statement needs them, or cannot be seen |
 | `key-column`, `needs-default`, `values-do-not-fit`, `disk-space`, `too-large-to-drop` | the rows or the disk do not allow it |
-| `probe-already-true`, `probe-fails` | the probe would show nothing |
 | `statement-failed`, `mutation-failing`, `outcome-unknown`, `no-connection` | how a statement ended |
 | `plan-changed`, `ledger-split`, `ledger-missing`, `newer-ledger`, `cannot-see-lock` | the run itself |
 | `not-a-mergetree`, `table-of-a-view`, `not-replicated`, `needs-atomic`, `zero-copy`, `order-matters`, `same-path`, `columns-differ`, `materialized-differs`, `row-policy`, `merge-table`, `refreshed-view`, `stream`, `view-breaks` | this table cannot have this [rebuild](#rebuilds), or not yet |
@@ -423,6 +420,6 @@ is whoever took the lock and has not given it back: its `place`, the `direction`
 something about. When it is not `unsettled` and has no `problem`, that step is done and the run ended after it.
 
 `check` returns findings and, apart from them, what it could not check: hosts that did not answer or were left behind,
-definitions that the user may not see, and roles, policies and grants, which it does not compare. With one address for
-several hosts it compares only what they say about each other. With the address of every host it also says why a host
-is different, whether `kh migrate repair` can help, and what somebody changed by hand.
+and roles, policies and grants, which it does not compare. It finds migrations that are not as their files, and mutations
+that fail, also those that no migration made. With the address of every host it also says how and why a host is
+different, whether `kh migrate repair` can help, and what somebody changed by hand.

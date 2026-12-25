@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::action::Action;
-use crate::cluster::{Cluster, Look, Sight, Task, no_answer};
+use crate::cluster::{Cluster, Look, NOT_ENOUGH_PRIVILEGES, Sight, Task, UNKNOWN_DATABASE, UNKNOWN_TABLE, no_answer};
 use crate::facts::Before;
 use crate::files::Direction;
 use crate::history::{Entry, History};
@@ -35,10 +35,6 @@ pub(crate) const FORMAT: u32 = 1;
 
 /// How long servers keep trying to give every host the table.
 const CREATION: Duration = Duration::from_secs(60);
-
-const UNKNOWN_TABLE: i32 = 60;
-const UNKNOWN_DATABASE: i32 = 81;
-const ACCESS_DENIED: i32 = 497;
 
 /// Which statement a record is about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -252,13 +248,13 @@ impl Ledger {
         let start = Instant::now();
         let mut tag = String::new();
         for (number, sql) in statements.into_iter().enumerate() {
-            if number > 0 && self.cluster.name.is_some() {
-                self.wait_for_the_database().await?;
-            }
             tag = format!("keephouse:ledger:{}", uuid::Uuid::new_v4().simple());
             let query = Query::new(sql)
                 .setting("log_comment", &tag)
-                .setting("distributed_ddl_task_timeout", 0)
+                // A server with a `pool_size` above 1 works on several ON CLUSTER statements at the same time, so the
+                // table could come before its database there.
+                .setting("distributed_ddl_task_timeout", if number == 0 { 10 } else { 0 })
+                .setting("distributed_ddl_output_mode", "null_status_on_timeout")
                 .with_timeout(CREATION);
             self.cluster.tell(&query).await?;
         }
@@ -281,21 +277,6 @@ impl Ledger {
         }
     }
 
-    /// A server with a `pool_size` above 1 works on several ON CLUSTER statements at the same time, so the table could
-    /// come before its database there. This gives up after a while, and what is really wrong shows with the table.
-    async fn wait_for_the_database(&self) -> Result<()> {
-        let look = Look::default().select("SELECT 'database', name, '' FROM system.databases WHERE name = 'keephouse'");
-        let start = Instant::now();
-        while start.elapsed() < CREATION / 6 {
-            let sights = answered(self.cluster.everywhere(&look).await)?;
-            if sights.iter().all(|sight| sight.of("database").next().is_some()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
-    }
-
     async fn creation_error(&self, tag: &str) -> Option<String> {
         let tasks = self.cluster.tasks(tag, &mut None).await.ok()?;
         tasks.into_iter().find_map(|(host, task)| match task {
@@ -304,10 +285,17 @@ impl Ledger {
         })
     }
 
-    /// Everything that was recorded for this database, and the hosts that could not be asked.
+    /// Everything that was recorded for this database.
     pub async fn read(&self) -> Result<History> {
+        let (entries, (last, age)) = self.entries().await?;
+        let silent = Duration::from_millis(age.try_into().unwrap_or(0));
+        Ok(History { silent, ..History::fold(entries, last)? })
+    }
+
+    /// The records, with the number of the newest one that any host has, and its age.
+    pub async fn entries(&self) -> Result<(Vec<Entry>, (u64, i64))> {
         if matches!(self.table().await?, Table::Missing) {
-            return Ok(History::default());
+            return Ok((Vec::new(), (0, 0)));
         }
         let look = Look::default()
             .select(
@@ -320,7 +308,6 @@ impl Ledger {
             )
             .param("scope", &self.cluster.database);
         let mut entries = Vec::new();
-        // The newest record that any host has, and its age.
         let mut newest = (0, i64::MAX);
         for sight in answered(self.cluster.everywhere(&look).await)? {
             for (run, (seq, epoch, at, detail)) in sight.json::<(u64, u64, i64, String)>("entry")? {
@@ -332,8 +319,7 @@ impl Ledger {
                 }
             }
         }
-        let silent = Duration::from_millis(newest.1.try_into().unwrap_or(0));
-        Ok(History { silent, ..History::fold(entries, newest.0)? })
+        Ok((entries, newest))
     }
 
     /// Take the number `seq` for this record, or say who has it.
@@ -513,9 +499,6 @@ pub(crate) struct Session {
 impl Session {
     /// Take the lock. A living holder is waited for until `patience` runs out, and one that shows no
     /// sign of life for its own period is taken to be dead.
-    ///
-    /// # Errors
-    /// [`Error::Locked`] when somebody else still holds it.
     pub async fn acquire(
         cluster: Arc<Cluster>,
         ttl: Duration,
@@ -592,10 +575,8 @@ impl Session {
         self.ledger.read().await
     }
 
-    /// Write a record. Returns its number and the server's time, in milliseconds since 1970.
-    ///
-    /// # Errors
-    /// [`Error::Locked`] when another run has taken over.
+    /// Write a record, unless another run has taken over. Returns its number and the server's time, in milliseconds
+    /// since 1970.
     pub async fn record(&self, record: &Record) -> Result<(u64, i64)> {
         let mut last = self.last.lock().await;
         loop {
@@ -671,11 +652,8 @@ impl Session {
         *self.proved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Do something that takes longer than the lock lasts by itself.
-    ///
-    /// # Errors
-    /// [`Lost`] as soon as the lock can no longer be trusted. Others may take it one period after its last record, so the
-    /// work is dropped before that.
+    /// Do something that takes longer than the lock lasts by itself. Others may take the lock one period after its last
+    /// record, so the work is dropped before that, as [`Lost`].
     pub async fn while_held<T, E: From<Lost>>(&self, work: impl Future<Output = Result<T, E>>) -> Result<T, E> {
         let ttl = self.writer.ttl;
         let lost = |error: Error| match error {
@@ -761,7 +739,7 @@ impl NodesLock {
              (SELECT DISTINCT concat('/keephouse/', cluster) FROM system.clusters) ORDER BY path",
         );
         match cluster.ask(&query).await {
-            Err(Error::Sql { code: Some(ACCESS_DENIED), message, .. }) => {
+            Err(Error::Sql { code: Some(NOT_ENOUGH_PRIVILEGES), message, .. }) => {
                 let reason = format!("nobody can tell whether a node operation is running: {}", brief(message));
                 Err(Refusal::new("cannot-see-lock", reason)
                     .with_fix("Give the user the grants in docs/migrations.md")

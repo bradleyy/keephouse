@@ -65,8 +65,6 @@ pub enum How {
     Already,
     /// The server took the statement, and nothing had to change.
     Unchanged,
-    /// The probe in the file says so.
-    Probe,
     /// The server said so. Nothing else can show it.
     Reply,
     /// The server's query log says so, after its reply was lost.
@@ -162,7 +160,6 @@ pub struct Cost {
     /// Free bytes that a replica needs meanwhile.
     pub needs_free: Option<u64>,
     pub free: Option<u64>,
-    pub seconds: Option<u64>,
 }
 
 /// Progress. The last event of a run is `finished` or `failed`; without one, the run was cut off.

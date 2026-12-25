@@ -158,7 +158,6 @@ class Command(BaseCommand):
         if work:
             work += [f"{cost['rows']} rows"] if cost.get("rows") is not None else []
             work += [_size(cost["bytes"])] if cost.get("bytes") is not None else []
-            work += [f"about {cost['seconds']} s"] if cost.get("seconds") is not None else []
         details = f" ({', '.join(work)})" if work else ""
         self._text(f"  {number}. {step['title']}{details}")
         if step.get("destroys"):

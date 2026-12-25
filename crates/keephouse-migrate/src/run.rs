@@ -110,13 +110,21 @@ pub(crate) struct Run<'a> {
 }
 
 /// What a run does with every statement, whatever the profile of its user says.
-const SETTINGS: [(&str, &str); 14] = [
+const SETTINGS: [(&str, &str); 5] = [
     ("alter_sync", "0"),
     ("mutations_sync", "0"),
     ("lightweight_deletes_sync", "0"),
+    ("distributed_ddl_task_timeout", "0"),
+    // The profile of the user may turn them on, and then replicas that lag take part in the reading. A statement that asks
+    // for them itself waits for all replicas.
+    ("enable_parallel_replicas", "0"),
+];
+
+/// These too, and no statement may change them: whether keephouse finds it again, and whether all its rows arrive,
+/// depends on them.
+pub(crate) const FIXED: [(&str, &str); 9] = [
     // Leaves a mutation that can be found, whatever the server's default is.
     ("lightweight_delete_mode", "alter_update"),
-    ("distributed_ddl_task_timeout", "0"),
     ("async_insert", "0"),
     // Otherwise a Distributed table sends the rows later in files, and all files of one INSERT have its
     // token: the shards take the first and drop the rest as repetitions.
@@ -124,9 +132,6 @@ const SETTINGS: [(&str, &str); 14] = [
     // With these, a replicated table drops what it got from the same statement before.
     ("insert_deduplicate", "1"),
     ("deduplicate_insert", "enable"),
-    // The profile of the user may turn them on, and then replicas that lag take part in the reading. A statement that asks
-    // for them itself waits for all replicas.
-    ("enable_parallel_replicas", "0"),
     // After a crash, what is not in the query log counts as never sent.
     ("log_queries", "1"),
     ("log_queries_min_type", "QUERY_START"),
@@ -240,7 +245,7 @@ impl Run<'_> {
         }
 
         let action = step.action.clone().within(&self.cluster().database);
-        let facts = self.facts(&action, None).await;
+        let facts = read(self.cluster(), &action, None, false).await;
         let hosts = &self.cluster().hosts;
         let already = match preflight(&action, hosts, &facts) {
             Ok(already) => already,
@@ -248,11 +253,6 @@ impl Run<'_> {
         };
         if already {
             return self.done(id, &step.fingerprint, How::Already, self.left_behind()).await;
-        }
-        if let Some(probe) = &step.probe
-            && let Err(refusal) = probe_says_no(self.cluster(), probe).await
-        {
-            return Err(self.fail(id, refusal.into()).await);
         }
         let shape = shape(self.cluster(), step, &action, facts.iter().flatten().next()).await;
         let route = match route(&action, shape, hosts) {
@@ -398,7 +398,7 @@ impl Run<'_> {
         };
         let returns_at_once = !matches!(sent.intent.action, Action::Insert { .. } | Action::Run { .. });
         let mut query = Query::new(sql).with_timeout(if returns_at_once { SHORT } else { LONG });
-        for (name, value) in SETTINGS {
+        for (name, value) in SETTINGS.into_iter().chain(FIXED) {
             query = query.setting(name, value);
         }
         query = query.setting("log_comment", &sent.tag);
@@ -465,15 +465,12 @@ impl Run<'_> {
                 _ => Ok(BTreeMap::new()),
             };
             // Whoever looked before may have seen a mutation that is gone by now. The parts still show it.
-            let mut facts = read_with(self.cluster(), &intent.action, Some(&sent.tag), answer.resumed).await;
+            let mut facts = read(self.cluster(), &intent.action, Some(&sent.tag), answer.resumed).await;
             let tasks = queued.unwrap_or_else(|error| {
                 // Without the queue nobody can tell, whatever the hosts show.
                 facts.fill(Err(format!("the queue of ON CLUSTER cannot be read: {}", brief(error))));
                 BTreeMap::new()
             });
-            if let Some(probe) = &sent.step.probe {
-                self.ask_probe(probe, &mut facts).await;
-            }
             for (facts, trace) in facts.iter_mut().zip(traces.iter().flatten()) {
                 if let Ok(facts) = facts {
                     facts.trace = Some(*trace);
@@ -549,19 +546,6 @@ impl Run<'_> {
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_secs(2));
-        }
-    }
-
-    async fn facts(&self, action: &Action, tag: Option<&str>) -> Vec<Result<Facts, String>> {
-        read(self.cluster(), action, tag).await
-    }
-
-    async fn ask_probe(&self, probe: &str, facts: &mut [Result<Facts, String>]) {
-        let look = facts::look_at_probe(probe, self.cluster());
-        for (facts, sight) in facts.iter_mut().zip(self.cluster().everywhere(&look).await) {
-            if let Ok(facts) = facts {
-                facts.probe = Some(sight.map(|s| facts::probed(&s)));
-            }
         }
     }
 
@@ -646,11 +630,12 @@ pub(crate) fn tag(cluster: &Cluster, id: &StepId, epoch: u64, seq: u64) -> Strin
 }
 
 /// The facts about an action on every host.
-pub(crate) async fn read(cluster: &Cluster, action: &Action, tag: Option<&str>) -> Vec<Result<Facts, String>> {
-    read_with(cluster, action, tag, false).await
-}
-
-async fn read_with(cluster: &Cluster, action: &Action, tag: Option<&str>, parts: bool) -> Vec<Result<Facts, String>> {
+pub(crate) async fn read(
+    cluster: &Cluster,
+    action: &Action,
+    tag: Option<&str>,
+    parts: bool,
+) -> Vec<Result<Facts, String>> {
     let sights = cluster.everywhere(&facts::look(action, tag, cluster, parts)).await;
     sights.into_iter().map(|sight| sight.and_then(|s| Facts::read(&s).map_err(brief))).collect()
 }
@@ -688,28 +673,6 @@ pub(crate) async fn shape(cluster: &Cluster, step: &Step, action: &Action, live:
     Shape { in_keeper, ..shape }
 }
 
-/// Make sure that a probe can show something: before the statement ran, it has to say no.
-pub(crate) async fn probe_says_no(cluster: &Cluster, probe: &str) -> Result<(), Refusal> {
-    let look = facts::look_at_probe(probe, cluster);
-    for (host, sight) in cluster.hosts.iter().zip(cluster.everywhere(&look).await).filter(|(h, _)| !h.left_behind) {
-        match sight {
-            Ok(sight) if facts::probed(&sight) => {
-                let reason =
-                    format!("the probe says yes on {} before the statement ran, so it shows nothing", label(host));
-                return Err(Refusal::new("probe-already-true", reason).with_fix(
-                    "Write one that is true only when every row has arrived, for example by comparing counts",
-                ));
-            }
-            Ok(_) => {}
-            Err(why) => {
-                let reason = format!("the probe cannot be asked on {}: {why}", label(host));
-                return Err(Refusal::new("probe-fails", reason).with_fix("Correct it, or remove it"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn refused(code: i32, message: &str) -> Problem {
     const SETTING_CONSTRAINT_VIOLATION: i32 = 452;
     let problem = server_problem(Some(code), message);
@@ -721,10 +684,8 @@ fn refused(code: i32, message: &str) -> Problem {
     problem
 }
 
-/// Whether an attempt is still at work, for a person who wants to say how it ended.
-///
-/// # Errors
-/// Also when a host does not answer, because then nobody knows.
+/// Whether an attempt is still at work, for a person who wants to say how it ended. It counts as such when a host does
+/// not answer.
 pub(crate) async fn is_at_rest(cluster: &Cluster, id: &StepId, attempt: &Attempt) -> Result<()> {
     let Attempt::Open { seq, epoch, intent, .. } = attempt else { return Ok(()) };
     let tag = tag(cluster, id, *epoch, *seq);
@@ -732,7 +693,7 @@ pub(crate) async fn is_at_rest(cluster: &Cluster, id: &StepId, attempt: &Attempt
         Route::Queue => cluster.tasks(&tag, &mut None).await?,
         _ => BTreeMap::new(),
     };
-    let facts = read(cluster, &intent.action, Some(&tag)).await;
+    let facts = read(cluster, &intent.action, Some(&tag), false).await;
     for (host, facts) in cluster.hosts.iter().zip(facts).filter(|(host, _)| !host.left_behind) {
         let name = label(host);
         let facts = facts.map_err(|why| Error::from(unseen(&name, &why)))?;
@@ -773,7 +734,7 @@ pub(crate) fn text(sql: &str, action: &Action, tag: &str, on_cluster: Option<&st
     statement.with_on_cluster(cluster).map_err(|e| unknown(e.to_string()))
 }
 
-fn one(refusals: Vec<Refusal>) -> Problem {
+pub(crate) fn one(refusals: Vec<Refusal>) -> Problem {
     let mut all = refusals.into_iter();
     let Some(first) = all.next() else { return Problem::new("refused", "refused") };
     let mut problem = Problem::from(first);
@@ -802,13 +763,17 @@ impl StepCx<'_> {
         self.run.session
     }
 
+    fn part(&self, part: &str) -> StepId {
+        StepId { part: Some(part.to_owned()), ..self.id.clone() }
+    }
+
     /// Run one statement, or go on with it after a crash. Nothing happens if an earlier run has done
     /// it. `part` names the statement within the step and must not change between versions.
     ///
     /// # Errors
     /// Pass them on as they are: where it stopped is recorded.
     pub async fn statement(&self, part: &str, sql: &str) -> Result<(), Halt> {
-        let id = StepId { part: Some(part.to_owned()), ..self.id.clone() };
+        let id = self.part(part);
         let attempt = self.past.open.get(&id);
         if matches!(attempt, Some(Attempt::Done { .. })) {
             return Ok(());
@@ -819,14 +784,12 @@ impl StepCx<'_> {
 
     /// Whether an earlier run has done it.
     pub fn is_done(&self, part: &str) -> bool {
-        let id = StepId { part: Some(part.to_owned()), ..self.id.clone() };
-        matches!(self.past.open.get(&id), Some(Attempt::Done { .. }))
+        matches!(self.past.open.get(&self.part(part)), Some(Attempt::Done { .. }))
     }
 
     /// Whether an earlier run may have sent it and did not see its end.
     pub fn is_open(&self, part: &str) -> bool {
-        let id = StepId { part: Some(part.to_owned()), ..self.id.clone() };
-        matches!(self.past.open.get(&id), Some(Attempt::Open { .. }))
+        matches!(self.past.open.get(&self.part(part)), Some(Attempt::Open { .. }))
     }
 
     /// Write down how far the step is. [`Self::notes`] returns it after a crash.

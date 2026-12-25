@@ -297,8 +297,7 @@ class Migration(migrations.Migration):
 - What you say is about the migration, and not about the function that died. `--done` means that all of it is there, and
   `--not-run` that nothing is. So when a function has taken back everything on the way back, that is `--not-run`.
 - `RunSQL` takes one text or a list, and no parameters. An `INSERT` that may run twice after a crash says so in the line
-  above it: `-- idempotent`, or `-- probe: SELECT ...` with a question that is true once it has run. `state_operations`
-  works as in Django.
+  above it: `-- idempotent`. `state_operations` works as in Django.
 - An operation without a way back raises Django's `IrreversibleError` before anything has changed.
 
 **Order.** `dependencies` are the only order between models and ClickHouse tables, as between all migrations.
