@@ -826,24 +826,31 @@ async fn a_server_that_runs_again_is_not_destroyed() {
     assert_eq!(sim.journal().count("terminate"), 0);
 }
 
-/// While the node was away somebody created a table with `ON CLUSTER`. Without it the node gets no clients.
+/// While the node was away, or right before that, somebody created a table with `ON CLUSTER`. Without it the node gets
+/// no clients.
 #[tokio::test(start_paused = true)]
 async fn a_node_that_lacks_a_statement_gets_no_clients() {
-    let sim = network_disks();
-    let ended = struck(&sim, "add-keeper:s1r1", |sim| {
-        let ddl = File { contents: "s1r1.sim".into(), mode: 0o644, owner: "root:root".into() };
-        sim.with(|state| state.machines.last_mut().unwrap().files.insert("/sim/ddl".into(), ddl));
-    });
-    let ended = tokio::time::timeout(Duration::from_secs(10 * 60), ended).await;
-    assert!(ended.is_err(), "it did not wait: {ended:?}");
-    sim.with(|state| {
-        let new = state.machines.last().unwrap();
-        assert!(new.runs("clickhouse-server") && !new.in_traffic);
-        assert!(state.machine("i-0001").is_live());
-        state.machines.last_mut().unwrap().files.remove("/sim/ddl");
-    });
-    replaced(sim.clone(), "s1r1", RemovalPolicy::default()).await.unwrap();
-    assert_whole(&sim, &["s1r1", "s1r2", "s1r3"], 5);
+    for step in ["add-keeper:s1r1", "flush:s1r1"] {
+        let sim = network_disks();
+        let ended = struck(&sim, step, |sim| {
+            let ddl = File { contents: "s1r1.sim".into(), mode: 0o644, owner: "root:root".into() };
+            sim.with(|state| {
+                for id in [0, state.machines.len() - 1] {
+                    state.machines[id].files.insert("/sim/ddl".into(), ddl.clone());
+                }
+            });
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(10 * 60), ended).await;
+        assert!(ended.is_err(), "it did not wait: {ended:?}");
+        sim.with(|state| {
+            let new = state.machines.last().unwrap();
+            assert!(new.runs("clickhouse-server") && !new.in_traffic, "{step}");
+            assert!(state.machine("i-0001").is_live());
+            state.machines.last_mut().unwrap().files.remove("/sim/ddl");
+        });
+        replaced(sim.clone(), "s1r1", RemovalPolicy::default()).await.unwrap();
+        assert_whole(&sim, &["s1r1", "s1r2", "s1r3"], 5);
+    }
 }
 
 /// The old machine cannot be asked for a while, just when its ports are closed. One look at it goes on for 15
