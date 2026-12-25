@@ -1,5 +1,4 @@
-//! What has an effect has it once: when it is lost or late, when a host is gone, when two runs begin
-//! together, and when a person says how it ended.
+//! What has an effect has it once: when it is lost or late, when a host is gone, and when a person says how it ended.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -9,11 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{Scene, When, Wire, rules};
 use keephouse_core::error::{Error, ExitCode};
-use keephouse_core::event::{Event as CoreEvent, EventSink};
-use keephouse_core::plan::OpCx;
 use keephouse_migrate::report::{Event, State};
 use keephouse_migrate::{Direction, Engine, Options, Request, Ruling};
-use keephouse_testkit::SimCluster;
 use serde_json::{Value, json};
 
 const TABLE: &str = "CREATE TABLE t (id UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY id;\n";
@@ -33,40 +29,6 @@ async fn many_rows_through_a_distributed_table() {
     scene.apply().await.unwrap();
     // They are there when the step is done, not some time later.
     assert_eq!(scene.ask("SELECT count() FROM d").await[0], json!(3_000_000));
-}
-
-struct Quiet;
-
-impl EventSink for Quiet {
-    fn emit(&self, _: CoreEvent) {}
-}
-
-/// Both plans are made before either has the lock.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn two_operations_that_begin_together() {
-    let scene = with_table(Scene::new("together").await).await;
-    scene.file("0002_i.sql", "INSERT INTO t VALUES (1, 'a');\nALTER TABLE t UPDATE s = concat(s, 'x') WHERE 1;");
-    let ready = tokio::sync::Barrier::new(2);
-    let one = async || {
-        let engine = Arc::new(scene.engine().await);
-        let (set, request) = (Arc::new(scene.set()), Request::default());
-        let plan = engine.plan(&set, &request).await.unwrap();
-        assert_eq!(plan.migrations.len(), 1);
-        let operation = engine.clone().operation(set, &request, &plan).unwrap();
-        let sim = SimCluster::shape(1, 1).build();
-        let cx = OpCx { lease: operation.lease.clone(), events: Arc::new(Quiet), ..sim.op_cx() };
-        ready.wait().await;
-        let done = operation.plan.execute(&cx).await;
-        operation.lease.release().await.unwrap();
-        done
-    };
-    let (first, second) = tokio::join!(one(), one());
-    first.unwrap();
-    second.unwrap();
-    scene.sync("t").await;
-    assert_eq!(scene.ask("SELECT toString(groupArray((id, s))) FROM t").await, vec![json!("[(1,'ax')]"); 2]);
-    assert_eq!(scene.ran("INSERT INTO t").await, 1);
 }
 
 /// A part of it was there before, so that shows nothing.

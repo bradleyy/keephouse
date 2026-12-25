@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::route::label;
 
-const UNKNOWN_TABLE: i32 = 60;
+pub(crate) const UNKNOWN_TABLE: i32 = 60;
+pub(crate) const UNKNOWN_DATABASE: i32 = 81;
 pub(crate) const NOT_ENOUGH_PRIVILEGES: i32 = 497;
 
 /// The oldest server that a migration may change.

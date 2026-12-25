@@ -15,8 +15,8 @@ use tokio::sync::Mutex;
 
 use super::CatchUp;
 use super::examine::SoFar;
-use super::host::{UNKNOWN_DATABASE, tuples};
-use crate::cluster::{Host, Target};
+use super::host::tuples;
+use crate::cluster::{Host, Target, UNKNOWN_DATABASE};
 use crate::engine::{Engine, Options};
 
 /// The question needs nothing but memory, so a host that takes longer is in no state to be repaired.

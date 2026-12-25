@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use super::book::Item;
 use super::examine::ledger;
 use crate::action::{Name, Part};
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, UNKNOWN_DATABASE};
 use crate::facts::Parts;
 use crate::history::Entry;
 use crate::route::label;
@@ -27,8 +27,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a replica may take to read what its log in Keeper has at the moment. Rows that arrive all
 /// the time keep every log growing, so nobody waits for its end.
 const LOG: Duration = Duration::from_secs(5);
-
-pub(super) const UNKNOWN_DATABASE: i32 = 81;
 
 /// One host of the cluster.
 #[derive(Debug, Clone)]

@@ -10,11 +10,12 @@ use keephouse_core::plan::{Danger, OpCx, Plan as CorePlan, Step as CoreStep, Ste
 use keephouse_core::{Error, Moment, Result};
 use tokio::sync::Mutex;
 
-use crate::engine::{Engine, Listener, only};
+use crate::engine::{Engine, Listener};
 use crate::files::{Direction, Set};
 use crate::ledger::{Record, Session};
 use crate::planning::{Goal, Request};
 use crate::report::{Event, Plan, PlannedMigration};
+use crate::run::Halt;
 
 /// A plan for the executor in keephouse-core, and the lock to put into its context.
 pub struct Operation {
@@ -175,17 +176,13 @@ impl CoreStep for MigrationStep {
         if !plan.migrations.iter().any(|m| m.id == self.id) {
             return Ok(StepState::Done);
         }
-        if !plan.refusals.is_empty() {
-            return Ok(StepState::Blocked(plan.refusals));
-        }
-        match only(&self.id, &plan) {
-            Err(Error::Refused(refusals)) => Ok(StepState::Blocked(refusals)),
-            other => other.map(|()| StepState::Ready),
-        }
+        Ok(if plan.refusals.is_empty() { StepState::Ready } else { StepState::Blocked(plan.refusals) })
     }
 
     async fn run(&self, _cx: &OpCx) -> Result<()> {
         let session = self.lease.session().await?;
-        self.lease.engine.run_one(&session, &self.set, &self.id, &self.request, &self.shown).await
+        let engine = &self.lease.engine;
+        let done = engine.run_in(&session, &self.set, &self.request, Some(&self.shown), &mut Vec::new()).await;
+        done.map_err(Halt::into_error)
     }
 }

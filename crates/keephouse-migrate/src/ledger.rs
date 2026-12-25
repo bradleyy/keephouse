@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::action::Action;
-use crate::cluster::{Cluster, Look, Sight, Task, no_answer};
+use crate::cluster::{Cluster, Look, NOT_ENOUGH_PRIVILEGES, Sight, Task, UNKNOWN_DATABASE, UNKNOWN_TABLE, no_answer};
 use crate::facts::Before;
 use crate::files::Direction;
 use crate::history::{Entry, History};
@@ -35,10 +35,6 @@ pub(crate) const FORMAT: u32 = 1;
 
 /// How long servers keep trying to give every host the table.
 const CREATION: Duration = Duration::from_secs(60);
-
-const UNKNOWN_TABLE: i32 = 60;
-const UNKNOWN_DATABASE: i32 = 81;
-const ACCESS_DENIED: i32 = 497;
 
 /// Which statement a record is about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -252,13 +248,13 @@ impl Ledger {
         let start = Instant::now();
         let mut tag = String::new();
         for (number, sql) in statements.into_iter().enumerate() {
-            if number > 0 && self.cluster.name.is_some() {
-                self.wait_for_the_database().await?;
-            }
             tag = format!("keephouse:ledger:{}", uuid::Uuid::new_v4().simple());
             let query = Query::new(sql)
                 .setting("log_comment", &tag)
-                .setting("distributed_ddl_task_timeout", 0)
+                // A server with a `pool_size` above 1 works on several ON CLUSTER statements at the same time, so the
+                // table could come before its database there.
+                .setting("distributed_ddl_task_timeout", if number == 0 { 10 } else { 0 })
+                .setting("distributed_ddl_output_mode", "null_status_on_timeout")
                 .with_timeout(CREATION);
             self.cluster.tell(&query).await?;
         }
@@ -279,21 +275,6 @@ impl Ledger {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    }
-
-    /// A server with a `pool_size` above 1 works on several ON CLUSTER statements at the same time, so the table could
-    /// come before its database there. This gives up after a while, and what is really wrong shows with the table.
-    async fn wait_for_the_database(&self) -> Result<()> {
-        let look = Look::default().select("SELECT 'database', name, '' FROM system.databases WHERE name = 'keephouse'");
-        let start = Instant::now();
-        while start.elapsed() < CREATION / 6 {
-            let sights = answered(self.cluster.everywhere(&look).await)?;
-            if sights.iter().all(|sight| sight.of("database").next().is_some()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
     }
 
     async fn creation_error(&self, tag: &str) -> Option<String> {
@@ -766,7 +747,7 @@ impl NodesLock {
              (SELECT DISTINCT concat('/keephouse/', cluster) FROM system.clusters) ORDER BY path",
         );
         match cluster.ask(&query).await {
-            Err(Error::Sql { code: Some(ACCESS_DENIED), message, .. }) => {
+            Err(Error::Sql { code: Some(NOT_ENOUGH_PRIVILEGES), message, .. }) => {
                 let reason = format!("nobody can tell whether a node operation is running: {}", brief(message));
                 Err(Refusal::new("cannot-see-lock", reason)
                     .with_fix("Give the user the grants in docs/migrations.md")

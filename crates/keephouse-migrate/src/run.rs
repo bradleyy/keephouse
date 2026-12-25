@@ -110,13 +110,21 @@ pub(crate) struct Run<'a> {
 }
 
 /// What a run does with every statement, whatever the profile of its user says.
-const SETTINGS: [(&str, &str); 14] = [
+const SETTINGS: [(&str, &str); 5] = [
     ("alter_sync", "0"),
     ("mutations_sync", "0"),
     ("lightweight_deletes_sync", "0"),
+    ("distributed_ddl_task_timeout", "0"),
+    // The profile of the user may turn them on, and then replicas that lag take part in the reading. A statement that asks
+    // for them itself waits for all replicas.
+    ("enable_parallel_replicas", "0"),
+];
+
+/// These too, and no statement may change them: whether keephouse finds it again, and whether all its rows arrive,
+/// depends on them.
+pub(crate) const FIXED: [(&str, &str); 9] = [
     // Leaves a mutation that can be found, whatever the server's default is.
     ("lightweight_delete_mode", "alter_update"),
-    ("distributed_ddl_task_timeout", "0"),
     ("async_insert", "0"),
     // Otherwise a Distributed table sends the rows later in files, and all files of one INSERT have its
     // token: the shards take the first and drop the rest as repetitions.
@@ -124,9 +132,6 @@ const SETTINGS: [(&str, &str); 14] = [
     // With these, a replicated table drops what it got from the same statement before.
     ("insert_deduplicate", "1"),
     ("deduplicate_insert", "enable"),
-    // The profile of the user may turn them on, and then replicas that lag take part in the reading. A statement that asks
-    // for them itself waits for all replicas.
-    ("enable_parallel_replicas", "0"),
     // After a crash, what is not in the query log counts as never sent.
     ("log_queries", "1"),
     ("log_queries_min_type", "QUERY_START"),
@@ -387,7 +392,7 @@ impl Run<'_> {
         };
         let returns_at_once = !matches!(sent.intent.action, Action::Insert { .. } | Action::Run { .. });
         let mut query = Query::new(sql).with_timeout(if returns_at_once { SHORT } else { LONG });
-        for (name, value) in SETTINGS {
+        for (name, value) in SETTINGS.into_iter().chain(FIXED) {
             query = query.setting(name, value);
         }
         query = query.setting("log_comment", &sent.tag);
@@ -728,7 +733,7 @@ pub(crate) fn text(sql: &str, action: &Action, tag: &str, on_cluster: Option<&st
     statement.with_on_cluster(cluster).map_err(|e| unknown(e.to_string()))
 }
 
-fn one(refusals: Vec<Refusal>) -> Problem {
+pub(crate) fn one(refusals: Vec<Refusal>) -> Problem {
     let mut all = refusals.into_iter();
     let Some(first) = all.next() else { return Problem::new("refused", "refused") };
     let mut problem = Problem::from(first);
@@ -757,13 +762,17 @@ impl StepCx<'_> {
         self.run.session
     }
 
+    fn part(&self, part: &str) -> StepId {
+        StepId { part: Some(part.to_owned()), ..self.id.clone() }
+    }
+
     /// Run one statement, or go on with it after a crash. Nothing happens if an earlier run has done
     /// it. `part` names the statement within the step and must not change between versions.
     ///
     /// # Errors
     /// Pass them on as they are: where it stopped is recorded.
     pub async fn statement(&self, part: &str, sql: &str) -> Result<(), Halt> {
-        let id = StepId { part: Some(part.to_owned()), ..self.id.clone() };
+        let id = self.part(part);
         let attempt = self.past.open.get(&id);
         if matches!(attempt, Some(Attempt::Done { .. })) {
             return Ok(());
@@ -774,14 +783,12 @@ impl StepCx<'_> {
 
     /// Whether an earlier run has done it.
     pub fn is_done(&self, part: &str) -> bool {
-        let id = StepId { part: Some(part.to_owned()), ..self.id.clone() };
-        matches!(self.past.open.get(&id), Some(Attempt::Done { .. }))
+        matches!(self.past.open.get(&self.part(part)), Some(Attempt::Done { .. }))
     }
 
     /// Whether an earlier run may have sent it and did not see its end.
     pub fn is_open(&self, part: &str) -> bool {
-        let id = StepId { part: Some(part.to_owned()), ..self.id.clone() };
-        matches!(self.past.open.get(&id), Some(Attempt::Open { .. }))
+        matches!(self.past.open.get(&self.part(part)), Some(Attempt::Open { .. }))
     }
 
     /// Write down how far the step is. [`Self::notes`] returns it after a crash.

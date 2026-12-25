@@ -55,7 +55,7 @@ With several folders each gets a name, and a migration is then called `shop/0002
 
 keephouse refuses what it cannot run safely, with the file, the line and what to write instead: `CREATE TABLE ... AS
 SELECT` and `POPULATE` (they can stop half way), several tables in one RENAME, EXCHANGE or DROP, an ALTER that mixes
-schema changes with UPDATE or with settings, settings that keephouse chooses itself such as `mutations_sync` or
+schema changes with UPDATE or with settings, settings that keephouse needs for itself such as `log_comment` or
 `insert_deduplication_token`, `SET` and `USE`, users and named collections (they hold passwords), KILL,
 DETACH and backups.
 

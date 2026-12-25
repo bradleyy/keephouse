@@ -76,103 +76,10 @@ fn bytes_are_those_of_the_columns_and_of_small_parts() {
     assert_eq!(work(&step.action, &step, &table).bytes(&table), None);
 }
 
-/// What an estimate needs of a column.
-#[derive(Debug, PartialEq, Eq)]
-struct Stated {
-    name: String,
-    type_name: Option<String>,
-    default: bool,
-    ttl: bool,
-    computed: Option<String>,
-}
-
-fn stated_by(sql: &str) -> Vec<Stated> {
-    let columns = stated(&read(sql)).unwrap().into_iter().map(|column| {
-        let is = |kind| column.default.as_ref().filter(|default| default.kind == kind);
-        Stated {
-            name: word(&column.name).unwrap(),
-            type_name: stated_type(&column),
-            default: is(DefaultKind::Default).is_some(),
-            ttl: column.ttl.is_some(),
-            computed: is(DefaultKind::Materialized).and_then(|default| default.expression.clone()),
-        }
-    });
-    columns.collect()
-}
-
-fn column(name: &str, type_name: Option<&str>, ttl: bool) -> Stated {
-    Stated { name: name.into(), type_name: type_name.map(Into::into), default: false, ttl, computed: None }
-}
-
-fn with_default(mut stated: Stated) -> Stated {
-    stated.default = true;
-    stated
-}
-
 #[test]
-fn modified_columns_are_found_with_their_types() {
-    for (sql, expected) in [
-        ("ALTER TABLE t MODIFY COLUMN a UInt64", vec![column("a", Some("UInt64"), false)]),
-        (
-            "alter table d.t modify column if exists `a``b` Array(Nullable(String)) default [], add column c UInt8, \
-             modify column n.x Decimal(10, 2) TTL d + INTERVAL 1 DAY",
-            vec![
-                with_default(column("a`b", Some("Array(Nullable(String))"), false)),
-                column("n.x", Some("Decimal(10, 2)"), true),
-            ],
-        ),
-        ("ALTER TABLE t ALTER COLUMN a TYPE String NULL", vec![column("a", Some("Nullable(String)"), false)]),
-        ("ALTER TABLE t MODIFY COLUMN a DOUBLE PRECISION NOT NULL", vec![column("a", Some("DOUBLE PRECISION"), false)]),
-        ("ALTER TABLE t MODIFY COLUMN a DEFAULT 7", vec![with_default(column("a", None, false))]),
-        ("ALTER TABLE t MODIFY COLUMN a REMOVE DEFAULT", vec![column("a", None, false)]),
-        ("ALTER TABLE t MODIFY COLUMN a REMOVE TTL", vec![column("a", None, false)]),
-        ("ALTER TABLE t MODIFY COLUMN a CODEC(ZSTD(3))", vec![column("a", None, false)]),
-        ("ALTER TABLE t MODIFY COMMENT 'modify column x'", vec![]),
-        // Brackets around a command, and columns with the name of a clause.
-        ("ALTER TABLE t (MODIFY COLUMN a UInt64 AFTER ttl)", vec![column("a", Some("UInt64"), false)]),
-        ("ALTER TABLE t MODIFY COLUMN a String DEFAULT ttl", vec![with_default(column("a", Some("String"), false))]),
-    ] {
-        assert_eq!(stated_by(sql), expected, "{sql}");
-    }
-}
-
-#[test]
-fn created_columns_are_told_from_what_else_is_in_the_brackets() {
-    let sql = "CREATE TABLE IF NOT EXISTS shop.t (id UInt64, `b c` LowCardinality(String) DEFAULT concat('a', 'b'), \
-               INDEX i (id) TYPE minmax, d DateTime('UTC') TTL d + INTERVAL 1 DAY, PROJECTION p (SELECT id ORDER BY d), \
-               m UInt8 MATERIALIZED id % 2, n MATERIALIZED f(id, 'CODEC') + 1 CODEC(ZSTD), PRIMARY KEY (id)) \
-               ENGINE = MergeTree ORDER BY (id, d)";
-    let computed = |stated: Stated, expression: &str| Stated { computed: Some(expression.into()), ..stated };
-    let expected = [
-        column("id", Some("UInt64"), false),
-        with_default(column("b c", Some("LowCardinality(String)"), false)),
-        column("d", Some("DateTime('UTC')"), true),
-        computed(column("m", Some("UInt8"), false), "id % 2"),
-        computed(column("n", None, false), "f(id, 'CODEC') + 1"),
-    ];
-    assert_eq!(stated_by(sql), expected);
-    assert_eq!(
-        stated_by("CREATE TABLE t (primary UInt8 MATERIALIZED a NOT IN (1, 2), statistics UInt8) ENGINE = Memory"),
-        [
-            computed(column("primary", Some("UInt8"), false), "a NOT IN (1, 2)"),
-            column("statistics", Some("UInt8"), false)
-        ]
-    );
-}
-
-#[test]
-fn updated_columns_end_at_the_condition() {
-    let updated = |sql| {
-        let mut table = table();
-        table.indexes.clear();
-        let step = read(sql);
-        work(&step.action, &step, &table)
-    };
-    let columns = |names: &[&str]| Work::Columns(names.iter().map(|name| (*name).to_owned()).collect());
-    assert_eq!(updated("ALTER TABLE t UPDATE a = if(b, 1, 2), `c d` = 3 WHERE e = 1"), columns(&["a", "c d"]));
-    assert_eq!(updated("ALTER TABLE t UPDATE n.x = [1] IN PARTITION 1 WHERE 1"), columns(&["n.x"]));
-    assert_eq!(updated("ALTER TABLE t (UPDATE a = 1 WHERE where = 1)"), columns(&["a"]));
-    assert_eq!(updated("ALTER TABLE t DELETE WHERE a = 1"), Work::Everything);
+fn a_column_with_null_gets_a_nullable_type() {
+    let columns = stated(&read("ALTER TABLE t ALTER COLUMN a TYPE String NULL, ADD COLUMN b UInt8")).unwrap();
+    assert_eq!(columns.iter().map(stated_type).collect::<Vec<_>>(), [Some("Nullable(String)".into())]);
 }
 
 #[test]

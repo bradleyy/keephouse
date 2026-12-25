@@ -23,7 +23,7 @@ use crate::planning::{Request, Selection, select};
 use crate::preflight::preflight;
 use crate::report::{Event, FORMAT, How, Plan, PlannedMigration, PlannedStep, Problem, Undo};
 use crate::route::{Route, Shape, label, route};
-use crate::run::{Halt, Run, is_at_rest, read, shape, text};
+use crate::run::{Halt, Run, is_at_rest, one, read, shape, text};
 use crate::{cost, rebuild};
 
 /// Receives the events of a run, in order.
@@ -382,7 +382,7 @@ impl Engine {
         result
     }
 
-    async fn run_in(
+    pub(crate) async fn run_in(
         &self,
         session: &Session,
         set: &Set,
@@ -417,29 +417,6 @@ impl Engine {
     pub async fn hold(self, direction: Option<Direction>) -> Result<Held> {
         let session = self.lock(direction).await?;
         Ok(Held { engine: self, session })
-    }
-
-    /// Run one migration of a plan that was agreed to, while somebody else keeps the lock alive.
-    pub(crate) async fn run_one(
-        &self,
-        session: &Session,
-        set: &Set,
-        id: &str,
-        request: &Request,
-        shown: &Plan,
-    ) -> Result<()> {
-        // Whoever had the lock before may have done it.
-        let mut history = session.history().await?;
-        let plan = self.plan_with(set, request, &history, false).await?;
-        let Some(planned) = plan.migrations.iter().find(|m| m.id == id) else { return Ok(()) };
-        refuse(&plan)?;
-        agree(shown, &plan)?;
-        only(id, &plan)?;
-        self.note_left_behind(session, &history, &plan).await?;
-        let migration = set.find(id).ok_or_else(|| Error::NotFound(format!("the migration {id}")))?;
-        let past = history.migrations.remove(&planned.id).unwrap_or_default();
-        let run = Run { options: &self.options, listener: &self.listener, session };
-        run.migration(migration, plan.direction, &past).await.map_err(Halt::into_error)
     }
 
     /// Write down who misses what comes now, where `kh migrate repair` finds it and later strikes it out.
@@ -609,13 +586,6 @@ pub(crate) fn missed(host: &Outstanding) -> String {
     format!("not up to date since {since}, because {}. `kh migrate repair` compares and repairs it", host.reason)
 }
 
-/// Make sure that nothing else has to run before this migration.
-pub(crate) fn only(id: &str, plan: &Plan) -> Result<()> {
-    let Some(other) = plan.migrations.iter().find(|m| m.id != id) else { return Ok(()) };
-    let reason = format!("{} has to run before {id}, and it was not in the plan or did not run", other.id);
-    Err(Refusal::new("plan-changed", reason).with_fix("Make a new plan").into())
-}
-
 /// Make sure that a run does no more than what was agreed to.
 fn agree(shown: &Plan, now: &Plan) -> Result<()> {
     let changed = |reason: String| {
@@ -650,14 +620,7 @@ fn refuse(plan: &Plan) -> Result<()> {
 /// An error in the form that events have.
 pub(crate) fn describe(error: &Error) -> Problem {
     match error {
-        Error::Refused(refusals) if !refusals.is_empty() => {
-            let mut all = refusals.iter().cloned().map(Problem::from);
-            let mut problem = all.next().unwrap_or_else(|| Problem::new("refused", error.to_string()));
-            for more in all {
-                problem.message = format!("{}; {}", problem.message, more.message);
-            }
-            problem
-        }
+        Error::Refused(refusals) if !refusals.is_empty() => one(refusals.clone()),
         Error::Locked(_) => Problem::new("locked", error.to_string()),
         Error::Stopped { .. } => Problem::new("stopped", error.to_string()),
         Error::NotFound(_) | Error::Timeout { .. } | Error::NotSent { .. } | Error::Sql { code: None, .. } => {

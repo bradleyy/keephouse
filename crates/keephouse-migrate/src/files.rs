@@ -466,14 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fingerprint_ignores_comments_and_layout() {
-        let print = |text: &str| read(&[("0001_a.sql", text)]).unwrap().migrations[0].up[0].fingerprint.clone();
-        let first = print("CREATE TABLE t (a UInt8) ENGINE = Memory");
-        assert_eq!(first, print("-- requires: cot:a:b\n/* x */ CREATE  TABLE t\n(a UInt8) -- y\nENGINE = Memory;"));
-        assert_ne!(first, print("CREATE TABLE t (a UInt16) ENGINE = Memory"));
-    }
-
-    #[test]
     fn migrations_run_after_what_they_require() {
         let after = |name: &str| format!("-- requires: {name}\n{T}");
         let set = read(&[

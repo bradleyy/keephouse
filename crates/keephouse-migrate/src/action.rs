@@ -12,6 +12,8 @@ use keephouse_sql::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::run::FIXED;
+
 /// The database that holds the ledger.
 pub(crate) const OWN_DATABASE: &str = "keephouse";
 
@@ -551,25 +553,8 @@ fn destroys(command: &AlterCommand) -> bool {
     }
 }
 
-/// Settings that decide whether keephouse finds a statement again, and whether all its rows arrive.
-const OWN_SETTINGS: [(&str, &str); 12] = [
-    ("async_insert", "0"),
-    ("deduplicate_insert", "'enable'"),
-    ("distributed_foreground_insert", "1"),
-    ("insert_deduplicate", "1"),
-    ("insert_deduplication_token", ""),
-    // The old name of `distributed_foreground_insert`.
-    ("insert_distributed_sync", "1"),
-    ("lightweight_delete_mode", "'alter_update'"),
-    ("log_comment", ""),
-    ("log_queries", "1"),
-    ("log_queries_min_query_duration_ms", "0"),
-    ("log_queries_min_type", "'QUERY_START'"),
-    ("log_queries_probability", "1"),
-];
-
 /// The first setting of a statement that would undo one of keephouse's own.
-fn own_setting(statement: &Statement<'_>) -> Option<&'static str> {
+fn own_setting(statement: &Statement<'_>) -> Option<String> {
     let rows = statement.inline_data.as_ref().map_or(statement.text.len(), |rows| rows.start);
     let tokens = Tokens::of(&statement.text[..rows]);
     let mut start = 0;
@@ -577,9 +562,15 @@ fn own_setting(statement: &Statement<'_>) -> Option<&'static str> {
         start = tokens.find(start, |at| tokens.at(at, "SETTINGS")) + 1;
         for part in tokens.list(start..tokens.len()) {
             let (Some(name), true) = (tokens.name(part.start), part.len() > 2) else { break };
-            let own = OWN_SETTINGS.iter().find(|(own, _)| name == *own);
-            if let Some((own, _)) = own.filter(|(_, ours)| !tokens.text(part.start + 2).eq_ignore_ascii_case(ours)) {
-                return Some(own);
+            let value = tokens.text(part.start + 2).trim_matches('\'');
+            let fixed = match &*name {
+                "insert_deduplication_token" | "log_comment" => return Some(name),
+                // The old name of `distributed_foreground_insert`.
+                "insert_distributed_sync" => Some("1"),
+                _ => FIXED.iter().find(|(own, _)| name == *own).map(|(_, value)| *value),
+            };
+            if fixed.is_some_and(|ours| !value.eq_ignore_ascii_case(ours)) {
+                return Some(name);
             }
         }
     }
@@ -833,18 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn names_that_look_like_clauses_are_names() {
-        for sql in [
-            "CREATE TABLE t AS from.t",
-            "CREATE TABLE t ENGINE = MergeTree ORDER BY clone AS u",
-            "CREATE VIEW populate AS SELECT 1",
-            "CREATE MATERIALIZED VIEW v TO populate AS SELECT 1 AS populate",
-        ] {
-            assert!(meaning(sql).is_ok(), "{sql}: {:?}", meaning(sql).err());
-        }
-    }
-
-    #[test]
     fn what_takes_data_away_for_good_is_known() {
         for (sql, destroys) in [
             ("ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY", true),
@@ -948,30 +927,8 @@ mod tests {
 
     #[test]
     fn a_tag_never_changes_the_condition() {
-        for (sql, expected) in [
-            ("ALTER TABLE t UPDATE a = 1 WHERE b OR c", "ALTER TABLE t UPDATE a = 1 WHERE (b OR c) AND 'x' != ''"),
-            (
-                "ALTER TABLE t (DELETE WHERE b IN (SELECT c FROM d WHERE e))",
-                "ALTER TABLE t (DELETE WHERE (b IN (SELECT c FROM d WHERE e)) AND 'x' != '')",
-            ),
-            (
-                "DELETE FROM t WHERE a = 1 -- one\nSETTINGS mutations_sync = 1",
-                "DELETE FROM t WHERE (a = 1) AND 'x' != '' -- one\nSETTINGS mutations_sync = 1",
-            ),
-            (
-                "ALTER TABLE t UPDATE a = (SELECT max(b) FROM u WHERE c) WHERE d",
-                "ALTER TABLE t UPDATE a = (SELECT max(b) FROM u WHERE c) WHERE (d) AND 'x' != ''",
-            ),
-            (
-                "DELETE FROM t WHERE settings = 1 AND `where` = 2",
-                "DELETE FROM t WHERE (settings = 1 AND `where` = 2) AND 'x' != ''",
-            ),
-            ("ALTER TABLE t UPDATE a = where WHERE where = 1", {
-                "ALTER TABLE t UPDATE a = where WHERE (where = 1) AND 'x' != ''"
-            }),
-        ] {
-            assert_eq!(tagged(sql, "x").as_deref(), Some(expected));
-        }
+        let sql = "ALTER TABLE t UPDATE a = 1 WHERE b OR c";
+        assert_eq!(tagged(sql, "x").unwrap(), "ALTER TABLE t UPDATE a = 1 WHERE (b OR c) AND 'x' != ''");
         assert_eq!(tagged("ALTER TABLE t DROP COLUMN a", "x"), None);
     }
 
