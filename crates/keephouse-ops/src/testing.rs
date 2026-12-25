@@ -306,6 +306,20 @@ pub(crate) fn torture<Fut: Future<Output = Result<()>>>(
     });
 }
 
+/// From now on everything takes so long that a run can die while something is under way.
+pub(crate) fn slow_down(sim: &SimCluster) {
+    sim.with(|state| {
+        state.timing.stop = Duration::from_secs(7);
+        state.timing.start = Duration::from_secs(4);
+        state.timing.traffic = Duration::from_secs(5);
+        state.timing.topology_lag = Duration::from_secs(5);
+        state.timing.boot = Duration::from_secs(12);
+        state.timing.disk = Duration::from_secs(3);
+        state.timing.fetch = Duration::from_secs(12);
+        state.timing.keeper_catch_up = Duration::from_secs(4);
+    });
+}
+
 pub(crate) const LISTS_FILE: &str = "/etc/clickhouse-server/config.d/zz-keephouse-cluster.xml";
 
 /// The hosts that a server lists, first the servers and then the Keeper nodes.

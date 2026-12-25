@@ -6,18 +6,15 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-pub mod roll;
 #[path = "../../../keephouse-ops/src/testing.rs"]
 pub mod testing;
 mod tests;
-
-use std::time::Duration;
 
 use keephouse_core::exec::Output;
 use keephouse_core::sql::Rows;
 use keephouse_testkit::{Ask, Builder, SimCluster};
 use serde_json::json;
-pub use tests::bucket;
+pub use tests::{bucket, roll};
 
 pub mod begin {
     pub use keephouse_ops::begin::{MigrationLock, OperationId};
@@ -110,6 +107,28 @@ pub mod store {
     pub const WRITE: &str = "INSERT INTO FUNCTION s3(...";
 }
 
+pub mod empty {
+    pub const NOTE_LABEL: &str = super::steps::NOTE_LABEL;
+}
+
+pub mod keeper {
+    pub const SNAPSHOT_LABEL: &str = "look at the Keeper snapshots";
+    pub const TAKE_SNAPSHOT_LABEL: &str = "take a Keeper snapshot";
+}
+
+pub mod pin {
+    pub const PIN_PATH: &str = "/etc/clickhouse-server/users.d/zz-keephouse-compat.xml";
+}
+
+pub mod trial {
+    pub const LABEL: &str = "start ClickHouse on a copy of the configuration";
+    pub const CHECKSUM_LABEL: &str = "look which configuration was tried";
+}
+
+pub mod views {
+    pub const VIEWS: &str = "SELECT r.database AS database, r.view AS view, ...";
+}
+
 /// A cluster that nodes can be added to, removed from and replaced in, and that takes its time.
 pub fn cluster(builder: Builder) -> SimCluster {
     let sim = testing::teach(builder.table("app.events", 5));
@@ -129,16 +148,7 @@ pub fn cluster(builder: Builder) -> SimCluster {
         let stdout = "level \nfile /var/log/clickhouse-server/clickhouse-server.log\n".into();
         Ok(Output { status: 0, stdout, stderr: String::new(), truncated: false })
     });
-    sim.with(|state| {
-        state.timing.stop = Duration::from_secs(7);
-        state.timing.start = Duration::from_secs(4);
-        state.timing.traffic = Duration::from_secs(5);
-        state.timing.topology_lag = Duration::from_secs(5);
-        state.timing.boot = Duration::from_secs(12);
-        state.timing.disk = Duration::from_secs(3);
-        state.timing.fetch = Duration::from_secs(12);
-        state.timing.keeper_catch_up = Duration::from_secs(4);
-    });
+    testing::slow_down(&sim);
     without_migrations(&sim);
     sim
 }

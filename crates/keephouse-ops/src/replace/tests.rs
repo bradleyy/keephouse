@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::begin::begin;
 use crate::nodes::{OLD_NAMES, OTHER_LISTS};
-use crate::testing::{After, Idle, Warnings, get, lists, live, rules, set, teach};
+use crate::testing::{After, Idle, Warnings, get, lists, live, rules, set, slow_down, teach};
 
 mod given_up;
 mod trouble;
@@ -44,16 +44,7 @@ fn ready(builder: Builder) -> SimCluster {
         let stdout = format!("level {level}\nfile /var/log/clickhouse-server/clickhouse-server.log\n");
         Ok(keephouse_core::exec::Output { status: 0, stdout, stderr: String::new(), truncated: false })
     });
-    sim.with(|state| {
-        state.timing.stop = Duration::from_secs(7);
-        state.timing.start = Duration::from_secs(4);
-        state.timing.traffic = Duration::from_secs(5);
-        state.timing.topology_lag = Duration::from_secs(5);
-        state.timing.boot = Duration::from_secs(12);
-        state.timing.disk = Duration::from_secs(3);
-        state.timing.fetch = Duration::from_secs(12);
-        state.timing.keeper_catch_up = Duration::from_secs(4);
-    });
+    slow_down(&sim);
     sim
 }
 
