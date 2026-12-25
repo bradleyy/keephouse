@@ -1,5 +1,5 @@
-//! The bucket in memory, and machines with a package manager. They look for their statements next to the module that holds
-//! them.
+//! The bucket in memory, and machines with a package manager. Both look for their statements next to the module that
+//! holds them.
 
 #[path = "../../../keephouse-ops/src/backup/tests/bucket.rs"]
 pub mod bucket;

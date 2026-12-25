@@ -8,14 +8,14 @@ use keephouse_bootstrap::{OLD_JOINS, Version};
 use keephouse_core::exec::Output;
 use keephouse_core::sql::Rows;
 use keephouse_core::{Result, Role};
-use keephouse_testkit::state::{File, Machine};
+use keephouse_testkit::state::Machine;
 use keephouse_testkit::{Ask, SimCluster};
 use serde_json::json;
 
-use super::super::empty::NOTE_LABEL;
 use super::super::views::VIEWS;
 use super::super::{keeper, pin, trial};
-use crate::steps::{LEFT_LABEL, READ_ONLY};
+use crate::steps::{LEFT_LABEL, NOTE_LABEL, READ_ONLY};
+use crate::testing::{self, put};
 
 pub const OLD: &str = "26.3.84.3";
 pub const NEW: &str = "26.8.74.6";
@@ -23,21 +23,11 @@ pub const PIN: &str = pin::PIN_PATH;
 pub const KEEPER_PIN: &str = "/etc/clickhouse-keeper/keeper_config.d/zz-keephouse-compat.xml";
 
 pub fn says(text: impl Into<String>) -> Result<Output> {
-    Ok(Output { status: 0, stdout: text.into(), stderr: String::new(), truncated: false })
-}
-
-pub fn number(name: &str, value: u64) -> Result<Rows> {
-    Ok(Rows { columns: vec![name.into()], rows: vec![vec![json!(value)]] })
+    Ok(testing::says(text))
 }
 
 pub fn fact(machine: &Machine, name: &str) -> String {
-    let file = machine.files.get(&format!("/sim/{name}"));
-    file.map(|file| String::from_utf8(file.contents.clone()).unwrap()).unwrap_or_default()
-}
-
-pub fn put(machine: &mut Machine, name: &str, value: &str) {
-    let file = File { contents: value.into(), mode: 0o644, owner: "root:root".into() };
-    machine.files.insert(format!("/sim/{name}"), file);
+    testing::fact_of(machine, name).unwrap_or_default()
 }
 
 /// What must hold at any moment. Called while the operation works on a machine that is stopped.

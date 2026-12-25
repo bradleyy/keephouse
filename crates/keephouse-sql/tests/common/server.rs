@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use keephouse_core::exec::Output;
 use keephouse_testkit::docker::Cleanup;
 use keephouse_testkit::docker::blocking::{self, docker_ok, put};
 use serde_json::{Value, json};
@@ -91,22 +90,9 @@ impl Server {
         panic!("ClickHouse {version} does not start: {last}");
     }
 
-    /// Runs each of these in the database `shop`, if there is one, and goes on after an error. Returns
-    /// what they print together. All of them have to parse.
-    pub fn run_all(&self, statements: &[String]) -> String {
-        let has_shop = self.run("EXISTS DATABASE shop").unwrap() == "1\n";
-        let database = if has_shop { "shop" } else { "default" };
-        let input: String = statements.iter().map(|sql| format!("{sql}\n;\n")).collect();
-        let client = ["clickhouse", "client", "--ignore-error", "--database", database];
-        self.exec(&client, &input).stdout
-    }
-
     pub fn run(&self, sql: &str) -> Result<String, String> {
-        let done = self.exec(&["clickhouse", "client", "--distributed_ddl_task_timeout=170"], sql);
+        let client = ["exec", "-i", &self.container, "clickhouse", "client", "--distributed_ddl_task_timeout=170"];
+        let done = blocking::docker(&client, sql);
         if done.success() { Ok(done.stdout) } else { Err(done.stderr) }
-    }
-
-    fn exec(&self, command: &[&str], input: &str) -> Output {
-        blocking::docker(&[&["exec", "-i", &self.container], command].concat(), input)
     }
 }

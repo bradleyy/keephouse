@@ -8,6 +8,7 @@ mod common;
 use common::server::{NEWEST, Server, VERSIONS, clickhouse, docker, evaluate};
 use common::{BEFORE_ROWS, SCRIPTS, is_known, parse_version, script};
 use keephouse_sql::{Kind, Tokens, split};
+use keephouse_testkit::docker::Cleanup;
 use keephouse_testkit::docker::blocking::docker_ok;
 use serde_json::{Value, json};
 
@@ -25,6 +26,7 @@ fn run_files(version: &str, texts: &[&str]) -> String {
     }
     let args: Vec<&str> = ["local", "--queries-file"].into_iter().chain(files.iter().map(String::as_str)).collect();
     let (name, _) = docker(&["create"], version, &args, "");
+    let _cleanup = Cleanup::of(&name);
     docker_ok(&["cp", folder.path().to_str().unwrap(), &format!("{name}:/scripts")]);
     docker_ok(&["start", "-a", &name])
 }

@@ -10,7 +10,6 @@
 pub mod testing;
 mod tests;
 
-use keephouse_core::exec::Output;
 use keephouse_core::sql::Rows;
 use keephouse_testkit::{Ask, Builder, SimCluster};
 use serde_json::json;
@@ -107,10 +106,6 @@ pub mod store {
     pub const WRITE: &str = "INSERT INTO FUNCTION s3(...";
 }
 
-pub mod empty {
-    pub const NOTE_LABEL: &str = super::steps::NOTE_LABEL;
-}
-
 pub mod keeper {
     pub const SNAPSHOT_LABEL: &str = "look at the Keeper snapshots";
     pub const TAKE_SNAPSHOT_LABEL: &str = "take a Keeper snapshot";
@@ -145,8 +140,7 @@ pub fn cluster(builder: Builder) -> SimCluster {
     sim.on_sql("SELECT DISTINCT cluster FROM system.clusters ...", |_, _| Ok(Rows::default()));
     sim.on_sql("SELECT database, table, data_path, ... FROM system.distribution_queue ...", |ask, _| Ok(queues(ask)));
     sim.on_script("look at the settings of the log", |_, _| {
-        let stdout = "level \nfile /var/log/clickhouse-server/clickhouse-server.log\n".into();
-        Ok(Output { status: 0, stdout, stderr: String::new(), truncated: false })
+        Ok(testing::says("level \nfile /var/log/clickhouse-server/clickhouse-server.log\n"))
     });
     testing::slow_down(&sim);
     without_migrations(&sim);
@@ -155,11 +149,8 @@ pub fn cluster(builder: Builder) -> SimCluster {
 
 /// The fact `pending` names the tables with such rows, and `queued` is the folder that they wait in.
 fn queues(ask: &Ask) -> Rows {
-    let fact = |name: &str| {
-        let file = ask.machine().files.get(&format!("/sim/{name}"));
-        file.map(|file| String::from_utf8(file.contents.clone()).unwrap()).unwrap_or_default()
-    };
-    let (pending, path) = (fact("pending"), format!("/var/lib/clickhouse/store/{}/", fact("queued")));
+    let [pending, queued] = ["pending", "queued"].map(|name| roll::fact(ask.machine(), name));
+    let path = format!("/var/lib/clickhouse/store/{queued}/");
     let tables = pending.lines().filter_map(|line| line.strip_prefix("distributed ")?.split_once('.'));
     Rows {
         columns: ["database", "table", "data_path", "files", "broken"].map(Into::into).into(),

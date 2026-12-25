@@ -8,7 +8,6 @@ use keephouse_core::sql::{Query, Sql};
 use keephouse_core::{Error, Node, Result};
 use keephouse_migrate::Request;
 use keephouse_migrate::report::Event;
-
 use tokio::sync::Notify;
 
 use crate::common::{Scene, Verdict, When, node, record, tap, text};
@@ -22,8 +21,8 @@ pub const SWAPPING: &str = r#""note":"swapping""#;
 /// Tables whose merges a rebuild holds back.
 pub const LIMITED: &str = "SELECT count() FROM system.tables WHERE database = currentDatabase() AND match(engine_full, '_to_merge|merges_with_ttl|max_parts')";
 
-/// What comes of the work on this way to the servers, while somebody does something right before a statement or an entry
-/// of the ledger with this text is sent for the nth time. `None` if the program died there.
+/// What comes of the work on this way to the servers. Somebody does something right before a statement or an entry of
+/// the ledger with this text is sent for the nth time. `None` if the program died there.
 pub async fn meddled<T>(
     sql: Arc<dyn Sql>,
     at: (&'static str, usize),

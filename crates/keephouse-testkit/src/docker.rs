@@ -5,6 +5,8 @@
 // Without `docker` such a test cannot go on.
 #![allow(clippy::unwrap_used)]
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -40,7 +42,7 @@ pub async fn docker_ok(args: &[&str]) -> String {
 
 /// The same with input.
 pub async fn docker_fed(args: &[&str], input: &str) -> String {
-    checked(args, docker(args, input).await)
+    checked(args, input, docker(args, input).await)
 }
 
 /// Copy a file into a container, running or not. Everybody can read it.
@@ -50,9 +52,8 @@ pub async fn put(container: &str, path: &str, text: &str) {
     std::fs::remove_file(file).unwrap();
 }
 
-/// What a container needs so that systemd in it can write to its own cgroups, as in keephouse-docker. Kiri takes the
-/// option for that and does nothing about it. There the boot script mounts them, and gives the right to do so up before
-/// systemd starts.
+/// What a container needs so that systemd in it can write to its own cgroups, as in keephouse-docker. Kiri ignores the
+/// usual option, so there the boot script mounts them. It gives up the right to mount before systemd starts.
 pub async fn own_cgroups() -> &'static [&'static str] {
     if docker_ok(&["info", "--format", "{{.OperatingSystem}}"]).await == "Kiri" {
         return &["--cgroupns", "private", "--cap-add", "SYS_ADMIN"];
@@ -84,7 +85,7 @@ pub mod blocking {
     }
 
     pub fn docker_ok(args: &[&str]) -> String {
-        checked(args, docker(args, ""))
+        checked(args, "", docker(args, ""))
     }
 
     pub fn put(container: &str, path: &str, text: &str) {
@@ -100,14 +101,15 @@ fn said(done: std::process::Output) -> Output {
     Output { status, stdout: text(&done.stdout), stderr: text(&done.stderr), truncated: false }
 }
 
-fn checked(args: &[&str], done: Output) -> String {
-    assert!(done.success(), "docker {args:?}: {}{}", done.stdout, done.stderr);
+fn checked(args: &[&str], input: &str, done: Output) -> String {
+    assert!(done.success(), "docker {args:?} {input}: {}{}", done.stdout, done.stderr);
     done.stdout.trim().to_owned()
 }
 
 fn local(text: &str) -> PathBuf {
     let file = std::env::temp_dir().join(format!("kh-test-{}", Uuid::new_v4().simple()));
     std::fs::write(&file, text).unwrap();
+    std::fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
     file
 }
 

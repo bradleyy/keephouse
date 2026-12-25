@@ -345,12 +345,12 @@ pub(crate) fn get(sim: &SimCluster, node: &str, fact: &str) -> Option<String> {
     sim.with(|state| fact_of(state.machine(node), fact))
 }
 
-fn put(machine: &mut Machine, fact: &str, value: &str) {
+pub(crate) fn put(machine: &mut Machine, fact: &str, value: &str) {
     let file = File { contents: value.into(), mode: 0o644, owner: "root:root".into() };
     machine.files.insert(format!("/sim/{fact}"), file);
 }
 
-fn fact_of(machine: &Machine, fact: &str) -> Option<String> {
+pub(crate) fn fact_of(machine: &Machine, fact: &str) -> Option<String> {
     let file = machine.files.get(&format!("/sim/{fact}"))?;
     Some(String::from_utf8(file.contents.clone()).unwrap())
 }
