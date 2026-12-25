@@ -55,11 +55,6 @@ pub(crate) struct Estimate {
     pub loses_values: bool,
 }
 
-/// `None` when it cannot be known. Changes nothing.
-pub(crate) async fn estimate(cluster: &Cluster, step: &Step) -> Option<Cost> {
-    examine(cluster, step, false, |_| false).await.map(|estimate| estimate.cost)
-}
-
 /// `None` when the step works on no table with parts, or a host does not answer. With `search`, this
 /// reads the columns that get another type and looks for values that do not fit. `changed`: a view will be another one
 /// by then, or gone.

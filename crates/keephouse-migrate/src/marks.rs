@@ -12,10 +12,7 @@ pub(crate) enum Mark {
     Down,
 }
 
-/// Reads one comment, with its `--` or other signs.
-///
-/// # Errors
-/// When the comment looks like a mark and is not one. The text says what to write.
+/// Reads one comment, with its `--` or other signs. An error says what to write instead.
 pub(crate) fn read(comment: &str) -> Result<Option<Mark>, String> {
     let inside = comment.strip_prefix("--").map(str::trim);
     let text = inside.unwrap_or_else(|| comment.trim_matches(|c: char| "/*#!".contains(c) || c.is_whitespace()));

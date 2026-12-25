@@ -499,9 +499,6 @@ pub(crate) struct Session {
 impl Session {
     /// Take the lock. A living holder is waited for until `patience` runs out, and one that shows no
     /// sign of life for its own period is taken to be dead.
-    ///
-    /// # Errors
-    /// [`Error::Locked`] when somebody else still holds it.
     pub async fn acquire(
         cluster: Arc<Cluster>,
         ttl: Duration,
@@ -578,10 +575,8 @@ impl Session {
         self.ledger.read().await
     }
 
-    /// Write a record. Returns its number and the server's time, in milliseconds since 1970.
-    ///
-    /// # Errors
-    /// [`Error::Locked`] when another run has taken over.
+    /// Write a record, unless another run has taken over. Returns its number and the server's time, in milliseconds
+    /// since 1970.
     pub async fn record(&self, record: &Record) -> Result<(u64, i64)> {
         let mut last = self.last.lock().await;
         loop {
@@ -657,11 +652,8 @@ impl Session {
         *self.proved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Do something that takes longer than the lock lasts by itself.
-    ///
-    /// # Errors
-    /// [`Lost`] as soon as the lock can no longer be trusted. Others may take it one period after its last record, so the
-    /// work is dropped before that.
+    /// Do something that takes longer than the lock lasts by itself. Others may take the lock one period after its last
+    /// record, so the work is dropped before that, as [`Lost`].
     pub async fn while_held<T, E: From<Lost>>(&self, work: impl Future<Output = Result<T, E>>) -> Result<T, E> {
         let ttl = self.writer.ttl;
         let lost = |error: Error| match error {

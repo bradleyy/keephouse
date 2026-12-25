@@ -221,7 +221,7 @@ impl Engine {
         };
         let Some(Looking { search, unsettled, has_begun }) = look else { return Ok((planned, refusals)) };
         refusals.extend(self.syntax(step).await?);
-        let facts = read(&self.cluster, &action, None).await;
+        let facts = read(&self.cluster, &action, None, false).await;
         let live = facts.iter().flatten().next();
         // With one server there is no choice, whatever earlier steps do.
         let shape = if self.cluster.hosts.len() == 1 {
@@ -261,7 +261,7 @@ impl Engine {
             );
         }
         if !touched.any(&action) && !search {
-            planned.cost = cost::estimate(&self.cluster, step).await;
+            planned.cost = cost::examine(&self.cluster, step, false, |_| false).await.map(|estimate| estimate.cost);
         } else if !touched.any(&action)
             && let Some(estimate) = cost::examine(&self.cluster, step, true, |view| touched.has(view)).await
         {
@@ -466,10 +466,7 @@ impl Engine {
         }
     }
 
-    /// Returns what is left of an operation that died.
-    ///
-    /// # Errors
-    /// [`Error::Locked`] while somebody restarts, replaces or removes nodes.
+    /// Fails while somebody restarts, replaces or removes nodes. Returns what is left of an operation that died.
     async fn give_way(&self) -> Result<Vec<NodesLock>> {
         let first = NodesLock::read(&self.cluster).await?;
         if first.is_empty() {

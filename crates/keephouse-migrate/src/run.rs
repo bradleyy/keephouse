@@ -245,7 +245,7 @@ impl Run<'_> {
         }
 
         let action = step.action.clone().within(&self.cluster().database);
-        let facts = self.facts(&action, None).await;
+        let facts = read(self.cluster(), &action, None, false).await;
         let hosts = &self.cluster().hosts;
         let already = match preflight(&action, hosts, &facts) {
             Ok(already) => already,
@@ -459,7 +459,7 @@ impl Run<'_> {
                 _ => Ok(BTreeMap::new()),
             };
             // Whoever looked before may have seen a mutation that is gone by now. The parts still show it.
-            let mut facts = read_with(self.cluster(), &intent.action, Some(&sent.tag), answer.resumed).await;
+            let mut facts = read(self.cluster(), &intent.action, Some(&sent.tag), answer.resumed).await;
             let tasks = queued.unwrap_or_else(|error| {
                 // Without the queue nobody can tell, whatever the hosts show.
                 facts.fill(Err(format!("the queue of ON CLUSTER cannot be read: {}", brief(error))));
@@ -543,10 +543,6 @@ impl Run<'_> {
         }
     }
 
-    async fn facts(&self, action: &Action, tag: Option<&str>) -> Vec<Result<Facts, String>> {
-        read(self.cluster(), action, tag).await
-    }
-
     /// What the query logs say. A host that cannot say counts as unknown.
     async fn traces(&self, sent: &Sent<'_>) -> Vec<Trace> {
         let cluster = self.cluster();
@@ -628,11 +624,12 @@ pub(crate) fn tag(cluster: &Cluster, id: &StepId, epoch: u64, seq: u64) -> Strin
 }
 
 /// The facts about an action on every host.
-pub(crate) async fn read(cluster: &Cluster, action: &Action, tag: Option<&str>) -> Vec<Result<Facts, String>> {
-    read_with(cluster, action, tag, false).await
-}
-
-async fn read_with(cluster: &Cluster, action: &Action, tag: Option<&str>, parts: bool) -> Vec<Result<Facts, String>> {
+pub(crate) async fn read(
+    cluster: &Cluster,
+    action: &Action,
+    tag: Option<&str>,
+    parts: bool,
+) -> Vec<Result<Facts, String>> {
     let sights = cluster.everywhere(&facts::look(action, tag, cluster, parts)).await;
     sights.into_iter().map(|sight| sight.and_then(|s| Facts::read(&s).map_err(brief))).collect()
 }
@@ -681,10 +678,8 @@ fn refused(code: i32, message: &str) -> Problem {
     problem
 }
 
-/// Whether an attempt is still at work, for a person who wants to say how it ended.
-///
-/// # Errors
-/// Also when a host does not answer, because then nobody knows.
+/// Whether an attempt is still at work, for a person who wants to say how it ended. It counts as such when a host does
+/// not answer.
 pub(crate) async fn is_at_rest(cluster: &Cluster, id: &StepId, attempt: &Attempt) -> Result<()> {
     let Attempt::Open { seq, epoch, intent, .. } = attempt else { return Ok(()) };
     let tag = tag(cluster, id, *epoch, *seq);
@@ -692,7 +687,7 @@ pub(crate) async fn is_at_rest(cluster: &Cluster, id: &StepId, attempt: &Attempt
         Route::Queue => cluster.tasks(&tag, &mut None).await?,
         _ => BTreeMap::new(),
     };
-    let facts = read(cluster, &intent.action, Some(&tag)).await;
+    let facts = read(cluster, &intent.action, Some(&tag), false).await;
     for (host, facts) in cluster.hosts.iter().zip(facts).filter(|(host, _)| !host.left_behind) {
         let name = label(host);
         let facts = facts.map_err(|why| Error::from(unseen(&name, &why)))?;

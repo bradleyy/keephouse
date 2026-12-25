@@ -251,8 +251,7 @@ pub(crate) struct Meaning {
     pub destroys: bool,
 }
 
-/// # Errors
-/// When the statement cannot be run safely by a migration. The text says why and what to do.
+/// An error says why a migration cannot run the statement safely, and what to do.
 pub(crate) fn read(statement: &Statement<'_>, rebuild: bool) -> Result<Meaning, String> {
     let found = statement.describe();
     if found.on_cluster.is_some() {

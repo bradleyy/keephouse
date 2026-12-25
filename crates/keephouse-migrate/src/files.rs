@@ -80,9 +80,6 @@ impl Direction {
 
 impl Step {
     /// One statement that does not come from a file.
-    ///
-    /// # Errors
-    /// When it is not one statement that a migration may run.
     pub(crate) fn read(sql: &str, line: usize) -> Result<Self, String> {
         match split(sql).map_err(|e| e.kind.to_string())?.as_slice() {
             [statement] => Self::new(statement, line, false),
