@@ -4,7 +4,7 @@
 //! [`NodeExec`](keephouse_core::exec::NodeExec) by running the `docker` command. A container stands in
 //! for an EC2 instance: its id is the node id, a label holds its tags, and a folder on a volume is the data disk. In it
 //! runs systemd with the unit files of the ClickHouse packages, so a node stays up when ClickHouse stops, and
-//! takes the same commands as a real machine. [`LocalCluster`] starts a whole cluster of them and can break it.
+//! takes the same commands as a real machine. [`LocalCluster`] starts a whole cluster of them.
 //!
 //! What differs from EC2:
 //!
@@ -14,7 +14,7 @@
 //! - Docker starts nothing by itself. When a launch is cut short before the start, the node stays pending
 //!   until the launch is repeated or somebody calls `wait_ready` for it. After the computer was off,
 //!   [`LocalCluster::up`] starts the nodes.
-//! - A local disk is a small one in memory. Every node of a cluster has the same kind; see [`Shape`].
+//! - Every disk is a network disk. No node has a local one.
 //! - A host name is an alias in the network of the cluster. It moves at once, but both nodes are out of the
 //!   network for a moment. Addresses and published ports may change with that, and with every start.
 //! - A launch gives the new node its host name when no other node has it. On EC2 the name leads nowhere
@@ -39,8 +39,6 @@
 //! - A container may mount until systemd starts, and after that it has the same rights as elsewhere.
 //! - The name `clickhouse` leads every new client to the same server for as long as that one is in traffic. Docker mixes
 //!   the order of the servers, so there the clients spread.
-//! - A node that is off keeps the memory of its local disk until it is removed. The data in it is erased before
-//!   anything runs on the node again.
 
 mod cloud;
 mod command;
@@ -58,4 +56,4 @@ mod user_data;
 
 pub use cloud::Docker;
 pub use local::{DEFAULT_VERSION, Health, LocalCluster, LocalNode, Shape, Up, Wanted};
-pub use user_data::{CLICKHOUSE_CLUSTER, LocalRole, user_data};
+pub use user_data::{CLICKHOUSE_CLUSTER, user_data};

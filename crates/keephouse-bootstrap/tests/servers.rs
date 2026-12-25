@@ -11,12 +11,9 @@ use common::docker::{Container, Network, docker, server_image as image, turn, wa
 use common::{member, new_nodes, server, spec};
 use keephouse_bootstrap::{
     ADMIN_HTTP_PORT, Layout, NodeFile, NodeSpec, OLD_JOINS, ServerSpec, compatibility_pin, keeper_compatibility_pin,
-    secrets_file,
 };
 use keephouse_core::config::{NewNodes, SqlObjects};
 
-const INTERSERVER: &str = "interserver-<&>\"'-secret";
-const CLUSTER: &str = "cluster-]]>-secret";
 /// A replica name with every character that means something in XML, SQL or a shell.
 const HOSTILE: &str = r#"r2 <replica>&"it's" $(id) `id` é"#;
 
@@ -55,6 +52,24 @@ fn files(spec: &NodeSpec) -> Vec<NodeFile> {
     spec.files().unwrap().into_iter().filter(|file| used.iter().any(|path| file.path.starts_with(path))).collect()
 }
 
+/// What `/usr/local/lib/keephouse/secrets` writes on EC2.
+fn secrets_file() -> NodeFile {
+    let contents = "<clickhouse>
+    <interserver_http_credentials hide_in_preprocessed=\"1\">
+        <user>interserver</user>
+        <password>interserver-&lt;&amp;&gt;&quot;&#39;-secret</password>
+    </interserver_http_credentials>
+    <remote_servers><main><secret hide_in_preprocessed=\"1\">cluster-]]&gt;-secret</secret></main></remote_servers>
+</clickhouse>
+";
+    NodeFile {
+        path: "/etc/clickhouse-server/config.d/zz-keephouse-secrets.xml",
+        contents: contents.into(),
+        mode: 0o400,
+        owner: "clickhouse:clickhouse",
+    }
+}
+
 fn start_server(name: &str, network: &Network, spec: &NodeSpec, more: &[NodeFile]) -> Container {
     // make_admin is taken from the script that a node runs.
     let command = "source <(sed -n '/^make_admin() {/,/^}/p' /usr/local/lib/keephouse/node-install)
@@ -77,7 +92,7 @@ fn start_server(name: &str, network: &Network, spec: &NodeSpec, more: &[NodeFile
     ];
     let container = Container::create(name, &options, &image(&spec.version.to_string()), &["-c", command]);
     container.copy(&files(spec));
-    container.copy(&[secrets_file("main", &INTERSERVER.into(), &CLUSTER.into()).unwrap()]);
+    container.copy(&[secrets_file()]);
     container.copy(more);
     container.start();
     container

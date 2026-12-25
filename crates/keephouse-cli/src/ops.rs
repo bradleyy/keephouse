@@ -178,7 +178,7 @@ async fn plan(
     let Begun { cx, operation, topology, .. } = begun;
     let plan = match change {
         Change::ReplaceNode { policy, .. } => {
-            let user_data = |spec: &NodeSpec| first_boot(target, topology, Some(operation.subject()), spec);
+            let user_data = |spec: &NodeSpec| first_boot(target, spec);
             let setup = Setup { user_data: &user_data, settings: settings(target)? };
             let Replacement { plan, node } = replace::plan(begun, *policy, &setup).await?;
             return Ok((plan, Some(node)));
@@ -189,7 +189,7 @@ async fn plan(
         }
         Change::AddNode(roles) => {
             let settings = settings(target)?;
-            let user_data = |new: &NewNode| first_boot(target, topology, None, &new.spec(settings.clone())?);
+            let user_data = |new: &NewNode| first_boot(target, &new.spec(settings.clone())?);
             scale::add(cx, topology, operation, roles, &user_data).await?
         }
         Change::Restart(request) => {

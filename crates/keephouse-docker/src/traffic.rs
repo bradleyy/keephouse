@@ -187,7 +187,6 @@ answers() {
   curl -sf -m 2 -o /dev/null http://127.0.0.1:8123/ping || { echo 'ClickHouse does not answer on port 8123' >&2; return 1; }
   (: </dev/tcp/127.0.0.1/9000) 2>/dev/null || { echo 'port 9000 is closed' >&2; return 1; }
 }
-[ ! -e /run/kh-route ] || { echo 'the node is cut off from every network. Heal it first' >&2; exit 1; }
 ";
 
 /// The beginning of a script. It turns new connections to `address` away and defines `busy`, which says
@@ -196,10 +195,8 @@ fn turn_away(address: &str) -> String {
     // /proc/net/tcp shows an address as hex with the bytes reversed. 01 is ESTABLISHED and 03 is about to be.
     let hex: String =
         address.split('.').rev().filter_map(|n| n.parse::<u8>().ok()).map(|n| format!("{n:02X}")).collect();
-    // `partition` cuts the connections off without ending them, so nobody waits for those.
     format!(
         "
-[ ! -e /run/kh-route ] || exit 0
 set -- INPUT -d {address} -p tcp --syn -j REJECT --reject-with tcp-reset
 iptables -w -C \"$@\" >/dev/null 2>&1 || iptables -w -I \"$@\" || exit 1
 busy() {{

@@ -38,14 +38,11 @@ pub(crate) const OPENED: &str = "keephouse.local/opened";
 /// has another start since, or no note.
 pub(crate) const SWITCHED_OFF: &str = "keephouse.local/switched-off";
 
-/// The name of the node's folders on the volume with the slots; see [`crate::disk`].
 pub(crate) const SLOT: &str = "keephouse.local/slot";
 
 pub(crate) const DATA: &str = "/var/lib/clickhouse";
 /// Everything that is read from the outside, so that one `docker cp` gets it, also while the node is stopped.
 pub(crate) const SEEN: &str = "/var/lib/kh-local/seen";
-/// The end of the name of a disk.
-pub(crate) const DISK: &str = "-disk";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -58,7 +55,6 @@ pub(crate) struct Container {
     pub config: Config,
     pub host_config: HostConfig,
     pub network_settings: NetworkSettings,
-    mounts: Vec<Mount>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,15 +101,6 @@ pub(crate) struct Endpoint {
 #[serde(rename_all = "PascalCase")]
 struct Published {
     host_port: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Mount {
-    /// Empty for a mount that is not a volume.
-    #[serde(default)]
-    name: String,
-    destination: String,
 }
 
 /// What only the container itself can tell.
@@ -180,20 +167,10 @@ impl Container {
         seen.mounted.as_ref().is_some_and(|(at, _)| *at >= self.state.started_at)
     }
 
-    /// The volume that is the node's local disk. `None` on a node with a slot for a network disk.
-    pub fn local_disk(&self) -> Option<&str> {
-        let mount = self.mounts.iter().find(|mount| mount.destination == DATA && mount.name.ends_with(DISK))?;
-        Some(&mount.name)
-    }
-
-    /// Name of the node's slot. `None` on a node with a local disk.
-    pub fn slot(&self) -> Option<&str> {
-        self.folders().filter(|_| self.local_disk().is_none())
-    }
-
-    /// The name of the node's folders on the volume with the slots. A node with a local disk has them too.
-    pub fn folders(&self) -> Option<&str> {
-        self.config.labels.get(SLOT).map(String::as_str)
+    /// The name of its slot: see [`crate::disk`].
+    pub fn slot(&self) -> Result<&str> {
+        let slot = self.config.labels.get(SLOT);
+        slot.map(String::as_str).ok_or_else(|| self.bad(format!("its label {SLOT} is missing")))
     }
 
     /// Its place in the network of its cluster.
@@ -241,13 +218,6 @@ impl Container {
 
     /// The data disks, or why they are not known.
     pub fn disks(&self, seen: &Seen) -> Result<Vec<DataDisk>, String> {
-        // Only the volume knows when it was made: see `disk::describe`.
-        let disk = |id: &str, kind, dies_with_node| {
-            vec![DataDisk { id: id.into(), kind, dies_with_node, created_at: None, from_snapshot: None }]
-        };
-        if let Some(volume) = self.local_disk() {
-            return Ok(disk(volume, DiskKind::Local, true));
-        }
         let Some(slot) = &seen.slot else { return Err("the note about its disk is missing or damaged".into()) };
         let id = if matches!(self.state.status.as_str(), "running" | "paused") {
             // The slot says what the next boot will mount. A machine that runs has what it began with.
@@ -258,8 +228,15 @@ impl Container {
         } else {
             &slot.disk
         };
-        let dies_with_node = !(slot.keep && slot.disk == *id);
-        Ok(id.as_deref().map(|id| disk(id, DiskKind::Network, dies_with_node)).unwrap_or_default())
+        let disk = |id: &String| DataDisk {
+            id: id.clone(),
+            kind: DiskKind::Network,
+            dies_with_node: !slot.keep || slot.disk.as_ref() != Some(id),
+            // Only the volume knows: see `disk::describe`.
+            created_at: None,
+            from_snapshot: None,
+        };
+        Ok(id.iter().map(disk).collect())
     }
 
     /// Whether the node is known to use the disk now, or to do so at its next boot.
@@ -419,36 +396,17 @@ pub(crate) fn check_tags(tags: &Tags) -> Result<()> {
     }
 }
 
-/// Docker cannot change the labels of a container, so each later change is a small file inside it.
-/// The files go when the container goes, and `docker cp` also works while it is stopped. A change
-/// never touches an earlier file, so two changes at the same time both count.
+/// Docker cannot change the labels of a container, so each later change is a small file inside it, also while it is
+/// stopped. A change never touches an earlier file, so two at the same time both count. The files are read in the order
+/// of their names, which is that of time.
 pub(crate) async fn change_tags(id: &str, tags: &Tags) -> Result<()> {
     let text = serde_json::to_vec(tags).map_err(other)?;
     let dir = tempfile::tempdir().map_err(other)?;
-    let (there, changes) = (dir.path().join("there"), format!("{id}:{SEEN}/tags/"));
-    if let Err(error) = docker(&["cp", "--quiet", &changes, &there.to_string_lossy()]).await {
-        return Err(if is_gone(id).await? { gone(id) } else { error });
-    }
-    let there = files(&there).await?;
-    let names = there.iter().filter_map(|file| file.file_stem()?.to_str());
-    let file = dir.path().join(format!("{}.json", name_after(names)));
+    let file = dir.path().join(format!("{}.json", Uuid::now_v7()));
     tokio::fs::write(&file, text).await.map_err(other)?;
-    docker(&["cp", "--quiet", &file.to_string_lossy(), &changes]).await?;
-    Ok(())
-}
-
-/// A name for the next change. The names are version 7 UUIDs, and their order is the order of the changes. So the clock of
-/// this computer is not enough: it can have been set back, or an earlier change came from a computer whose clock is
-/// ahead.
-fn name_after<'a>(names: impl Iterator<Item = &'a str>) -> Uuid {
-    let now = Uuid::now_v7();
-    match names.filter_map(|name| name.parse::<Uuid>().ok()).max() {
-        Some(last) if last > now => {
-            let (seconds, nanos) = last.get_timestamp().map_or((0, 0), |at| at.to_unix());
-            let next = Duration::new(seconds, nanos) + Duration::from_millis(1);
-            Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, next.as_secs(), next.subsec_nanos()))
-        }
-        _ => now,
+    match docker(&["cp", "--quiet", &file.to_string_lossy(), &format!("{id}:{SEEN}/tags/")]).await {
+        Ok(_) => Ok(()),
+        Err(error) => Err(if is_gone(id).await? { gone(id) } else { error }),
     }
 }
 
@@ -533,8 +491,7 @@ mod tests {
 
     use super::*;
 
-    /// `volume` is where its data folder is.
-    fn container(status: &str, volume: &str) -> Container {
+    fn container(status: &str) -> Container {
         serde_json::from_value(serde_json::json!({
             "Id": "0".repeat(64),
             "Image": "sha256:1",
@@ -543,19 +500,18 @@ mod tests {
             "Config": {"Image": "i", "Hostname": "h", "Labels": {BASE: "b", SLOT: "x"}},
             "HostConfig": {"Memory": 1, "NanoCpus": 1},
             "NetworkSettings": {"Networks": {"b": {"IPAddress": "", "Aliases": null}}},
-            "Mounts": [{"Name": volume, "Destination": DATA}],
         }))
         .unwrap()
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_container_without_tags_is_looked_at_again() {
-        let mut good = container("running", "");
+        let mut good = container("running");
         good.config.labels.insert(TAGS.into(), "{}".into());
         let asked = AtomicU32::new(0);
         let answer = |good_from: u32| {
             let good =
-                if asked.fetch_add(1, Ordering::Relaxed) + 1 >= good_from { good.clone() } else { container("", "") };
+                if asked.fetch_add(1, Ordering::Relaxed) + 1 >= good_from { good.clone() } else { container("") };
             Ok(vec![good])
         };
         let found = whole(|| async { answer(3) }).await.unwrap();
@@ -579,7 +535,7 @@ mod tests {
     #[test]
     fn a_machine_that_runs_has_the_disk_it_began_with() {
         let ids = |status: &str, seen: &Seen| {
-            let disks = container(status, "b-slots").disks(seen)?;
+            let disks = container(status).disks(seen)?;
             Ok::<_, String>(disks.into_iter().map(|d| (d.id, d.dies_with_node)).collect::<Vec<_>>())
         };
         let now = "2026-01-02T00:00:01.123456789Z";
@@ -587,7 +543,7 @@ mod tests {
         let attached = seen("d1 keep\n", &format!("{now} none\n"));
         assert_eq!(ids("running", &attached), Ok(vec![]));
         assert_eq!(ids("exited", &attached), Ok(vec![("d1".into(), false)]));
-        assert!(container("running", "b-slots").may_use(&attached, "d1"), "nobody else may take it now");
+        assert!(container("running").may_use(&attached, "d1"), "nobody else may take it now");
         assert_eq!(ids("running", &seen("d1 dies", &format!("{now} d1"))), Ok(vec![("d1".into(), true)]));
         // What an earlier boot found says nothing about this one.
         let old = seen("d1 keep", "2026-01-01T23:59:59Z none");
@@ -595,14 +551,14 @@ mod tests {
         for damaged in ["", "d1", "d1 perhaps"] {
             let damaged = seen(damaged, &format!("{now} d1"));
             assert!(ids("exited", &damaged).is_err() && ids("running", &damaged).is_err());
-            assert!(container("exited", "b-slots").may_use(&damaged, "d1"));
+            assert!(container("exited").may_use(&damaged, "d1"));
         }
     }
 
     #[test]
     fn a_machine_is_pending_until_it_takes_commands() {
         let state = |status: &str, mounted: &str| {
-            container(status, "b-slots").node(&Seen { tags: server(&[]), ..seen("d1 dies", mounted) }).unwrap().state
+            container(status).node(&Seen { tags: server(&[]), ..seen("d1 dies", mounted) }).unwrap().state
         };
         let (before, after) = ("2026-01-01T23:59:59Z d1", "2026-01-02T00:00:01Z d1");
         for not_yet in ["", before] {
@@ -616,14 +572,14 @@ mod tests {
     #[test]
     fn a_container_is_going_until_the_very_end() {
         for (status, is_going) in [("removing", true), ("dead", true), ("exited", false), ("running", false)] {
-            assert_eq!(container(status, "b-slots").is_going(), is_going, "{status}");
+            assert_eq!(container(status).is_going(), is_going, "{status}");
         }
     }
 
     #[test]
     fn own_notes_are_no_tags_of_the_node() {
         let own = [(OPENED, "yes"), (DRAINING, "yes"), (NAMES, "h x"), (SWITCHED_OFF, "2026-01-02T00:00:00Z")];
-        let node = container("running", "b-slots").node(&Seen { tags: server(&own), ..Seen::default() }).unwrap();
+        let node = container("running").node(&Seen { tags: server(&own), ..Seen::default() }).unwrap();
         assert!(node.tags.keys().all(|key| !key.starts_with(RESERVED)), "{node:#?}");
         assert_eq!(node.tags.len(), server(&[]).len() + 1, "{node:#?}");
     }
@@ -631,43 +587,16 @@ mod tests {
     #[test]
     fn only_the_run_that_was_ended_on_purpose_counts_as_switched_off() {
         let noted = |at: &str| Seen { tags: Tags::from([(SWITCHED_OFF.into(), at.into())]), ..Seen::default() };
-        let this_run = container("exited", "b-slots").state.started_at.to_string();
-        assert!(container("exited", "b-slots").switched_off(&noted(&this_run)));
-        assert!(!container("running", "b-slots").switched_off(&noted(&this_run)));
-        assert!(!container("exited", "b-slots").switched_off(&noted("2026-01-01T00:00:00Z")));
-        assert!(!container("exited", "b-slots").switched_off(&Seen::default()));
-    }
-
-    #[test]
-    fn a_change_comes_after_every_other_whatever_the_clock_says() {
-        let at = |seconds| Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, seconds, 999_000_000)).to_string();
-        let now = Timestamp::now().as_second().unsigned_abs();
-        let (old, ahead) = (at(now - 300), at(now + 300));
-        for there in [vec![], vec![old.as_str()], vec![&ahead, &old], vec!["z", &ahead]] {
-            let next = name_after(there.iter().copied()).to_string();
-            assert!(there.iter().all(|name| *name == "z" || *name < next.as_str()), "{next} after {there:?}");
-        }
-        // It is no further ahead than it has to be, and the change after it comes later still.
-        let next = name_after([ahead.as_str()].into_iter()).to_string();
-        assert!(next < at(now + 302) && name_after([next.as_str()].into_iter()).to_string() > next);
-        assert!(name_after([old.as_str()].into_iter()).to_string() < at(now + 60));
-    }
-
-    #[test]
-    fn a_volume_that_is_no_slot_is_a_local_disk() {
-        let local = container("running", "x-disk");
-        assert_eq!((local.slot(), local.folders()), (None, Some("x")));
-        assert_eq!(container("running", "b-slots").slot(), Some("x"));
-        let disks = local.disks(&Seen::default()).unwrap();
-        assert!(matches!(&disks[..], [disk] if disk.id == "x-disk" && disk.kind == DiskKind::Local), "{disks:?}");
-        assert!(disks[0].dies_with_node);
+        let this_run = container("exited").state.started_at.to_string();
+        assert!(container("exited").switched_off(&noted(&this_run)));
+        assert!(!container("running").switched_off(&noted(&this_run)));
+        assert!(!container("exited").switched_off(&noted("2026-01-01T00:00:00Z")));
+        assert!(!container("exited").switched_off(&Seen::default()));
     }
 
     #[test]
     fn a_node_is_what_its_tags_say_and_its_own_name_is_the_last_resort() {
-        let node = |more: &[(&str, &str)]| {
-            container("running", "b-slots").node(&Seen { tags: server(more), ..Seen::default() })
-        };
+        let node = |more: &[(&str, &str)]| container("running").node(&Seen { tags: server(more), ..Seen::default() });
         let plain = node(&[(tags::OP_ID, "")]).unwrap();
         assert_eq!((plain.host.as_str(), &plain.tags[tags::HOST], plain.operation), ("h", &"h".to_owned(), None));
         assert_eq!(node(&[(tags::HOST, "s1r1")]).unwrap().host, "s1r1");

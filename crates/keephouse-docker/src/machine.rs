@@ -31,17 +31,11 @@ pub(crate) struct NewContainer<'a> {
     pub tags: Tags,
     /// Whether the name in [`tags::HOST`] leads to it from the start.
     pub named: bool,
-    pub disk: NewDisk,
+    /// Whether it gets a disk of its own.
+    pub disk: bool,
     /// One more label that is not a tag.
     pub label: (&'a str, &'a str),
     pub user_data: &'a str,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NewDisk {
-    Network,
-    Local,
-    None,
 }
 
 pub(crate) async fn find(base: &str, token: &str) -> Result<Option<Container>> {
@@ -78,11 +72,7 @@ pub(crate) async fn launch(request: &LaunchRequest) -> Result<Node> {
         tags,
         // A name that leads to another node stays there until `point_name` moves it.
         named: !neighbours(like.base()).await?.iter().any(|(_, seen)| seen.names().contains(&host)),
-        disk: match (like.slot(), request.new_data_disk) {
-            (None, _) => NewDisk::Local,
-            (Some(_), true) => NewDisk::Network,
-            (Some(_), false) => NewDisk::None,
-        },
+        disk: request.new_data_disk,
         label: (REQUEST, &mark),
         user_data: &request.user_data,
     })
@@ -161,8 +151,8 @@ pub(crate) async fn make(mut new: NewContainer<'_>) -> Result<Container> {
             let made = create(&new, &name, host.as_deref(), &slot).await;
             let will_not_be = made.as_ref().is_ok_and(|made| is_refused(&made.stderr));
             match made_by(&new, &name, made).await {
-                Ok(container) if container.folders() == Some(&slot) => return Ok(container),
-                // It can still come to be, and would have this slot. `SWEEP` takes the user data later if it does not.
+                Ok(container) if container.slot()? == slot => return Ok(container),
+                // It can still come to be, and would have this slot.
                 Err(error) if !will_not_be => return Err(error),
                 found => found,
             }
@@ -177,14 +167,7 @@ pub(crate) async fn make(mut new: NewContainer<'_>) -> Result<Container> {
 
 /// Prepare the disk and the slot.
 async fn prepare(new: &NewContainer<'_>, slot: &str) -> Result<()> {
-    let own_disk = match new.disk {
-        NewDisk::Network => Some(disk::new_network(new.base, slot).await?),
-        NewDisk::Local => {
-            disk::new_local(new.base, slot).await?;
-            None
-        }
-        NewDisk::None => None,
-    };
+    let own_disk = if new.disk { Some(disk::create(new.base, slot).await?) } else { None };
     disk::prepare(new.base, new.image, slot, own_disk.as_deref(), new.user_data).await
 }
 
@@ -201,14 +184,11 @@ async fn create(new: &NewContainer<'_>, name: &str, host: Option<&str>, slot: &s
     let memory = new.limits.memory.to_string();
     let cpus = format!("{:.3}", new.limits.nano_cpus as f64 / 1e9);
     let slots = disk::slots_volume(new.base);
-    let mut mounts =
-        vec![format!("type=volume,source={slots},target={BOOT_FILES},volume-nocopy,volume-subpath=boot/{slot}")];
-    if new.disk == NewDisk::Local {
-        mounts.push(format!("type=volume,source={},target={DATA},volume-nocopy", disk::disk_volume(slot)));
-    } else {
-        mounts.push(format!("type=volume,source={slots},target={DATA},volume-nocopy,volume-subpath=links/{slot}"));
-        mounts.push(format!("type=volume,source={slots},target={SEEN}/slot,readonly,volume-subpath=nodes/{slot}"));
-    }
+    let mounts = [
+        format!("type=volume,source={slots},target={BOOT_FILES},volume-nocopy,volume-subpath=boot/{slot}"),
+        format!("type=volume,source={slots},target={DATA},volume-nocopy,volume-subpath=links/{slot}"),
+        format!("type=volume,source={slots},target={SEEN}/slot,readonly,volume-subpath=nodes/{slot}"),
+    ];
     // The host name is the container's own name, which leads to it in any case. Docker would also resolve
     // any other one, and then the name of the node could never move to another machine.
     let mut args = vec!["create", "--pull", "never", "--name", name, "--hostname", name, "--network", new.base];
@@ -237,18 +217,9 @@ async fn create(new: &NewContainer<'_>, name: &str, host: Option<&str>, slot: &s
 /// The container that `docker create` made, or that stood in its way. Without a clear answer from Docker it is there or
 /// not, so this looks.
 async fn made_by(new: &NewContainer<'_>, name: &str, made: Result<Finished>) -> Result<Container> {
-    let is_final = |made: &Finished| made.ok || is_refused(&made.stderr) && !made.stderr.contains("already in use");
-    // Docker reserves the name a moment before it lists the container.
-    let patience = if made.as_ref().is_ok_and(is_final) { Duration::ZERO } else { Duration::from_secs(10) };
-    let deadline = Instant::now() + patience;
-    loop {
-        if let Some(container) = find(new.base, new.token).await? {
-            return Ok(container);
-        }
-        if Instant::now() >= deadline {
-            return Err(failure(&["create"], format!("{name}: {}", made?.stderr)));
-        }
-        tokio::time::sleep(POLL).await;
+    match find(new.base, new.token).await? {
+        Some(container) => Ok(container),
+        None => Err(failure(&["create"], format!("{name}: {}", made?.stderr))),
     }
 }
 
@@ -355,10 +326,10 @@ pub(crate) async fn is_up(id: &str) -> Result<bool> {
 /// Destroy the machine `id`, which is `container`, and the disk that dies with it. `any_disk` also takes one
 /// that would outlive it. Callers have checked that they may go.
 pub(crate) async fn destroy(id: &NodeId, container: &Container, seen: &Seen, any_disk: bool) -> Result<()> {
+    let slot = container.slot()?;
     remove(&["rm", "--force"], &[id.as_str()]).await?;
-    let Some(slot) = container.folders() else { return Ok(()) };
     let in_slot = seen.slot.as_ref().filter(|slot| any_disk || !slot.keep).and_then(|slot| slot.disk.as_deref());
-    disk::discard(container.base(), &container.image, slot, container.local_disk().or(in_slot)).await
+    disk::discard(container.base(), &container.image, slot, in_slot).await
 }
 
 pub(crate) fn digest(parts: &[&str]) -> String {

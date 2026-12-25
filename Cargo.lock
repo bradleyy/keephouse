@@ -1822,7 +1822,6 @@ dependencies = [
  "insta",
  "jiff",
  "keephouse-core",
- "secrecy",
  "tempfile",
 ]
 

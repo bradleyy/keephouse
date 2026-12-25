@@ -48,7 +48,7 @@ mod version;
 
 pub use config::{
     ADMIN_CLIENT_CONFIG, ADMIN_HTTP_PORT, ADMIN_TCP_PORT, ADMIN_USER, OLD_JOINS, RENAMED_JOIN, compatibility_pin,
-    keeper_compatibility_pin, secrets_file,
+    keeper_compatibility_pin,
 };
 pub use disk::{Disk, format_permit};
 pub use file::NodeFile;

@@ -65,8 +65,8 @@ async fn from_start_to_end(version: &str) {
     let ran = kh(&format!("{up} --version {version}")).await;
     assert_eq!(ran.code, ExitCode::Ok);
     let step = format!(
-        "1. Start or complete a cluster of 1 keeper(s), 1 shard(s) with 2 replica(s) and network disks, with \
-             ClickHouse {version} (can be undone)"
+        "1. Start or complete a cluster of 1 keeper(s) and 1 shard(s) with 2 replica(s), with ClickHouse {version} \
+             (can be undone)"
     );
     assert!(ran.out.contains(&step), "the help promises this shape");
     assert!(ran.out.contains("- Touch anything outside Docker on this computer"));

@@ -2,12 +2,9 @@
 
 use std::fmt::Write as _;
 
-use keephouse_core::Result;
 use keephouse_core::config::SqlObjects;
-use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::file::NodeFile;
-use crate::quote::{plain, xml};
 use crate::version::Version;
 
 /// ClickHouse's HTTP interface for keephouse, on the node's loopback address only. `SYSTEM STOP LISTEN
@@ -253,35 +250,6 @@ pub(crate) fn keeper_file(server_id: u32, metrics: bool) -> NodeFile {
 "
     );
     NodeFile::config("/etc/clickhouse-keeper/keeper_config.d/10-keephouse.xml", without_comments(&text))
-}
-
-/// The two secrets of a cluster, for a provider without a parameter store, or to change them.
-///
-/// On EC2 a node reads them itself. This file is marked secret: write it with `put_file`, never in
-/// user data.
-///
-/// # Errors
-/// When ClickHouse would read a value back differently, for example because it contains a line break.
-/// The message does not repeat the value.
-pub fn secrets_file(clickhouse_cluster: &str, interserver: &SecretString, cluster: &SecretString) -> Result<NodeFile> {
-    let name = plain("cluster name", clickhouse_cluster, "_-")?;
-    let text = format!(
-        "<clickhouse>
-    <interserver_http_credentials hide_in_preprocessed=\"1\">
-        <user>interserver</user>
-        <password>{}</password>
-    </interserver_http_credentials>
-    <remote_servers>
-        <{name}>
-            <secret hide_in_preprocessed=\"1\">{}</secret>
-        </{name}>
-    </remote_servers>
-</clickhouse>
-",
-        xml("interserver password", interserver.expose_secret())?,
-        xml("cluster secret", cluster.expose_secret())?,
-    );
-    Ok(NodeFile { secret: true, ..NodeFile::config("/etc/clickhouse-server/config.d/zz-keephouse-secrets.xml", text) })
 }
 
 /// The release line that calls the join algorithm `ie_join` `inequality`.
