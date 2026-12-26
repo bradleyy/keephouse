@@ -1115,23 +1115,27 @@ impl AmazonLinux {
     }
 
     /// Kill the installation as soon as rpm knows that many of the new packages. It is over within 50 ms of
-    /// the first one, so it has to stand still during each look.
+    /// the first one, so rpm itself has the kill done: `TRIGGER` runs after each of them.
     async fn cut_off_installation(&self, version: &str, registered: usize) {
         let script = format!(
             "{{ echo 'task=install version={version} verb=install unit=clickhouse-server'; cat /packages.sh; }} >/cut.sh
-             set -m; bash /cut.sh >/dev/null 2>&1 & set +m
+             mkdir /cut; echo {registered} >/cut/at
+             set -m; bash -c 'echo $$ >/cut/group; exec bash /cut.sh' >/dev/null 2>&1 & set +m
              if [ {registered} = 0 ]; then
                until ls /usr/bin | grep -q '^clickhouse;'; do kill -0 $! || exit 1; done
-             else
-               while kill -STOP -- -$! || exit 1; [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -lt {registered} ]; do
-                 kill -CONT -- -$!; sleep 0.005
-               done
+               kill -9 -- -$!
              fi
-             kill -9 -- -$!"
+             {{ wait $!; status=$?; }} 2>/dev/null; rm -r /cut; echo $status"
         );
-        self.shell(&script).await;
+        assert_eq!(self.shell(&script).await, "137", "it was not cut off at {registered} packages");
     }
 }
+
+/// Part of a package that is there all the time.
+const TRIGGER: &str = "%triggerin -- clickhouse-common-static, clickhouse-client, clickhouse-server
+[ -e /cut/at ] || exit 0
+echo >>/cut/registered
+[ $(wc -l </cut/registered) != $(cat /cut/at) ] || kill -9 -- -$(cat /cut/group)";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
@@ -1146,7 +1150,7 @@ async fn dnf_goes_on_after_a_cut_and_the_trial_leaves_the_server_alone() {
              dnf -y -q install clickhouse-server-{newest} clickhouse-client-{newest} clickhouse-common-static-{newest}
              dnf -y -q install 'dnf-command(versionlock)' rpm-build
              printf '%s\\n' 'Name: clickhouse-backup' 'Version: 2.6.1' 'Release: 1' 'Summary: a similar name' \
-               'License: none' 'BuildArch: noarch' '%description' 'It stands in for another tool.' '%files' >/backup.spec
+               'License: none' 'BuildArch: noarch' '%description' 'It stands in for another tool.' '{TRIGGER}' '%files' >/backup.spec
              rpmbuild -bb --quiet /backup.spec
              rpm -i /root/rpmbuild/RPMS/noarch/clickhouse-backup-2.6.1-1.noarch.rpm
              dnf -q versionlock add clickhouse-backup
@@ -1209,8 +1213,9 @@ async fn dnf_goes_on_after_a_cut_and_the_trial_leaves_the_server_alone() {
 
     for registered in 0..=3 {
         machine.cut_off_installation(new, registered).await;
-        // With all three only the old ones have to go, which can be over before the kill.
-        assert!(registered == 3 || !machine.is("is-installed", new).await, "cut off with {registered} packages");
+        let known = machine.shell(&format!("rpm -qa 'clickhouse*' | grep -c -- '-{new}-' || true")).await;
+        assert_eq!(known, registered.to_string());
+        assert!(!machine.is("is-installed", new).await, "cut off with {registered} packages");
         machine.change("install", new, "install").await;
         assert!(machine.is("is-installed", new).await);
         let left = machine
