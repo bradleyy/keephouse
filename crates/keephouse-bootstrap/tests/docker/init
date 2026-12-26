@@ -6,6 +6,9 @@ mount -o remount,bind,rw /sys/fs/cgroup
 # As on a real machine. Otherwise a disk stays in use by every service that has its own view of the
 # mounts, and cannot be checked and mounted again.
 mount --make-rshared /
+# On EC2 a container sees the id of the machine below it here, and that would count as its own.
+tag=/sys/devices/virtual/dmi/id/board_asset_tag
+[[ ! -e $tag ]] || mount --bind /dev/null $tag
 ip address add 169.254.169.254/32 dev lo
 [[ -e /dev/loop-control ]] || mknod /dev/loop-control c 10 237
 if [[ -z $(ls /images) ]]; then truncate -s 20G /images/nvme1n1; fi

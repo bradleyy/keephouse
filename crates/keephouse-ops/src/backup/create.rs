@@ -27,6 +27,7 @@ use super::place::{Kind, Place, folder, name, parse_name};
 use super::store::{Checked, Store, failed, running};
 use super::verify::damage;
 use crate::observe::{look, unready, unready_but};
+use crate::steps::despite_keeper_loss;
 
 pub(super) const CLOCK: &str = "SELECT toUnixTimestamp(now()) AS now";
 
@@ -347,7 +348,7 @@ impl BackUp {
                 Some((node, job)) => (node, job.id),
                 None => {
                     let node = self.choose_soon(cx, shard).await?;
-                    prepare(cx, &node).await?;
+                    despite_keeper_loss(|| prepare(cx, &node)).await?;
                     let in_bucket = store.attempts(&self.0.name, shard).await?;
                     let number = in_bucket.iter().map(|a| a.number).fold(used, u32::max) + 1;
                     let id = format!("{}{shard}:{number}", ids(&self.0.cluster, &self.0.name));

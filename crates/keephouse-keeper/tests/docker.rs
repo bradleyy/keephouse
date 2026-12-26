@@ -673,7 +673,8 @@ async fn a_keeper_with_old_data_is_not_added(version: &str) {
     assert_eq!(ids().await, [1, 2, 3].into());
     let leader = lab.leader(&nodes).await;
 
-    // Somebody adds it by hand. It does not count as up.
+    // Somebody adds it by hand. It does not count as up. A leader gives up on a member that does not listen yet.
+    on(leader, "timeout 60 bash -c 'until (exec 3<>/dev/tcp/k4/9234) 2>/dev/null; do sleep 0.2; done'").await;
     on(leader, "clickhouse-keeper-client -h 127.0.0.1 -p 9181 -q \"reconfig add 'server.4=k4:9234'\"").await;
     wait_member(keeper, &nodes, 4, Presence::Present, MINUTE).await.unwrap();
     let everyone: Vec<Node> = nodes.iter().chain([old]).cloned().collect();
@@ -1050,7 +1051,13 @@ async fn settings_come_from_the_node(version: &str) {
     assert_eq!(until_status(keeper, &node).await.role, MemberRole::Alone);
     assert_eq!(keeper.members(&node).await.unwrap(), [member(&node)]);
     // One that hangs is asked one word, and not every one in turn.
-    on(&node, "pkill -STOP -x clickhouse-keep").await;
+    // A thread that waits for the disk stops only afterwards, and could still answer.
+    on(
+        &node,
+        "pkill -STOP -x clickhouse-keep
+        while grep -L 'State:.T' /proc/$(pgrep -x clickhouse-keep)/task/*/status | grep -q .; do sleep 0.1; done",
+    )
+    .await;
     let start = Instant::now();
     let error = keeper_error(keeper.status(&node).await);
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
