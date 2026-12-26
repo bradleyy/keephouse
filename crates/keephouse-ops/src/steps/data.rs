@@ -411,7 +411,7 @@ impl Step for ForgetReplica {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        patiently(|| self.look(cx), blocked_by).await
+        patiently(cx, self.id(), || self.look(cx), blocked_by).await
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {

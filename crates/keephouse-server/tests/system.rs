@@ -66,9 +66,10 @@ async fn node_basics(lab: &Lab) {
     assert_eq!(main.len(), 1);
     assert_eq!((main[0].shard_num, main[0].replica_num, main[0].port), (1, 1, 9000));
     assert!(main[0].host_name == "localhost" && main[0].is_local && main[0].internal_replication);
-    assert!(main[0].host_address.parse::<IpAddr>().unwrap().is_loopback() && !main[0].of_database, "{main:?}");
-    let nowhere = clusters.iter().find(|c| c.cluster == "nowhere").unwrap();
-    assert_eq!((nowhere.host_name.as_str(), nowhere.host_address.as_str()), ("nowhere.invalid", ""));
+    assert!(!main[0].of_database, "{main:?}");
+    assert!(system::address_of(sql, node, "localhost").await.unwrap().parse::<IpAddr>().unwrap().is_loopback());
+    assert!(clusters.iter().any(|c| c.cluster == "nowhere" && c.host_name == "nowhere.invalid"));
+    assert_eq!(system::address_of(sql, node, "nowhere.invalid").await.unwrap(), "");
     // ClickHouse makes a cluster for such a database.
     lab.run(&["CREATE DATABASE shared ENGINE = Replicated('/db/shared', '{shard}', '{replica}')"]).await;
     let clusters = system::clusters(sql, node).await.unwrap();

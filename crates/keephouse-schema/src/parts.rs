@@ -6,6 +6,7 @@
 //! This is true of active parts only. A merge also spans the numbers of parts that were detached or
 //! dropped before it, so a part that covers a detached one may lack its rows.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use keephouse_core::sql::{Query, Sql, literal};
@@ -46,6 +47,33 @@ impl Uncovered {
     pub fn is_cut_short(&self) -> bool {
         self.names.len() as u64 != self.total
     }
+}
+
+/// Those that none of the others contains. A part that was merged stays registered for some minutes next to the one that
+/// has its rows now, and whoever counts what is lost must not count both.
+pub fn outermost<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let read = |name: &'a str| {
+        let fields: Vec<&str> = name.split('_').collect();
+        let number = |at: usize| fields.get(at).map_or(Some(0), |field| field.parse::<u64>().ok());
+        let (partition, first, last) = (*fields.first()?, number(1)?, number(2)?);
+        (4..=5).contains(&fields.len()).then_some(())?;
+        Some((partition, first, Reverse(last), Reverse(number(4)?), Reverse(number(3)?)))
+    };
+    let (mut parts, odd): (Vec<_>, Vec<_>) =
+        names.into_iter().map(|name| (read(name), name)).partition(|(fields, _)| fields.is_some());
+    // They are nested or apart, so one that contains another comes before it.
+    parts.sort_unstable();
+    let mut cover = None;
+    parts.retain(|(fields, _)| {
+        let Some((partition, _, Reverse(last), Reverse(mutation), _)) = *fields else { return true };
+        let within = cover.filter(|(of, until, _)| *of == partition && last <= *until);
+        let is_inside = within.is_some_and(|(_, _, with)| mutation <= with);
+        if within.is_none() {
+            cover = Some((partition, last, mutation));
+        }
+        !is_inside
+    });
+    parts.into_iter().chain(odd).map(|(_, name)| name).collect()
 }
 
 fn pair((path, name): &At) -> String {
@@ -314,6 +342,18 @@ pub async fn absent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_inside_another_one_does_not_count() {
+        let left = |names: &[&'static str]| outermost(names.iter().copied());
+        assert_eq!(left(&["all_30_30_1", "all_0_31_7"]), ["all_0_31_7"]);
+        assert_eq!(left(&["all_5_5_0", "all_5_5_1", "all_6_6_0"]), ["all_5_5_1", "all_6_6_0"]);
+        assert_eq!(left(&["a_0_9_2", "b_3_3_0", "a_10_10_0"]), ["a_0_9_2", "a_10_10_0", "b_3_3_0"]);
+        // A mutation that only the inner one has is lost as well.
+        assert_eq!(left(&["all_1_4_1_7", "all_2_2_0_9", "all_3_3_0_7"]), ["all_1_4_1_7", "all_2_2_0_9"]);
+        // A name that is not understood counts.
+        assert_eq!(left(&["all_1_1_0", "patch_x", "all"]), ["all_1_1_0", "patch_x", "all"]);
+    }
 
     #[test]
     fn a_long_list_is_split_and_nothing_is_forgotten() {

@@ -20,7 +20,7 @@ use tokio::try_join;
 use crate::copy::ANSWER_TIMEOUT;
 use crate::inventory::{ReplicaId, check_loaded, detached_tables, is_unfinished, read_own_databases};
 use crate::ours::Ours;
-use crate::parts::{At, Held, Pending, Uncovered, Wanted, absent, pending};
+use crate::parts::{At, Held, Pending, Uncovered, Wanted, absent, outermost, pending};
 
 /// Longer lists of parts are only counted.
 const NAMES: usize = 50;
@@ -368,10 +368,14 @@ pub async fn observe_removal(sql: &dyn Sql, node: &Node, peers: &[Node]) -> Resu
         let fetching = fetching.filter(|(path, _)| places.contains_key(path));
         for wanted in [Wanted::Of(silent), Wanted::Parts(fetching.cloned().collect())] {
             let parts = absent(sql, asked.node, keeper, &wanted, &Held::By(&answering), &waiting, usize::MAX).await?;
-            still_needed.extend(named(&parts, places));
             lost.extend(parts.into_iter().flat_map(|(path, parts)| {
                 parts.names.into_iter().map(move |name| (keeper.as_str(), (path.clone(), name)))
             }));
+        }
+        for (path, place) in places {
+            let names = lost.iter().filter(|(of, (table, _))| of == keeper && table == path);
+            let names = outermost(names.map(|(_, (_, name))| name.as_str()));
+            still_needed.extend(names.into_iter().map(|name| format!("{} {name}", place.table)));
         }
     }
     let mut queues = queues.iter();
@@ -439,17 +443,6 @@ impl Seen<'_> {
                     && late.get(&(id.keeper.as_str(), id.path.as_str())) == Some(&true)
             })
     }
-}
-
-/// `database.table part` for each part.
-fn named<'a>(
-    parts: &'a BTreeMap<String, Uncovered>,
-    places: &'a BTreeMap<String, Place>,
-) -> impl Iterator<Item = String> + 'a {
-    parts.iter().flat_map(|(path, parts)| {
-        let table = places.get(path).map_or(path, |place| &place.table);
-        parts.names.iter().map(move |name| format!("{table} {name}"))
-    })
 }
 
 /// One replicated table of a shard. Tables with one name in two places are two tables, so a node

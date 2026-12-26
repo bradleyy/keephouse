@@ -398,25 +398,36 @@ pub struct ClusterMember {
     pub shard_num: u32,
     pub replica_num: u32,
     pub host_name: String,
-    /// Where this node finds that name. Empty when it finds it nowhere.
-    pub host_address: String,
     pub port: u16,
     /// This node recognises itself here. `ON CLUSTER` skips a node that has no such line.
     pub is_local: bool,
     pub internal_replication: bool,
 }
 
+/// Without `host_address`: for that the server looks up every name, one after the other and each time again. A name service
+/// that gives no answer for the name of a dead machine then makes a server that is well look as if it did not answer.
 pub async fn clusters(sql: &dyn Sql, node: &Node) -> Result<Vec<ClusterMember>> {
     read(
         sql,
         node,
         "clusters",
-        "SELECT cluster, shard_num, replica_num, host_name, host_address, port, toBool(c.is_local) AS is_local,
+        "SELECT cluster, shard_num, replica_num, host_name, port, toBool(c.is_local) AS is_local,
             toBool(c.internal_replication) AS internal_replication,
             toBool(c.database_shard_name != '') AS of_database
         FROM system.clusters AS c ORDER BY cluster, shard_num, replica_num",
     )
     .await
+}
+
+/// Where this node finds a host of its clusters. Empty when it finds it nowhere. This can take long, see [`clusters`].
+pub async fn address_of(sql: &dyn Sql, node: &Node, host: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Row {
+        address: String,
+    }
+    let query = Query::new("SELECT any(host_address) AS address FROM system.clusters WHERE host_name = {host:String}");
+    let rows = sql.query(node, &query.param("host", host)).await?.decode::<Row>()?;
+    Ok(rows.into_iter().next().map(|row| row.address).unwrap_or_default())
 }
 
 pub async fn macros(sql: &dyn Sql, node: &Node) -> Result<BTreeMap<String, String>> {

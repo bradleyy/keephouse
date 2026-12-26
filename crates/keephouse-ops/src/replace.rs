@@ -32,15 +32,16 @@ use keephouse_core::keeper::Member;
 use keephouse_core::plan::{OpCx, Plan, Step};
 use keephouse_core::{Error, Node, Phase, Refusal, Result, Role};
 use keephouse_schema::{LostParts, lost_parts};
+use tokio::time::{Instant, sleep};
 
 use crate::begin::{self, Begun, OperationId};
 use crate::nodes::{MOVES_DISK, OLD_KEEPER, OLD_REPLICA, SERVES, disk_like, launch_request};
 use crate::observe::Service;
 use crate::steps::{
     AddKeeper, CanReload, Change, CheckFit, CloseListeners, CopySchema, Flush, ForgetReplica, HandOver, JoinTraffic,
-    Launch, LeaveTraffic, Mark, MoveDisk, MoveName, Named, PowerOff, RAFT_PORT, RemoveKeeper, StartService,
-    StopService, Target, Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl, WaitQuiet,
-    WaitReady,
+    Launch, LeaveTraffic, MINUTE, Mark, MoveDisk, MoveName, Named, PowerOff, RAFT_PORT, RemoveKeeper, SECOND,
+    StartService, StopService, Target, Terminate, UpdateClusterLists, UpdateLists, WaitBoot, WaitComplete, WaitDdl,
+    WaitQuiet, WaitReady,
 };
 use crate::version::{NOTED, Release, service_of};
 use facts::{Condition, Facts, Found, Identity, Way};
@@ -96,7 +97,20 @@ pub async fn plan(begun: &Begun, policy: RemovalPolicy, setup: &Setup<'_>) -> Re
     build(&begun.cx, &begun.operation, policy, setup).await
 }
 
+/// Servers that lose Keeper together with the dead node do not answer for a moment, and somebody has to.
 async fn build(cx: &OpCx, operation: &OperationId, policy: RemovalPolicy, setup: &Setup<'_>) -> Result<Replacement> {
+    let began = Instant::now();
+    loop {
+        match look(cx, operation, policy, setup).await {
+            Err(Error::Refused(why)) if why.iter().any(|r| r.rule == NO_SOURCE) && began.elapsed() < MINUTE => {
+                sleep(5 * SECOND).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+async fn look(cx: &OpCx, operation: &OperationId, policy: RemovalPolicy, setup: &Setup<'_>) -> Result<Replacement> {
     let facts = match facts::read(cx, operation).await? {
         Found::Finished { old, new } => return Ok(finished(operation, *old, &new)),
         Found::Open(facts) => facts,
@@ -140,6 +154,8 @@ async fn build(cx: &OpCx, operation: &OperationId, policy: RemovalPolicy, setup:
     Ok(Replacement { plan: Plan { operation: operation.to_string(), steps, will_not }, node: facts.old })
 }
 
+const NO_SOURCE: &str = "no-source";
+
 fn no_source(facts: &Facts) -> Refusal {
     let old = &facts.old;
     let shard = old.shard.as_deref().unwrap_or("?");
@@ -149,7 +165,7 @@ fn no_source(facts: &Facts) -> Refusal {
         return Refusal::new("no-replica-left", reason).with_fix("Restore the shard from a backup");
     }
     let reason = format!("no other replica of shard {shard} answers to copy from: {}", peers.join(", "));
-    Refusal::new("no-source", reason).with_fix("Bring one of them back first")
+    Refusal::new(NO_SOURCE, reason).with_fix("Bring one of them back first")
 }
 
 /// Everything is done, and the last run died before it could say so.

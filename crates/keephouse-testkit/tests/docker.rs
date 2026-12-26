@@ -198,10 +198,7 @@ impl Both {
             }
             let mut tables = system::tables(sql, &node).await.unwrap();
             tables.iter_mut().for_each(|t| t.bytes = t.bytes.map(|b| b.min(1)));
-            let mut clusters = system::clusters(sql, &node).await.unwrap();
-            for member in clusters.iter_mut().filter(|m| !m.host_address.is_empty()) {
-                member.host_address = "some".into();
-            }
+            let clusters = system::clusters(sql, &node).await.unwrap();
             let keeper = system::keeper_connections(sql, &node).await.unwrap().remove(0);
             seen.push([
                 format!("{replicas:#?}"),
