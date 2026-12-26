@@ -641,7 +641,7 @@ pub(super) struct TerminateBehind {
 
 impl TerminateBehind {
     async fn refusals(&self, cx: &OpCx) -> Result<Vec<Refusal>> {
-        let missing = wait(cx, self.terminate.id(), MINUTE, || self.gate.missing(cx)).await;
+        let missing = wait(cx, self.terminate.id(), LAST_PARTS, || self.gate.missing(cx)).await;
         let outcome = format!("{} was not destroyed", self.gate.old.name);
         Ok(if missing.is_empty() { vec![] } else { vec![self.gate.refusal(&missing, &outcome)] })
     }
