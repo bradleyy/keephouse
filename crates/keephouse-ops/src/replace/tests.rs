@@ -1166,6 +1166,23 @@ async fn a_launch_that_arrives_late_is_waited_for() {
     }
 }
 
+/// The servers that stay lose Keeper for a moment when the leader dies with the old machine.
+#[tokio::test(start_paused = true)]
+async fn peers_that_do_not_answer_at_first_are_asked_again() {
+    let run = async |failures| {
+        let sim = lost_replica();
+        let no_session = Fault::Fails("Code: 999. DB::Exception: Session expired".into());
+        sim.inject(On::next(Kind::Query).matching("system.replicas").times(failures), no_session);
+        let ended = same_operation(sim.clone(), "s1r1", RemovalPolicy::default()).await;
+        (sim, ended)
+    };
+    let (sim, ended) = run(6).await;
+    ended.unwrap();
+    sim.assert_faults_used();
+    assert_whole(&sim, &["s1r2", "s1r3", "s1r4"], 5);
+    assert_eq!(rules(run(1000).await.1), ["no-source"]);
+}
+
 /// What the machine is told to become.
 #[tokio::test(start_paused = true)]
 async fn the_new_machine_gets_a_description_that_fits_the_cluster() {
