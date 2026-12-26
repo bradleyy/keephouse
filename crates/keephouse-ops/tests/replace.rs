@@ -13,7 +13,7 @@ use common::clients::{
     Clients, DURABLE_KINDS, HOSTS, KEEPERS, KINDS, first_keeper_node, in_traffic, setup, with_tables,
 };
 use common::killer::{Killer, Watch};
-use common::{Docker, Idle, on_versions, rules};
+use common::{Docker, Idle, Names, on_versions, rules};
 use futures_util::future::join_all;
 use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
 use keephouse_core::event::Event;
@@ -531,9 +531,10 @@ async fn a_new_replica_takes_over(version: &str) {
     assert_eq!(used, ["s1r1", "s1r2", "s1r3", "s1r4"]);
 }
 
-/// The machine and its disk are gone. A part that only it had needs the operator's word.
+/// The machine and its disk are gone, and nobody knows its name any more. A part that only it had needs the operator's
+/// word.
 async fn a_lost_replica(version: &str) {
-    let cluster = Docker::start("lost", version, 1, 3).await;
+    let cluster = Docker::start_with(Names::NoAnswer, "lost", version, 1, 3).await;
     with_tables(&cluster, 1).await;
     let clients = Clients::start(&cluster, "s1r2", 1, DURABLE_KINDS).await;
     let old = cluster.node("s1r1").await;
