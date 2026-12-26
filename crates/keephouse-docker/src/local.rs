@@ -25,9 +25,9 @@ use crate::{disk, engine, image, names, traffic, user_data};
 /// The ClickHouse version a local cluster runs unless told otherwise.
 pub const DEFAULT_VERSION: &str = "26.8.74.6";
 
-/// What a node may grow to. Idle, it uses about 120 MB. An upgrade unpacks a program of 700 MB, and what the disk has not
-/// written yet counts as memory: with 500 MB a slow disk gets `apt-get` killed.
-const LIMITS: HostConfig = HostConfig { memory: 1000 * 1024 * 1024, nano_cpus: 2_000_000_000 };
+/// What a node may grow to. Idle, it uses about 120 MB. An upgrade downloads 240 MB and unpacks them to 770 MB, and what
+/// the disk has not written yet counts as memory. All of it has to fit, or a slow disk gets `apt-get` killed.
+const LIMITS: HostConfig = HostConfig { memory: 1500 * 1024 * 1024, nano_cpus: 2_000_000_000 };
 
 /// How long the nodes may take to form a cluster once they are started.
 const FORM: Duration = Duration::from_secs(300);
