@@ -309,11 +309,20 @@ apply them when you deploy:
 bin/rails db:migrate && kh migrate apply --yes
 ```
 
-`kh` does not know the migrations of your framework, so you choose the order between the two. It finds the servers
-through [`kh.toml`](../README.md#configuration): machines on AWS by their tags, or a cluster from `kh local up`. It
-takes no plain addresses. A Rust program can give them to the crate
-[`keephouse-migrate`](../crates/keephouse-migrate/src/lib.rs), the engine behind all of this. There is an example at
-its top.
+`kh` does not know the migrations of your framework, so you choose the order between the two. A `kh.toml` in the
+repository says where ClickHouse is. For migrations the addresses are enough, wherever the servers run:
+
+```toml
+[clusters.production]
+provider = { servers = { urls = ["https://ch1.example.com:8443", "https://ch2.example.com:8443"] } }
+clickhouse_cluster = "main"       # the name in remote_servers. Not needed for a single server
+database = "shop"
+user = "migrator"
+password = { env = "CLICKHOUSE_PASSWORD" }
+```
+
+A Rust program can use the engine behind this directly, the crate
+[`keephouse-migrate`](../crates/keephouse-migrate/src/lib.rs). There is an example at its top.
 
 **Let your models write the files.** Print the tables that you want as JSON, for example as `schema.json`:
 

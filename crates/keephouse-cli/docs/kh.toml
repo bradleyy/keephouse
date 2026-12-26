@@ -13,6 +13,12 @@
 [clusters.prod]
 
 # "aws", or "docker" for a cluster that `kh local up` made.
+#
+# Servers that run elsewhere have no provider that kh knows. `kh migrate` works with them too, and needs their addresses:
+#
+#   provider = { servers = { urls = ["https://ch1.example.com:8443", "https://ch2.example.com:8443"] } }
+#
+# Name every server. `ca_file` goes in there as well. For a single server, `clickhouse_cluster` can be left out.
 provider = "aws"
 
 # Region of the machines and of the bucket with the backups. Without it kh looks where the AWS tools look: AWS_REGION,

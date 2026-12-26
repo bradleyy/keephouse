@@ -156,7 +156,8 @@ async fn servers(
     if nodes.is_empty() {
         return Err(Error::NotFound(format!("a ClickHouse server in the cluster {}", target.cluster)));
     }
-    let servers = Servers { sql: reach.sql.clone(), nodes, cluster: Some(target.config.clickhouse_cluster.clone()) };
+    let cluster = Some(target.config.clickhouse_cluster.clone()).filter(|name| !name.is_empty());
+    let servers = Servers { sql: reach.sql.clone(), nodes, cluster };
     let defaults = Options::default();
     let options = Options {
         place: here().await,

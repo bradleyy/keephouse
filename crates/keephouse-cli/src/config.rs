@@ -355,12 +355,13 @@ mod tests {
             let line = |line: &str| line.starts_with(&format!("{key} = ")) || line.contains(&format!(".{key}]"));
             assert!(text.lines().any(line), "no {key}");
         }
-        for other in ["access = {", "{ env = ", "{ secrets-manager = "] {
+        for other in ["access = {", "{ env = ", "{ secrets-manager = ", "provider = {"] {
             let found = text.lines().find_map(|line| line.trim_start_matches(['#', ' ']).strip_prefix(other));
             let value = format!("{other}{}", found.unwrap_or_else(|| panic!("no {other}")));
             let value = value.split("    ").next().unwrap();
             let value = if other.starts_with('{') { format!("password = {value}") } else { value.to_owned() };
-            assert!(Config::parse(&format!("{ONE}{value}"), "x").is_ok(), "{value}");
+            let one = if other.starts_with("provider") { ONE.replace("provider = \"aws\"\n", "") } else { ONE.into() };
+            assert!(Config::parse(&format!("{one}{value}"), "x").is_ok(), "{value}");
         }
     }
 

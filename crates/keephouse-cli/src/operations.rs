@@ -24,18 +24,17 @@ pub struct Operations {
 
 impl Operations {
     async fn reach(&self, target: &Target) -> Result<Reach> {
-        self.reach_database(target, None).await
-    }
-
-    async fn reach_database(&self, target: &Target, database: Option<&str>) -> Result<Reach> {
         match &self.reach {
             Some(reach) => Ok(reach.clone()),
-            None => Reach::in_database(target, database).await,
+            None => Reach::new(target).await,
         }
     }
 
     async fn reach_for(&self, target: &Target, files: &Migrations) -> Result<Reach> {
-        self.reach_database(target, files.database.as_deref()).await
+        match &self.reach {
+            Some(reach) => Ok(reach.clone()),
+            None => Reach::for_migrations(target, files.database.as_deref()).await,
+        }
     }
 
     fn local(&self, target: &Target) -> Result<LocalCluster> {

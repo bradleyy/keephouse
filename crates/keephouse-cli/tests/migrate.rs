@@ -63,6 +63,26 @@ async fn migrations_on_a_cluster_whose_nodes_come_and_go() {
     assert!(bench.done("migrate apply --yes").await.contains("Nothing to do"));
     assert!(bench.done("migrate check").await.contains("The hosts have what the migrations gave them."));
 
+    // The same servers by nothing but their addresses, as in a deployment that has no access to the machines.
+    let ports: Vec<_> = bench.cluster.status().await.unwrap().into_iter().filter_map(|node| node.http_port).collect();
+    let urls: Vec<_> = ports.iter().map(|port| format!("\"http://127.0.0.1:{port}\"")).collect();
+    let config = "clickhouse_cluster = \"main\"\ndatabase = \"shop\"";
+    let config = format!("[clusters.a]\nprovider = {{ servers = {{ urls = [{}] }} }}\n{config}\n", urls.join(", "));
+    std::fs::write(bench.folder.path().join("addresses.toml"), config).unwrap();
+    assert!(bench.done("--config addresses.toml migrate apply --yes").await.contains("Nothing to do"));
+    bench.ends("--config addresses.toml migrate check", 0, "The hosts have what the migrations gave them.").await;
+    write(
+        &bench,
+        "0002_seen.sql",
+        "ALTER TABLE orders ADD COLUMN seen UInt8;\n-- down\nALTER TABLE orders DROP COLUMN seen;\n",
+    );
+    bench.done("--config addresses.toml migrate apply --yes").await;
+    bench.assert_all(COLUMNS, "id,what,seen").await;
+    bench.done("--config addresses.toml migrate down 0002_seen --yes --confirm shop").await;
+    bench.assert_all(COLUMNS, "id,what").await;
+    std::fs::remove_file(bench.folder.path().join("migrations/0002_seen.sql")).unwrap();
+    bench.ends("--config addresses.toml status", 1, "needs the machines").await;
+
     // Somebody kills it in the middle, and the next run goes on from there. A node operation gives way to one that is
     // alive.
     write(&bench, "0002_sku.sql", SLOW);

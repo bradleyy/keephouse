@@ -20,7 +20,8 @@ pub struct ClusterConfig {
     pub provider: Provider,
     /// AWS region. Unset uses the standard AWS lookup.
     pub region: Option<String>,
-    /// Name in ClickHouse's `remote_servers`, used in `ON CLUSTER`.
+    /// Name in ClickHouse's `remote_servers`, used in `ON CLUSTER`. Empty only for a [`Provider::Servers`] with one server.
+    #[serde(default)]
     pub clickhouse_cluster: String,
     #[serde(default)]
     pub access: Access,
@@ -100,11 +101,16 @@ fn default_user() -> String {
     "default".into()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Provider {
     Aws,
     Docker,
+    /// Servers that keephouse knows only by address. Enough for migrations, and for nothing that needs the machines.
+    Servers {
+        urls: Vec<String>,
+        ca_file: Option<PathBuf>,
+    },
 }
 
 /// How SQL reaches a node.
@@ -163,7 +169,10 @@ impl Config {
         }
         let config: Self = toml::from_str(text).map_err(|e: toml::de::Error| fail(&e, &without_values(e.message())))?;
         for (cluster, settings) in &config.clusters {
-            if let Err(problem) = usable(&settings.clickhouse_cluster) {
+            let one_server = matches!(&settings.provider, Provider::Servers { urls, .. } if urls.len() == 1);
+            if let Err(problem) = usable(&settings.clickhouse_cluster)
+                && !(one_server && settings.clickhouse_cluster.is_empty())
+            {
                 return Err(Error::Config(format!("{name}: cluster `{cluster}`: clickhouse_cluster {problem}")));
             }
             if settings.silence.iter().any(|s| s.reason.trim().is_empty() || s.check.trim().is_empty()) {
@@ -179,7 +188,7 @@ impl Config {
 /// The name becomes a part of paths in Keeper, such as the one of the lock.
 fn usable(clickhouse_cluster: &str) -> Result<(), &'static str> {
     match clickhouse_cluster {
-        "" => Err("is empty"),
+        "" => Err("is missing"),
         "." | ".." => Err("cannot be a dot, because it becomes a part of a path in Keeper"),
         name if name.contains('/') => Err("cannot hold a slash, because it becomes a part of a path in Keeper"),
         name if name.contains(char::is_control) => Err("holds a control character"),
@@ -288,6 +297,21 @@ mod tests {
     fn broken_toml_is_not_quoted_back() {
         let error = Config::parse("[clusters.a]\npassword = \"hunter2", "kh.toml").unwrap_err().to_string();
         assert!(error.contains("line 2") && !error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn servers_by_address_need_the_name_of_their_cluster_when_there_are_several() {
+        let with = |urls: &str, more: &str| {
+            let text = format!("[clusters.a]\nprovider = {{ servers = {{ urls = [{urls}] }} }}\n{more}");
+            Config::parse(&text, "kh.toml").map(|mut config| config.clusters.remove("a").unwrap())
+        };
+        let one = with("\"https://ch1:8443\"", "").unwrap();
+        assert_eq!(one.provider, Provider::Servers { urls: vec!["https://ch1:8443".into()], ca_file: None });
+        let two = "\"https://ch1:8443\", \"https://ch2:8443\"";
+        assert!(with(two, "").unwrap_err().to_string().contains("clickhouse_cluster is missing"));
+        assert_eq!(with(two, "clickhouse_cluster = \"main\"").unwrap().clickhouse_cluster, "main");
+        let error = Config::parse("[clusters.a]\nprovider = \"aws\"", "kh.toml").unwrap_err().to_string();
+        assert!(error.contains("clickhouse_cluster is missing"), "{error}");
     }
 
     #[test]

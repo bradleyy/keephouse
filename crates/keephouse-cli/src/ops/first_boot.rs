@@ -9,7 +9,7 @@ use crate::config::setting;
 
 /// What the nodes of this cluster have in common.
 pub(super) fn settings(target: &Target) -> Result<NewNodes> {
-    match (&target.config.new_nodes, target.config.provider) {
+    match (&target.config.new_nodes, &target.config.provider) {
         (Some(settings), _) => Ok(settings.clone()),
         // They have no secrets, and `first_boot` uses nothing of this.
         (None, Provider::Docker) => Ok(NewNodes {
@@ -18,15 +18,15 @@ pub(super) fn settings(target: &Target) -> Result<NewNodes> {
             sql_objects: SqlObjects::default(),
             metrics: false,
         }),
-        (None, Provider::Aws) => Err(Error::Config(format!("a new node needs {}", setting(target, "new_nodes")))),
+        (None, _) => Err(Error::Config(format!("a new node needs {}", setting(target, "new_nodes")))),
     }
 }
 
 /// The script. The same machine must always get the same text, or a launch whose answer was lost cannot be repeated.
 pub(super) fn first_boot(target: &Target, spec: &NodeSpec) -> Result<String> {
     match target.config.provider {
-        Provider::Aws => spec.user_data(),
         Provider::Docker => keephouse_docker::user_data(spec),
+        _ => spec.user_data(),
     }
 }
 
