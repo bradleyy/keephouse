@@ -236,6 +236,21 @@ async fn a_machine_for_a_disk_that_moves_gets_none_of_its_own() {
     assert!(disks.values().any(|v| v == "/dev/xvda") && !disks.values().any(|v| v == "/dev/sdf"), "{disks:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_disk_that_cannot_move_is_refused_before_the_launch() {
+    let fake = Fake::with_cluster();
+    fake.lock().get("ch-1a").keep_running = true;
+    assert_eq!(rules(launch(&fake, |r| r.new_data_disk = false).await), ["stop-protection"]);
+    assert_eq!(fake.changes(), [""; 0]);
+    // This one only serves as a model for a node without data.
+    let keeper = |r: &mut LaunchRequest| {
+        r.new_data_disk = false;
+        r.tags.insert("keephouse:roles".into(), "keeper".into());
+        r.tags.remove("keephouse:replica");
+    };
+    launch(&fake, keeper).await.unwrap();
+}
+
 /// Another image may name its root disk differently, need a larger one, and bring extra disks.
 #[tokio::test(start_paused = true)]
 async fn another_image_keeps_the_disks_of_the_old_machine() {

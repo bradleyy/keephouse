@@ -53,6 +53,7 @@ pub(crate) fn may_pass<E: ProvideErrorMetadata, R>(error: &SdkError<E, R>) -> bo
             Some(code) => {
                 throttled(code)
                     || [
+                        "ConcurrentTagAccess",
                         "HealthUnavailable",
                         "InternalError",
                         "InternalFailure",

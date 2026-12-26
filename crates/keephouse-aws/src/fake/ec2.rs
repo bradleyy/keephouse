@@ -33,6 +33,8 @@ pub struct Machine {
     pub agent_at: Instant,
     pub keep_running: bool,
     pub keep_existing: bool,
+    /// Until when it is protected although that was turned off.
+    pub kept_until: Instant,
     /// More about the machine, in EC2's XML. It replaces what the fake would say.
     pub also: String,
 }
@@ -114,6 +116,7 @@ impl State {
             agent_at: Instant::now(),
             keep_running: false,
             keep_existing: false,
+            kept_until: Instant::now(),
             also: String::new(),
         };
         self.machines.insert(id.clone(), machine);
@@ -300,8 +303,9 @@ impl State {
             }
             "DescribeInstanceCreditSpecifications" => {
                 let id = call.need("InstanceId.1");
-                assert!(self.known(id)?.kind.starts_with('t'), "EC2 refuses this for other machine types");
-                let one = xml("instanceId", id) + &xml("cpuCredits", "unlimited");
+                // It says so of the types without bursts too.
+                let mode = if self.known(id)?.kind.starts_with('t') { "unlimited" } else { "standard" };
+                let one = xml("instanceId", id) + &xml("cpuCredits", mode);
                 good(xml("instanceCreditSpecificationSet", xml("item", one)))
             }
             "RunInstances" => self.run_instances(call),
@@ -336,7 +340,7 @@ impl State {
                 assert!(call.get("InstanceId.2").is_none(), "more than one machine at once");
                 let unseen = self.terminates_unseen_for;
                 let machine = self.known(call.need("InstanceId.1"))?;
-                if machine.keep_existing || machine.keep_running {
+                if machine.keep_existing || machine.keep_running || machine.kept_until > Instant::now() {
                     return Err(bad("OperationNotPermitted", "The instance may not be terminated"));
                 }
                 let before = machine.state;
@@ -348,11 +352,12 @@ impl State {
                 good(changed(call.need("InstanceId.1"), before, machine.state))
             }
             "ModifyInstanceAttribute" => {
+                let kept_until = after(self.protects_for);
                 let machine = self.known(call.need("InstanceId"))?;
                 if let Some(value) = call.get("DisableApiTermination.Value") {
-                    machine.keep_existing = value == "true";
+                    (machine.keep_existing, machine.kept_until) = (value == "true", kept_until);
                 } else if let Some(value) = call.get("DisableApiStop.Value") {
-                    machine.keep_running = value == "true";
+                    (machine.keep_running, machine.kept_until) = (value == "true", kept_until);
                 } else {
                     let device = call.need("BlockDeviceMapping.1.DeviceName");
                     let disk = machine.disks.iter_mut().find(|(d, ..)| d == device).expect("a disk at this device");
@@ -437,6 +442,7 @@ impl State {
             agent_at: after(60),
             keep_running: call.get("DisableApiStop") == Some("true"),
             keep_existing: call.get("DisableApiTermination") == Some("true"),
+            kept_until: Instant::now(),
             also: String::new(),
         };
         self.machines.insert(id.clone(), machine.clone());

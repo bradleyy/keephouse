@@ -21,7 +21,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::Aws;
 use crate::client::{failed, failed_on, may_pass, no_machine};
-use crate::machine::{Machine, NOT_DATA, filter, state, tag, tags_of};
+use crate::machine::{Machine, NOT_DATA, filter, state, stop_protected, tag, tags_of};
 use crate::wait::{Wait, passing};
 
 /// How long EC2 may take to show a machine it has launched, and its disks.
@@ -210,6 +210,11 @@ impl Aws {
             machine => machine?,
         };
         let protection = self.protection(&request.like).await?;
+        // Its disk is to move, and for that it has to stop. By then it is out of client traffic, too late to refuse.
+        let server = request.tags.get(tags::ROLES).is_none_or(|roles| roles.contains("server"));
+        if protection.stop && server && !request.new_data_disk {
+            return Err(stop_protected(&request.like).into());
+        }
         let credits = self.cpu_credits(&machine).await?;
         let image = self.image(request, &machine.instance).await?;
         let input = self.run_instances(request, &machine, &protection, &image)?.set_credit_specification(credits);

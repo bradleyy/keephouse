@@ -178,7 +178,7 @@ impl Aws {
                         Some(CommandInvocationStatus::TimedOut | CommandInvocationStatus::Cancelled) => {
                             return Err(unclear(node, label, format!("SSM gave up on it: {details}")));
                         }
-                        // The node has not taken it. After `DELIVERY` it no longer will.
+                        // The node has not taken it. It still may, so giving up also cancels the command.
                         Some(CommandInvocationStatus::Pending | CommandInvocationStatus::Delayed) => {
                             patience = DELIVERY + REPORT;
                             format!("{details}. Its SSM agent does not answer")
