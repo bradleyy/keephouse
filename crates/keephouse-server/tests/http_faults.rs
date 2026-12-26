@@ -259,12 +259,12 @@ async fn a_read_waits_for_a_server_that_is_just_starting() {
     drop(free);
     let node = node("n", "127.0.0.1");
 
+    let sql = client(address.port());
     let started = Instant::now();
-    let error = not_sent(client(address.port()).execute(&node, &Query::new("DROP TABLE t")).await);
+    let error = not_sent(sql.execute(&node, &Query::new("DROP TABLE t")).await);
     assert!(error.contains("cannot connect") && error.contains("refused"), "{error}");
     assert!(started.elapsed() < Duration::from_millis(150), "a write was tried again");
 
-    let sql = client(address.port());
     let (rows, _server) = tokio::join!(async { sql.query(&node, &Query::new("SELECT 1")).await }, async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let listener = std::net::TcpListener::bind(address).unwrap();
