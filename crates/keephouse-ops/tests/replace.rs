@@ -324,7 +324,15 @@ async fn a_disk_moves(version: &str) {
     let peers = cluster.clone();
     killer.after("remove-keeper", async move {
         let insert = "INSERT INTO app.later SETTINGS insert_quorum = 2 SELECT number + 10 FROM numbers(10)";
-        peers.sql("s1r2", insert).await;
+        let on = peers.node("s1r2").await;
+        // A server that has just lost its Keeper does not count until it has found another one.
+        let accepted = async {
+            while let Err(error) = peers.try_sql(&on, insert).await {
+                assert!(error.contains("TOO_FEW_LIVE_REPLICAS"), "{error}");
+                sleep(Duration::from_millis(500)).await;
+            }
+        };
+        assert!(timeout(Duration::from_secs(90), accepted).await.is_ok(), "one of the two servers stays away");
         for peer in ["s1r2", "s1r3"] {
             peers.sql(peer, "SYSTEM STOP REPLICATED SENDS app.later").await;
         }
