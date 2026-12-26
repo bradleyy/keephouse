@@ -288,7 +288,6 @@ async fn a_copy_with_other_roles_drops_the_tags_that_do_not_fit() {
     let keeper = |r: &mut LaunchRequest| {
         r.tags.insert("keephouse:roles".into(), "keeper".into());
         r.tags.remove("keephouse:replica");
-        r.tags.remove("keephouse:replica");
     };
     let node = launch(&fake, keeper).await.unwrap();
     assert_eq!((node.shard, node.replica, node.keeper_id), (None, None, Some(3)));

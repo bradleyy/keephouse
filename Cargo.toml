@@ -1,7 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-exclude = ["integrations"]
+# The adapters for Cot and rustango are workspaces of their own, so that the dependencies of those stay out of kh.
+members = [
+    "crates/*",
+    "integrations/django",
+    "integrations/django/tests/judge",
+    "integrations/shared",
+    "integrations/shared/tests/docker",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -42,9 +48,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 hex = "0.4.3"
 jiff = { version = "1.1.1", features = ["serde"] }
 secrecy = "0.10.3"
-semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
-serde-saphyr = "3.1.0"
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 toml = "1.2.3"
@@ -69,7 +73,6 @@ aws-sdk-route53 = { version = "1", default-features = false, features = ["behavi
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-ssm = { version = "1.144.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
-aws-smithy-mocks = "0.3.0"
 
 # Tests
 assert_cmd = "2.2.2"
@@ -98,3 +101,9 @@ opt-level = 1
 
 [profile.release]
 strip = "symbols"
+
+# The program in the wheel of django-keephouse.
+[profile.wheel]
+inherits = "release"
+codegen-units = 1
+lto = true

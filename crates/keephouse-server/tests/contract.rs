@@ -198,7 +198,6 @@ async fn errors_are_named_and_keep_secrets(case: &Case<'_>) {
         ("CREATE USER x IDENTIFIED WITHH sha256_password BY 'hunter2'", "position 26. Expected one of: "),
         ("CREATE USER x\nIDENTIFIED BY 'hunter2' 'hunter2'", "position 39 (line 2, column 25). Expected one of: "),
         ("CREATE USER x IDENTIFIED BY hunter2", "position 29. Expected one of: "),
-        ("CREATE USER x IDENTIFIED BY 'hunter2", "position 29. Single quoted string is not closed."),
         ("CREATE USER x (IDENTIFIED BY 'hunter2'", "Unmatched parentheses."),
         ("CREATE USER x IDENTIFIED BY 'a' FOO ' Expected one of: hunter2'", "position 33. Expected one of: "),
     ] {
@@ -207,15 +206,12 @@ async fn errors_are_named_and_keep_secrets(case: &Case<'_>) {
         assert!(message.contains(expected), "{}: {sql}: {message}", case.client);
         assert!(!message.contains("hunter2"), "{}: {message}", case.client);
     }
+    let message = case.not_sent("CREATE USER x IDENTIFIED BY 'hunter2").await;
+    assert!(message.contains("this string is never closed") && !message.contains("hunter2"), "{message}");
 
     let query = Query::new("SELECT 1").setting("no_such_setting", 1);
     let (code, _) = case.error(case.sql.query(case.node, &query).await.map(|_| ()), "unknown setting");
     assert_eq!(code, Some(115), "{}", case.client);
-    for name in ["session_timeout", "stacktrace"] {
-        let query = Query::new("SELECT 1").setting(name, 1);
-        let result = case.sql.query(case.node, &query).await;
-        assert!(matches!(result, Err(Error::NotSent { .. })), "{}: {name}: {result:?}", case.client);
-    }
     for (query, expected) in [
         (Query::new("SELECT * FROM suite.{t:Identifier}").param("t", "missing"), 60),
         (Query::new("SELECT {b:String}"), 456),

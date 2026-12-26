@@ -40,7 +40,8 @@ django_keephouse = "django_keephouse.pytest_plugin"
 bindings = "bin"
 python-source = "python"
 module-name = "django_keephouse"
-strip = true
+# In the Cargo.toml of keephouse.
+profile = "wheel"
 exclude = ["**/__pycache__/**", "tests/**"]
 
 [tool.ruff]

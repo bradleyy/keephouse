@@ -1,4 +1,4 @@
-//! `docs/iam.md` against the requests that are sent.
+//! The policies in `docs/iam` against the requests that are sent.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -22,13 +22,12 @@ const BEHIND_THE_SCENES: [&str; 7] = [
     "kms:ReEncryptTo",
 ];
 
-/// All statements of the policies in one part of the page.
-fn statements(part: &str) -> Vec<Value> {
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/iam.md");
-    let text = std::fs::read_to_string(file).expect("docs/iam.md");
-    let (_, rest) = text.split_once(&format!("\n## {part}\n")).unwrap_or_else(|| panic!("no part {part}"));
-    let blocks = rest.split("\n## ").next().expect("a part").split("```json").skip(1);
-    let policies = blocks.map(|b| serde_json::from_str(b.split("```").next().expect("an end")).expect("JSON"));
+/// All statements of the policies in the files of docs/iam whose name begins so.
+fn statements(prefix: &str) -> Vec<Value> {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/iam");
+    let files = std::fs::read_dir(folder).expect("docs/iam").map(|entry| entry.expect("a file").path());
+    let ours = files.filter(|file| file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(prefix)));
+    let policies = ours.map(|file| serde_json::from_slice(&std::fs::read(file).expect("a policy")).expect("JSON"));
     policies.flat_map(|p: Value| p["Statement"].as_array().expect("statements").clone()).collect()
 }
 
@@ -67,7 +66,7 @@ async fn the_policies_allow_what_is_sent_and_nothing_else() {
     let _ = aws.run(&fake.node("ch-1a").await, &script).await;
 
     let sent: BTreeSet<_> = fake.lock().calls.iter().map(permission).collect();
-    let mut allowed = actions(&statements("For the operator"));
+    let mut allowed = actions(&statements("operator-"));
     for action in BEHIND_THE_SCENES {
         assert!(allowed.remove(action), "{action} is missing");
     }
@@ -78,7 +77,7 @@ async fn the_policies_allow_what_is_sent_and_nothing_else() {
 /// allows.
 #[tokio::test(start_paused = true)]
 async fn the_policies_name_the_real_tags() {
-    let statements = statements("For the operator");
+    let statements = statements("operator-");
     let condition = |sid: &str| {
         let found = statements.iter().find(|s| s["Sid"] == sid);
         found.unwrap_or_else(|| panic!("no statement {sid}"))["Condition"].clone()
@@ -98,6 +97,8 @@ async fn the_policies_name_the_real_tags() {
     let keys = |sid: &str, test: &str| condition(sid)[test]["aws:TagKeys"].clone();
     assert_eq!(keys("WriteOnlyOperationTags", "ForAllValues:StringLike"), json!(format!("{}*", tags::OP_PREFIX)));
     assert_eq!(keys("LabelNewDisks", "ForAllValues:StringEquals"), json!(tags::DISK));
+    // Who may write those could otherwise move a machine into another cluster.
+    assert!(!tags::CLUSTER.starts_with(tags::OP_PREFIX));
 
     let fake = Fake::with_cluster();
     contract::cloud::all(&fake.aws(), &ClusterName::new(CLUSTER), &super::contract::request(&fake)).await;
@@ -115,7 +116,8 @@ fn the_nodes_may_read_the_secrets_of_the_cluster_and_no_others() {
     let asked: BTreeSet<_> = asked.map(|rest| format!("ssm:{}", rest.split('\'').next().expect("a name"))).collect();
     assert!(!asked.is_empty(), "the script asks in another way now");
 
-    let (agent, own): (Vec<_>, _) = statements("For the nodes").into_iter().partition(|s| s["Sid"] == "TakeCommands");
+    let ours = [statements("node.json"), statements("node-secrets.json")].concat();
+    let (agent, own): (Vec<_>, _) = ours.into_iter().partition(|s| s["Sid"] == "TakeCommands");
     assert_eq!(agent.len(), 1);
     let (always, optional): (Vec<_>, _) = own.into_iter().partition(|s| s["Sid"] == "ReadTheClusterSecrets");
     assert_eq!(actions(&always), asked);

@@ -119,7 +119,3 @@ showing the plan.
   committed, and may read some messages twice.
 - **What you accepted.** `--accept-unknown-parts`, `--accept-lost-parts` and `--accept-unreplicated-loss` turn a refusal
   into data loss if you are wrong about the node.
-- **Real EC2.** `kh` has not run there yet. These rules are tested against observations made in tests and in local
-  containers.
-
-ClickHouse is a registered trademark of ClickHouse, Inc. https://clickhouse.com

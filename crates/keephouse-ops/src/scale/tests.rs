@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::begin::begin;
 use crate::nodes::{OLD_NAMES, OTHER_LISTS};
-use crate::testing::{Idle, LISTS_FILE, get, lists, live, op, rules, set, teach, torture};
+use crate::testing::{Idle, LISTS_FILE, get, lists, live, op, rules, set, slow_down, teach, torture};
 
 fn table(column: &'static str, values: impl IntoIterator<Item = Value>) -> Rows {
     Rows { columns: vec![column.into()], rows: values.into_iter().map(|value| vec![value]).collect() }
@@ -54,16 +54,7 @@ fn ready(builder: keephouse_testkit::Builder) -> SimCluster {
         assert!(!query.params["host"].is_empty() && query.params["own"] == "sim");
         Ok(table("cluster", lines(ask, "other-list")))
     });
-    sim.with(|state| {
-        state.timing.stop = Duration::from_secs(7);
-        state.timing.start = Duration::from_secs(4);
-        state.timing.traffic = Duration::from_secs(5);
-        state.timing.topology_lag = Duration::from_secs(5);
-        state.timing.boot = Duration::from_secs(12);
-        state.timing.disk = Duration::from_secs(3);
-        state.timing.fetch = Duration::from_secs(12);
-        state.timing.keeper_catch_up = Duration::from_secs(4);
-    });
+    slow_down(&sim);
     sim
 }
 

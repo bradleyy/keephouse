@@ -5,7 +5,6 @@
 #[path = "../../keephouse-ops/tests/common/killer.rs"]
 mod killer;
 
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,6 +29,7 @@ use keephouse_ops::replace::{self, Setup};
 use keephouse_ops::roll::{self, Upgrade};
 use keephouse_ops::scale::{self, NewRoles};
 use keephouse_server::{Credentials, ExecSql};
+use keephouse_testkit::docker::blocking::docker_ok;
 use killer::Killer;
 use tokio::task::LocalSet;
 
@@ -81,31 +81,25 @@ struct SlowBoot {
 fn launched(network: &str, more: &[&str]) -> Vec<(String, String)> {
     let network = format!("label=keephouse.local/network={network}");
     let args = ["ps", "--format", "{{.ID}} {{.State}}", "--filter", "label=keephouse.local/request", "--filter"];
-    let found = docker(&[&args[..], &[&network], more].concat());
+    let found = docker_ok(&[&args[..], &[&network], more].concat());
     found.lines().map(|line| line.split_once(' ').map(|(id, state)| (id.into(), state.into())).unwrap()).collect()
-}
-
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker").args(args).output().unwrap();
-    assert!(output.status.success(), "docker {args:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap()
 }
 
 fn pause(network: &str) {
     // A run that is killed while it launches can leave a machine that has not been switched on.
     for (id, _) in launched(network, &["--filter", "status=created"]) {
-        docker(&["start", &id]);
+        docker_ok(&["start", &id]);
     }
     for (id, state) in launched(network, &[]) {
         if state != "paused" {
-            docker(&["pause", &id]);
+            docker_ok(&["pause", &id]);
         }
     }
 }
 
 fn unpause(network: &str) {
     for (id, _) in launched(network, &[]) {
-        docker(&["unpause", &id]);
+        docker_ok(&["unpause", &id]);
     }
 }
 

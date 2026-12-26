@@ -11,6 +11,7 @@ use keephouse_cli::operations::Operations;
 use keephouse_core::exec::{NodeExec, Script};
 use keephouse_core::{ExitCode, Node, NodeState};
 use keephouse_docker::{Docker, LocalCluster};
+use keephouse_testkit::docker::docker_ok;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -133,8 +134,7 @@ impl Bench {
 
     /// The machine is gone at once, as when its hardware fails.
     pub async fn kill(&self, node: &Node) {
-        let killed = Command::new("docker").args(["kill", node.id.as_str()]).output().await.unwrap();
-        assert!(killed.status.success(), "{}", String::from_utf8_lossy(&killed.stderr));
+        docker_ok(&["kill", node.id.as_str()]).await;
     }
 
     pub async fn shell(&self, node: &Node, script: &str) -> String {

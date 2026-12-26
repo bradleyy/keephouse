@@ -291,11 +291,12 @@ async fn a_replica_that_lags_is_not_read() {
     assert_eq!(scene.ask("SELECT toString(groupArray(n)) FROM b").await, vec![json!("[1000]"); 2]);
 }
 
-/// The statement does not name the table that lags, but something that leads to it.
+/// The statement does not name the table that lags, but something that leads to it. `merge` may read any table, so no
+/// table of another test may lag at the same time.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
 async fn a_replica_that_lags_is_not_read_by_another_name() {
-    let scene = Scene::new("indirect").await;
+    let scene = Scene::alone("indirect").await;
     scene.file(
         "0001_t.sql",
         "CREATE TABLE a (id UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY id;

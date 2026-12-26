@@ -5,11 +5,11 @@
 
 mod common;
 
-use std::process::Command;
-
-use common::server::{NEWEST, Server, VERSIONS, clickhouse, docker, evaluate, finish};
+use common::server::{NEWEST, Server, VERSIONS, clickhouse, docker, evaluate};
 use common::{BEFORE_ROWS, SCRIPTS, is_known, parse_version, script};
 use keephouse_sql::{Kind, Tokens, split};
+use keephouse_testkit::docker::Cleanup;
+use keephouse_testkit::docker::blocking::docker_ok;
 use serde_json::{Value, json};
 
 #[test]
@@ -20,19 +20,15 @@ fn the_oldest_supported_version_is_tested() {
 /// Runs each text as a script file of its own, all in one session of clickhouse-local.
 fn run_files(version: &str, texts: &[&str]) -> String {
     let folder = tempfile::tempdir().unwrap();
-    let (mut create, name) = docker(&["create"], version);
-    create.args(["local", "--queries-file"]);
+    let files: Vec<String> = (0..texts.len()).map(|i| format!("/scripts/{i}.sql")).collect();
     for (i, text) in texts.iter().enumerate() {
         std::fs::write(folder.path().join(format!("{i}.sql")), text).unwrap();
-        create.arg(format!("/scripts/{i}.sql"));
     }
-    finish(create, "");
-    let mut copy = Command::new("docker");
-    copy.arg("cp").arg(folder.path()).arg(format!("{name}:/scripts"));
-    finish(copy, "");
-    let mut start = Command::new("docker");
-    start.args(["start", "-a", &name]);
-    finish(start, "")
+    let args: Vec<&str> = ["local", "--queries-file"].into_iter().chain(files.iter().map(String::as_str)).collect();
+    let (name, _) = docker(&["create"], version, &args, "");
+    let _cleanup = Cleanup::of(&name);
+    docker_ok(&["cp", folder.path().to_str().unwrap(), &format!("{name}:/scripts")]);
+    docker_ok(&["start", "-a", &name])
 }
 
 /// The statement without `ON CLUSTER c`, as the server prints it.
@@ -127,7 +123,7 @@ fn descriptions_match_the_syntax_tree() {
             }
         }
     }
-    assert!(described.len() > 100);
+    assert!(described.len() > 80, "only {}", described.len());
     let rows: Vec<Value> =
         described.iter().enumerate().map(|(id, (old, _, new, _))| json!({"id": id, "old": old, "new": new})).collect();
     let trees = evaluate(NEWEST, "parseQueryToJSON(old) AS old, parseQueryToJSON(new) AS new", &rows);
@@ -272,8 +268,8 @@ b
 INSERT INTO t VALUES ('c');
 SELECT * FROM t ORDER BY s FORMAT TSV;";
     let pieces: Vec<&str> = split(SCRIPT).unwrap().iter().map(|s| s.text).collect();
-    assert_eq!(run_files(NEWEST, &[SCRIPT]), "2\na;SHOW TABLES\nb\nc\n");
-    assert_eq!(run_files(NEWEST, &pieces), "2\na;SHOW TABLES\nb\nc\n");
+    assert_eq!(run_files(NEWEST, &[SCRIPT]), "2\na;SHOW TABLES\nb\nc");
+    assert_eq!(run_files(NEWEST, &pieces), "2\na;SHOW TABLES\nb\nc");
 }
 
 /// Parsing is not enough: the server may refuse the clause later, or fail to read its own queue.

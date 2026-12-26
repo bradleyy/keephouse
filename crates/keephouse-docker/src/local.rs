@@ -27,7 +27,8 @@ pub const DEFAULT_VERSION: &str = "26.8.74.6";
 
 /// Idle, each of them uses about 120 MB. The limits are what they may grow to.
 const SERVER: HostConfig = HostConfig { memory: 1000 * 1024 * 1024, nano_cpus: 2_000_000_000 };
-const KEEPER: HostConfig = HostConfig { memory: 300 * 1024 * 1024, nano_cpus: 2_000_000_000 };
+/// Keeper needs little, but with 300 MB an upgrade can run out: `apt-get` alone takes 100.
+const KEEPER: HostConfig = HostConfig { memory: 500 * 1024 * 1024, nano_cpus: 2_000_000_000 };
 
 /// How long the nodes may take to form a cluster once they are started.
 const FORM: Duration = Duration::from_secs(300);

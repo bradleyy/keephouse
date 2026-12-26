@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use harness::{Kh, Ran};
+use keephouse_bootstrap::compatibility_pin;
 use keephouse_cli::backend::{Backend, BackupPlace, Change, Details, Live, Prepared, Service, Target, backup};
 use keephouse_cli::operations::Operations;
 use keephouse_cli::reach::Reach;
@@ -22,7 +23,7 @@ use keephouse_core::lease::{Lock, lock_path};
 use keephouse_core::plan::{OpCx, StopFlag};
 use keephouse_core::sql::Rows;
 use keephouse_core::{ClusterName, ExitCode, NodeState, Phase, Result, Role, tags};
-use keephouse_testkit::state::Machine;
+use keephouse_testkit::state::{File, Machine};
 use keephouse_testkit::{Call, CrashPoint, Kind, SimCluster};
 use library::{begin, bucket, cluster, observe, roll, steps, testing};
 use serde_json::{Value, json};
@@ -105,7 +106,14 @@ fn from_packages() -> SimCluster {
 /// An upgrade has been here, and nobody has finished it.
 fn upgraded() -> SimCluster {
     let sim = from_packages();
-    roll::upgraded(&sim);
+    let pin = compatibility_pin(roll::OLD.parse().unwrap(), "default", true, roll::NEW.parse().unwrap());
+    sim.with(|state| {
+        for machine in state.machines.iter_mut().filter(|m| m.has_role(Role::Server)) {
+            machine.clickhouse.version = roll::NEW.into();
+            let file = File { contents: pin.contents.clone().into(), mode: pin.mode, owner: pin.owner.into() };
+            machine.files.insert(roll::PIN.into(), file);
+        }
+    });
     sim
 }
 
@@ -338,7 +346,9 @@ fn restarted(sim: &SimCluster) -> Vec<String> {
         return vec![];
     }
     let units = ["clickhouse-server", "clickhouse-keeper"].map(|unit| format!("/run/keephouse/{unit}.stopped-by"));
-    which(sim, |m| units.iter().any(|note| roll::file(m, note).is_some_and(|note| note.starts_with("stopped "))))
+    which(sim, |m| {
+        units.iter().any(|note| m.files.get(note).is_some_and(|file| file.contents.starts_with(b"stopped ")))
+    })
 }
 
 fn of_version(sim: &SimCluster, version: &str) -> Vec<String> {
@@ -346,7 +356,7 @@ fn of_version(sim: &SimCluster, version: &str) -> Vec<String> {
 }
 
 fn pinned(sim: &SimCluster) -> Vec<String> {
-    which(sim, |m| roll::file(m, roll::PIN).is_some())
+    which(sim, |m| m.files.contains_key(roll::PIN))
 }
 
 fn is_moved(sim: &SimCluster) -> bool {

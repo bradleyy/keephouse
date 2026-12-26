@@ -2,17 +2,15 @@
 #![allow(dead_code, clippy::unwrap_used, reason = "shared by several test binaries")]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{ClusterName, Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role};
+use keephouse_core::{Error, Node, NodeId, Refusal, Result, Role};
 use keephouse_server::{Credentials, DirectSql};
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
+use keephouse_testkit::docker::{Cleanup, docker, docker_fed, docker_ok, put};
 
 /// The supported versions, server and Keeper.
 pub const OLDEST: [&str; 2] = ["clickhouse/clickhouse-server:26.3.84.3", "clickhouse/clickhouse-keeper:26.3"];
@@ -60,33 +58,6 @@ const USERS: &str = "<clickhouse><users><default>
   <networks replace=\"1\"><ip>::/0</ip></networks>
 </default></users></clickhouse>";
 
-async fn docker(args: &[&str], input: &str) -> (bool, String, String) {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let input = input.as_bytes().to_vec();
-    let write = tokio::spawn(async move {
-        // The command may end without reading everything.
-        let _ = stdin.write_all(&input).await;
-    });
-    let output = child.wait_with_output().await.unwrap();
-    write.await.unwrap();
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    (output.status.success(), text(&output.stdout), text(&output.stderr))
-}
-
-async fn docker_ok(args: &[&str]) -> String {
-    let (success, stdout, stderr) = docker(args, "").await;
-    assert!(success, "docker {args:?}: {stderr}");
-    stdout.trim().to_owned()
-}
-
 pub struct Cluster {
     /// Also the prefix of every container.
     network: String,
@@ -95,6 +66,7 @@ pub struct Cluster {
     extra: BTreeMap<&'static str, &'static str>,
     pub nodes: Vec<Node>,
     ports: HashMap<NodeId, u16>,
+    _cleanup: Cleanup,
 }
 
 impl Cluster {
@@ -109,31 +81,21 @@ impl Cluster {
         extra: BTreeMap<&'static str, &'static str>,
     ) -> Self {
         let network = format!("kh-test-schema-{}", uuid::Uuid::new_v4().simple());
+        let mut containers = vec![format!("{network}-keeper")];
+        containers.extend(members.iter().map(|(shard, replica)| format!("{network}-s{shard}{replica}")));
+        let _cleanup = Cleanup { containers, network: Some(network.clone()) };
         docker_ok(&["network", "create", &network]).await;
-        let mut cluster = Self { network, images, extra, nodes: Vec::new(), ports: HashMap::new() };
+        let mut cluster = Self { network, images, extra, nodes: Vec::new(), ports: HashMap::new(), _cleanup };
         cluster.create("keeper", images[1], &[("/etc/clickhouse-keeper/keeper_config.xml", KEEPER)]).await;
         cluster.wait_until_keeper_answers().await;
         for (shard, replica) in members {
             let name = format!("s{shard}{replica}");
             cluster.nodes.push(Node {
-                id: NodeId::new(cluster.container(&name)),
-                cluster: ClusterName::new("test"),
-                name,
-                roles: BTreeSet::from([Role::Server]),
+                roles: [Role::Server].into(),
                 shard: Some((*shard).into()),
                 replica: Some((*replica).into()),
-                keeper_id: None,
                 host: "127.0.0.1".into(),
-                address: None,
-                phase: Phase::default(),
-                operation: None,
-                data_disks: None,
-                zone: None,
-                machine_type: None,
-                image: None,
-                state: NodeState::Running,
-                launched_at: None,
-                tags: BTreeMap::new(),
+                ..Node::new(&cluster.container(&name), "test", &name)
             });
         }
         join_all(cluster.nodes.iter().map(|node| cluster.create_server(node))).await;
@@ -158,13 +120,14 @@ impl Cluster {
     async fn wait_until_keeper_answers(&self) {
         let keeper = self.container("keeper");
         let ask = ["exec", &keeper, "clickhouse-keeper", "client", "-h", "127.0.0.1", "-p", "9181", "-q", "ls '/'"];
-        let mut last = Default::default();
+        let mut last = None;
         for _ in 0..240 {
-            last = docker(&ask, "").await;
+            let said = docker(&ask, "").await;
             // It also succeeds when it cannot connect.
-            if last.1.contains("keeper") {
+            if said.stdout.contains("keeper") {
                 return;
             }
+            last = Some(said);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         panic!("Keeper does not answer: {last:?}");
@@ -235,10 +198,7 @@ impl Cluster {
         ])
         .await;
         for (path, text) in files {
-            let local = std::env::temp_dir().join(format!("{container}.xml"));
-            std::fs::write(&local, text).unwrap();
-            docker_ok(&["cp", local.to_str().unwrap(), &format!("{container}:{path}")]).await;
-            std::fs::remove_file(local).unwrap();
+            put(&container, path, text).await;
         }
         docker_ok(&["start", &container]).await;
     }
@@ -255,8 +215,8 @@ impl Cluster {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let (_, _, logs) = docker(&["logs", "--tail", "20", node.id.as_str()], "").await;
-        panic!("{} did not start: {logs}", node.name);
+        let logs = docker(&["logs", "--tail", "20", node.id.as_str()], "").await;
+        panic!("{} did not start: {}", node.name, logs.stderr);
     }
 
     pub async fn stop(&self, name: &str) {
@@ -279,9 +239,7 @@ impl Cluster {
 
     /// Run a script of several statements, which may use `SET`.
     pub async fn script(&self, node: &Node, script: &str) {
-        let args = ["exec", "-i", node.id.as_str(), "clickhouse-client", "--multiquery"];
-        let (success, _, stderr) = docker(&args, script).await;
-        assert!(success, "on {}: {stderr}", node.name);
+        docker_fed(&["exec", "-i", node.id.as_str(), "clickhouse-client", "--multiquery"], script).await;
     }
 
     /// The machine may be busy, and no test is about how long this takes.
@@ -408,14 +366,5 @@ impl Sql for Dies<'_> {
         }
         self.cluster.execute(node, query).await?;
         if before + 1 == self.after { Err(self.silent()) } else { Ok(()) }
-    }
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        let mut containers: Vec<String> = self.nodes.iter().map(|node| node.id.as_str().to_owned()).collect();
-        containers.push(self.container("keeper"));
-        let _ = std::process::Command::new("docker").args(["rm", "-f", "-v"]).args(containers).output();
-        let _ = std::process::Command::new("docker").args(["network", "rm", &self.network]).output();
     }
 }

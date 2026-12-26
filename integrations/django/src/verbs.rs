@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use keephouse_core::check::{Finding, Severity};
 use keephouse_core::plan::StopFlag;
-use keephouse_core::sql::{Query, Rows};
 use keephouse_core::{Error, ExitCode, Refusal, Result};
 use keephouse_migrate::catchup::CatchUp;
 use keephouse_migrate::cluster::Target;
@@ -25,7 +24,7 @@ use serde_json::{Value, json};
 use crate::chain::{BEGUN, Chain, DjangoMigration, Part, base, begun, empty};
 use crate::past::Order;
 use crate::test_database;
-use crate::wire::{Reply, Turns, Wire, problem};
+use crate::wire::{Reply, Turns, Wire};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,11 +153,6 @@ fn read(chain: &Chain) -> Value {
     json!({ "migrations": chain.migrations.iter().map(of).collect::<Vec<_>>() })
 }
 
-/// Its up part has run to the end, and no down part has begun. The state does not say so if there is no file.
-fn is_applied(migration: &MigrationStatus) -> bool {
-    migration.applied_at.is_some() && migration.stopped.is_none()
-}
-
 /// Something of it has run, or was said to have run.
 fn is_touched(migration: &MigrationStatus) -> bool {
     migration.applied_at.is_some() || migration.stopped.is_some()
@@ -192,7 +186,10 @@ impl Work {
         let engine = self.engine().await?;
         let sight = self.look(&engine).await?;
         let migrations: Vec<Value> = self.chain.migrations.iter().map(|m| sight.of(m)).collect();
-        let emptied = self.emptied(&engine, &sight).await?;
+        let emptied = engine.emptied(&self.chain.set, base).await?.map(|refusal| {
+            let fix = refusal.fix.clone().unwrap_or_default();
+            refusal.with_fix(format!("{fix}. Then `kh migrate repair` runs what Django has as applied"))
+        });
         Ok(json!({
             "cluster": sight.status.cluster,
             "database": sight.status.database,
@@ -203,48 +200,6 @@ impl Work {
             "emptied": emptied.map(Problem::from),
         })
         .into())
-    }
-
-    /// Whether somebody has deleted the database and created it again. The ledger is in another one and still says that
-    /// everything is applied, so a run would find nothing to do. Who has said that a migration is applied needs no table.
-    async fn emptied(&self, engine: &Engine, sight: &Sight) -> Result<Option<Refusal>> {
-        #[derive(Deserialize)]
-        struct Count {
-            tables: u32,
-        }
-        let applied: BTreeSet<&str> =
-            sight.status.migrations.iter().filter(|m| is_applied(m)).map(|m| base(&m.id)).collect();
-        if !sight.status.migrations.iter().any(|m| is_applied(m) && !m.by_word) {
-            return Ok(None);
-        }
-        let database = &self.server.database;
-        let query = Query::new("SELECT toUInt32(count()) AS tables FROM system.tables WHERE database = {name:String}")
-            .param("name", database);
-        let target = self.server.target(true)?;
-        for node in &target.nodes {
-            // What is wrong with a host that does not answer is said elsewhere.
-            let Ok(count) = target.sql.query(node, &query).await.and_then(Rows::decode::<Count>) else { continue };
-            if count.iter().any(|count| count.tables > 0) {
-                return Ok(None);
-            }
-        }
-        // Migrations need not leave a table behind, so what they should have left decides.
-        let missing = engine.expects_tables(&self.chain.set).await?;
-        // In the order in which they can go.
-        let known = self.chain.migrations.iter().rev().map(|m| m.id.as_str()).filter(|id| applied.contains(id));
-        let others = applied.iter().copied().filter(|id| self.chain.migrations.iter().all(|m| m.id != *id));
-        let commands: Vec<String> =
-            others.chain(known).map(|id| format!("`kh migrate settle {id} --not-run`")).collect();
-        let many =
-            if applied.len() == 1 { "1 migration is".into() } else { format!("{} migrations are", applied.len()) };
-        let reason = format!(
-            "{many} applied to the database `{database}`, and it has no table: it was deleted and created again, or its tables were"
-        );
-        let fix = format!(
-            "If `{database}` is the right one, say so with {}. Then `kh migrate repair` runs what Django has as applied",
-            commands.join(", ")
-        );
-        Ok(missing.then(|| Refusal::new("database-emptied", reason).with_fix(fix)))
     }
 
     /// What is ahead. The engine looks at the servers for everything that needs no Python code to run first. What comes
@@ -269,7 +224,7 @@ impl Work {
             own.retain(|name| {
                 let there = sight.find(name);
                 match direction {
-                    Direction::Up => !there.is_some_and(is_applied),
+                    Direction::Up => !there.is_some_and(MigrationStatus::is_applied),
                     Direction::Down => there.is_some_and(is_touched),
                 }
             });
@@ -421,7 +376,7 @@ impl Work {
             },
         };
         let is_known = self.chain.owner(id).is_some();
-        if done && !is_known && names.iter().any(|name| find(name).is_none_or(|m| !is_applied(m))) {
+        if done && !is_known && names.iter().any(|name| find(name).is_none_or(|m| !m.is_applied())) {
             let reason =
                 format!("{id} has stopped part way, and only code that has this migration can say what is done");
             let fix = format!(
@@ -442,7 +397,7 @@ impl Work {
         }
         // What has been so all along keeps its date.
         names.retain(|name| match find(name) {
-            Some(there) if done => !(is_applied(there) && there.state != State::FileChanged),
+            Some(there) if done => !(there.is_applied() && there.state != State::FileChanged),
             Some(there) => is_touched(there),
             None => done,
         });
@@ -468,7 +423,7 @@ impl Work {
             let (own, others) = set.migrations.into_iter().partition(|m| names.contains(&m.id));
             set.migrations = others;
             let own: Vec<_> = own;
-            let last = sight.status.migrations.iter().rfind(|m| migration.replaces(&m.id) && is_applied(m));
+            let last = sight.status.migrations.iter().rfind(|m| migration.replaces(&m.id) && m.is_applied());
             if let Some(last) = last {
                 set.migrations.push(Migration { up: own.into_iter().flat_map(|m| m.up).collect(), ..empty(&last.id) });
             }
@@ -479,6 +434,8 @@ impl Work {
         findings.retain(|finding| match finding.check.as_str() {
             "migrations/pending" | "migrations/half-way" => is_whole(&finding.subject),
             "migrations/file-missing" => false,
+            // `status` says it with the names of Django's migrations.
+            "migrations/database-emptied" => false,
             "migrations/file-changed" => !self.chain.is_replaced(&finding.subject),
             _ => true,
         });
@@ -544,7 +501,7 @@ fn with_name(step: &impl Serialize, name: &str) -> Result<Value> {
 
 /// All of its parts have run in this direction.
 fn is_at_the_end(migration: &DjangoMigration, direction: Direction, status: &Status) -> bool {
-    let has = |name: &String| status.migrations.iter().any(|m| m.id == *name && is_applied(m));
+    let has = |name: &String| status.migrations.iter().any(|m| m.id == *name && m.is_applied());
     match direction {
         Direction::Up => migration.names().iter().all(has),
         Direction::Down => !status.migrations.iter().any(|s| migration.names().contains(&s.id) && is_touched(s)),
@@ -653,7 +610,7 @@ impl Progress {
             Error::Halted { next, refusals } => (if next.starts_with(&at) { next } else { at }, refusals),
             Error::Refused(refusals) => (at, refusals),
             error => {
-                let mut problem = problem(&error);
+                let mut problem = Problem::from(&error);
                 problem.fix.get_or_insert_with(|| "Run the same command again when that is over".into());
                 (at, vec![problem.into()])
             }
@@ -709,7 +666,7 @@ impl Turn<'_> {
     async fn python(&mut self, id: &str, title: &str, idempotent: bool, direction: Direction) -> Result<bool> {
         let begun = begun(id);
         let status = self.reader.status(&self.chain.set).await?;
-        let has = |name: &str| status.migrations.iter().any(|m| m.id == name && is_applied(m));
+        let has = |name: &str| status.migrations.iter().any(|m| m.id == name && m.is_applied());
         let (has_begun, has_ended) = (has(&begun), has(id));
         let (first, last, is_over) = match direction {
             Direction::Up => (begun.as_str(), id, has_ended),
@@ -806,7 +763,7 @@ impl Sight {
     }
 
     fn has(&self, name: &str) -> bool {
-        self.find(name).is_some_and(is_applied)
+        self.find(name).is_some_and(MigrationStatus::is_applied)
     }
 
     /// What the ledger does not say itself about a squashed migration. It counts as done where all those are that it
@@ -928,7 +885,11 @@ struct Stranger<'a> {
 impl Stranger<'_> {
     fn state(&self) -> State {
         // The plain name comes after all the others, and goes before them.
-        if self.stopped.is_none() && self.there.is_some_and(is_applied) { State::FileMissing } else { State::Partly }
+        if self.stopped.is_none() && self.there.is_some_and(MigrationStatus::is_applied) {
+            State::FileMissing
+        } else {
+            State::Partly
+        }
     }
 
     fn json(&self) -> Value {

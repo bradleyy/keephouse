@@ -6,4 +6,4 @@ things; the entry says so.
 
 ## Unreleased
 
-The first version. Nothing has been released yet.
+The first version.

@@ -4,7 +4,7 @@ use keephouse_testkit::state::Table;
 
 use super::*;
 use crate::roll::trial::{PinFile, Trial};
-use crate::testing::{OtherKeeper, REMEMBER_LABEL};
+use crate::testing::{OtherKeeper, REMEMBER_LABEL, rows};
 
 const EARLY: &str = "26.3.9.8";
 
@@ -100,7 +100,7 @@ async fn a_server_without_a_table_of_its_shard_stays_in_service() {
 
     let hidden = || {
         let sim = shared(NEW);
-        sim.on_sql("CHECK GRANT ...", |_, _| number("result", 0));
+        sim.on_sql("CHECK GRANT ...", |_, _| Ok(rows(vec![vec![("result", json!(0))]])));
         sim
     };
     refuses("a user that sees less", hidden, restart, "tables-hidden").await;

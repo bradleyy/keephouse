@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directories: [/, /integrations/cot, /integrations/django, /integrations/rustango, /integrations/shared]
+    directories: [/, /integrations/cot, /integrations/rustango]
     schedule:
       interval: weekly
     cooldown:

@@ -240,9 +240,10 @@ resource "aws_instance" "node" {
     "keephouse:replica" = each.key
     "keephouse:host"    = "${each.key}.${local.domain}"
   }, each.value.keeper == null ? {} : { "keephouse:keeper-id" = each.value.keeper })
-  # From the first boot on, a node needs its name, its secrets and a way out.
+  # From the first boot on, a node needs its name, its secrets and a way out. What ends the run comes before all that costs.
   depends_on = [
-    aws_iam_role_policy.documented, aws_route53_record.node, aws_route_table_association.nodes, aws_ssm_parameter.secret
+    aws_iam_role_policy.documented, aws_route53_record.node, aws_route_table_association.nodes, aws_ssm_parameter.secret,
+    aws_cloudwatch_event_target.expire, aws_lambda_permission.expire
   ]
 }
 
@@ -260,8 +261,11 @@ resource "aws_instance" "client" {
     encrypted   = true
     tags        = local.mine
   }
-  tags       = { Name = "${var.run}-client" }
-  depends_on = [aws_iam_role_policy.client, aws_route_table_association.nodes]
+  tags = { Name = "${var.run}-client" }
+  depends_on = [
+    aws_iam_role_policy.client, aws_route_table_association.nodes, aws_cloudwatch_event_target.expire,
+    aws_lambda_permission.expire
+  ]
 }
 
 resource "aws_lb" "clients" {
@@ -269,6 +273,7 @@ resource "aws_lb" "clients" {
   internal           = true
   load_balancer_type = "network"
   subnets            = [aws_subnet.nodes.id]
+  depends_on         = [aws_cloudwatch_event_target.expire, aws_lambda_permission.expire]
 }
 
 resource "aws_lb_target_group" "http" {

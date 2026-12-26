@@ -40,33 +40,32 @@ fn from_a_declared_table_to_the_migration_and_back() {
     assert_eq!(project.ask("SELECT text, plain_clock, flag FROM every_type"), "it\\'s\t23:59:59.123456\ttrue");
     assert!(project.run("clickhouse status").ok().starts_with("applied       0001_add_hits  20"));
     assert_eq!(project.run("clickhouse check").ok(), "No problems found.\n");
+    project.run("clickhouse repair").ok();
 
+    project.run("clickhouse down 0001_add_hits --yes").refused(&[&format!("--yes --confirm {}", project.database)]);
     let run = project.run(&project.down("0001_add_hits"));
     assert!(run.ok().contains("Done: 1 migration."));
     assert_eq!(project.tables(), "");
 }
 
+/// The tests of Cot have the rest about these verbs, which are the same there.
 #[test]
 #[ignore = "needs Docker"]
-fn a_new_file_can_be_filled_in_and_is_not_empty_by_accident() {
+fn a_step_of_a_new_file_fails_and_is_settled() {
     let project = project(&[]);
-    std::fs::remove_dir(project.folder.path().join("clickhouse")).unwrap();
-    let run = project.run("clickhouse plan");
-    assert_eq!(run.code, 1, "the folder was forgotten: {run:?}");
     let file = project.run("clickhouse new add_events --json").json();
     assert_eq!(file, json!({"format": 1, "file": "clickhouse/0001_add_events.sql"}));
-    let run = project.run("clickhouse plan");
-    assert_eq!(run.code, 65, "nobody has filled it in: {run:?}");
-    let path = project.folder.path().join("clickhouse/0001_add_events.sql");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("{text}\nCREATE TABLE events (a UInt8) ENGINE = MergeTree ORDER BY a;\n")).unwrap();
+    project.run("clickhouse apply --yes").refused(&["there is no statement to run"]);
+    let text = "CREATE TABLE a (a String) ENGINE = MergeTree ORDER BY a;\nINSERT INTO a SELECT throwIf(1);";
+    project.file("0001_add_events", text);
+    project.run("clickhouse apply").refused(&["pass --yes"]);
+    let run = project.run("clickhouse apply --yes --json");
+    let last = run.last();
+    assert_eq!((run.code, &last["event"], &last["step"]), (75, &json!("failed"), &json!(2)), "{run:?}");
+    let settled = project.run("clickhouse settle 0001_add_events --step 2 --done --json").json();
+    assert_eq!(settled, json!({"format": 1, "migration": "0001_add_events", "step": 2, "ruling": "done"}));
     project.run("clickhouse apply --yes").ok();
-    assert_eq!(project.tables(), "events");
-
-    std::fs::remove_file(&path).unwrap();
-    for verb in ["plan", "apply --yes", "status", "check", "repair"] {
-        project.run(&format!("clickhouse {verb}")).refused(&["[no-files]"]);
-    }
+    assert_eq!(project.applied(), ["0001_add_events"]);
 }
 
 #[test]
@@ -80,58 +79,6 @@ fn a_renamed_column_is_asked_about() {
     let draft = project.run("clickhouse make --renamed hit.url=path --json").json();
     let text = std::fs::read_to_string(project.folder.path().join(draft["file"].as_str().unwrap())).unwrap();
     assert!(text.contains("RENAME COLUMN"), "{text}");
-}
-
-#[test]
-#[ignore = "needs Docker"]
-fn nothing_runs_without_consent() {
-    let project = project(&[VIEW]);
-    project.run("dbmigrate apply").ok();
-    for (flags, says) in
-        [("", "pass --yes"), ("--json", "pass --yes"), ("--yes --confirm other", "--confirm says `other`")]
-    {
-        project.run(&format!("clickhouse apply {flags}")).refused(&[says]);
-    }
-    let events = project.run("clickhouse apply --json").events();
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!((&events[0]["event"], &events[0]["rule"]), (&json!("failed"), &json!("not-confirmed")));
-    project.run("clickhouse apply --yes --plan").ok();
-    assert_eq!(project.tables(), "");
-    project.run("clickhouse apply -y").ok();
-
-    // Data goes, so `--yes` is not enough.
-    let refused = |command: &str| {
-        project.run(command).refused(&[&format!("--yes --confirm {}", project.database)]);
-        assert_eq!(project.tables(), "view");
-    };
-    refused("clickhouse down 0001_view --yes");
-    project.file("0002_gone", "DROP TABLE view;");
-    refused("clickhouse apply --yes");
-    project.run(&format!("clickhouse apply --yes --confirm {}", project.database)).ok();
-    assert_eq!(project.tables(), "");
-}
-
-#[test]
-#[ignore = "needs Docker"]
-fn a_step_that_failed_is_shown_and_can_be_settled() {
-    let project = project(&[
-        ("0001_a", "CREATE TABLE a (a String) ENGINE = MergeTree ORDER BY tuple();\nINSERT INTO a SELECT throwIf(1);"),
-        ("0002_b", "CREATE TABLE b (a UInt8) ENGINE = MergeTree ORDER BY a;"),
-    ]);
-    let run = project.run("clickhouse apply --yes --json");
-    let events = run.events();
-    assert_eq!(events.iter().filter(|event| event["event"] == "failed").count(), 1, "{run:?}");
-    let last = run.last();
-    assert_eq!((run.code, &last["event"], &last["step"]), (75, &json!("failed"), &json!(2)), "{run:?}");
-    let status = project.run("clickhouse status").ok();
-    assert!(status.starts_with("partly        0001_a\n              stopped at step 2: "), "{status}");
-    let settled = project.run("clickhouse settle 0001_a --step 2 --done --json").json();
-    assert_eq!(settled, json!({"format": 1, "migration": "0001_a", "step": 2, "ruling": "done"}));
-    project.run("clickhouse apply --yes").ok();
-    assert_eq!(project.tables(), "a b");
-    let run = project.run("clickhouse settle 0009_x --done");
-    assert_eq!(run.code, 1, "{run:?}");
-    project.run("clickhouse settle 0001_a").refused(&["either --done or --not-run"]);
 }
 
 #[test]
@@ -155,21 +102,17 @@ fn a_password_works_and_is_never_shown() {
     assert!(run.err.contains("Authentication failed") && !run.err.contains("secret"), "{run:?}");
 }
 
-#[test]
-fn the_readme_names_the_rights_that_the_engine_needs() {
-    test_docker::documented_rights(include_str!("../../../../README.md"));
-}
-
-/// The README lists the rights. Nobody sees that something is missing there who tests as a user that may do everything.
+/// docs/migrations.md lists the rights. Nobody sees that one is missing there who tests as a user that may do everything.
 #[test]
 #[ignore = "needs Docker"]
-fn the_rights_in_the_readme_are_enough() {
+fn the_documented_rights_are_enough() {
     let mut project = project(&[VIEW]);
     project.run("dbmigrate apply").ok();
     let user = format!("m_{}", project.database);
     project.ask(&format!("CREATE USER {user}"));
+    project.ask(&format!("GRANT ALL ON {}.* TO {user}", project.database));
     let grant = |project: &Project, title: &str| {
-        for statement in project.rights(title, &user) {
+        for statement in test_docker::rights(title, &user) {
             project.ask(&statement);
         }
     };
@@ -193,8 +136,8 @@ fn the_rights_in_the_readme_are_enough() {
     assert_eq!(project.run("clickhouse make first").code, 1);
     project.run("clickhouse repair").refused(&["may not see everything", "[partial-view]", "GRANT SHOW"]);
 
-    grant(&project, "`make` needs");
-    grant(&project, "`repair` needs");
+    grant(&project, "#### For make");
+    grant(&project, "#### For repair and a full check");
     for verb in ["make first", "make --check", "apply --yes", "repair --yes", "check"] {
         project.run(&format!("clickhouse {verb}")).ok();
     }

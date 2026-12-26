@@ -1,7 +1,8 @@
-use std::process::Command;
 use std::time::Instant;
 
 use keephouse_server::Credentials;
+use keephouse_testkit::docker::Cleanup;
+use keephouse_testkit::docker::blocking::docker_ok;
 
 use super::*;
 use crate::connect::by_address;
@@ -210,20 +211,8 @@ fn keys_views_and_the_limit_for_drops_are_seen() {
 
 /// A server of its own.
 struct Lab {
-    container: String,
     cluster: Cluster,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        docker(&["rm", "-f", "-v", &self.container]);
-    }
-}
-
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker").args(args).output().unwrap();
-    assert!(output.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    _cleanup: Cleanup,
 }
 
 impl Lab {
@@ -233,8 +222,9 @@ impl Lab {
         let container = format!("{base}-{}", uuid::Uuid::new_v4().simple());
         let image = format!("clickhouse/clickhouse-server:{version}");
         let limits = ["--memory=1500m", "--cpus=2", "-p", "127.0.0.1::8123", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1"];
-        docker(&[&["run", "-d", "--name", &container], &limits[..], &[&image]].concat());
-        let port = docker(&["port", &container, "8123/tcp"]);
+        let _cleanup = Cleanup::of(&container);
+        docker_ok(&[&["run", "-d", "--name", &container], &limits[..], &[&image]].concat());
+        let port = docker_ok(&["port", &container, "8123/tcp"]);
         let address = format!("http://127.0.0.1:{}", port.lines().next().unwrap().rsplit(':').next().unwrap());
         let start = Instant::now();
         loop {
@@ -242,11 +232,8 @@ impl Lab {
             let target =
                 by_address(std::slice::from_ref(&address), cluster.map(Into::into), None, &credentials).unwrap();
             match Cluster::connect(target, &[]).await {
-                Ok(cluster) => return Self { container, cluster },
-                Err(error) if start.elapsed() > Duration::from_secs(90) => {
-                    docker(&["rm", "-f", "-v", &container]);
-                    panic!("{error}");
-                }
+                Ok(cluster) => return Self { cluster, _cleanup },
+                Err(error) if start.elapsed() > Duration::from_secs(90) => panic!("{error}"),
                 Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
             }
         }

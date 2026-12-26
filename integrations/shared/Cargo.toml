@@ -1,33 +1,7 @@
-[workspace]
-resolver = "3"
-members = ["tests/docker"]
-
-[workspace.package]
-edition = "2024"
-rust-version = "1.97"
-license = "Apache-2.0"
-
-[workspace.dependencies]
-serde_json = "1.0.157"
-tempfile = "3.27.0"
-
-[workspace.lints.rust]
-unsafe_code = "forbid"
-unused_must_use = "deny"
-
-[workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
-dbg_macro = "deny"
-expect_used = "warn"
-print_stderr = "warn"
-print_stdout = "warn"
-todo = "deny"
-unwrap_used = "warn"
-
 [package]
 name = "keephouse-app"
 description = "What cot-keephouse and rustango-keephouse have in common. Not for use by itself."
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -36,15 +10,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
 inventory = "0.3.27"
-keephouse-core = { version = "0.1.0", path = "../../crates/keephouse-core" }
-keephouse-migrate = { version = "0.1.0", path = "../../crates/keephouse-migrate" }
-keephouse-server = { version = "0.1.0", path = "../../crates/keephouse-server" }
-secrecy = "0.10.3"
-serde = { version = "1.0.230", features = ["derive"] }
+keephouse-core.workspace = true
+keephouse-migrate.workspace = true
+keephouse-server.workspace = true
+secrecy.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt", "signal", "time"] }
-toml = { version = "1.1.3", default-features = false, features = ["parse", "serde", "std"] }
+tokio.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

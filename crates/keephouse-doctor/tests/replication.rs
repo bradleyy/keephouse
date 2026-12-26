@@ -20,11 +20,12 @@ use keephouse_doctor::replication::checks;
 use keephouse_doctor::report::{Limits, Report, run};
 use keephouse_keeper::KeeperClient;
 use keephouse_server::{Credentials, ExecSql};
+use keephouse_testkit::docker::{Cleanup, docker_ok};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, MutexGuard, RwLock, oneshot};
 
-use engine::{docker_ok, node};
+use engine::node;
 
 #[path = "common/docker.rs"]
 mod engine;
@@ -129,16 +130,9 @@ struct Lab {
     prefix: String,
     topology: Topology,
     shells: Arc<Shells>,
+    // Before the turn of the next one.
+    _cleanup: Cleanup,
     _turn: MutexGuard<'static, ()>,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
-        let nodes: Vec<_> = NODES.iter().map(|(name, ..)| self.id(name)).collect();
-        docker(&[vec!["rm", "-f", "-v"], nodes.iter().map(String::as_str).collect()].concat());
-        docker(&["network", "rm", &self.prefix]);
-    }
 }
 
 impl Lab {
@@ -149,9 +143,11 @@ impl Lab {
     async fn start_with(images: [&str; 4], base: &str) -> Self {
         let turn = TURN.lock().await;
         let prefix = format!("kh-test-doctor-replication-{}", std::time::UNIX_EPOCH.elapsed().unwrap().as_millis());
-        let lab = Self { topology: topology(&prefix), prefix, shells: Arc::default(), _turn: turn };
+        let containers = NODES.map(|(name, ..)| format!("{prefix}-{name}")).into();
+        let _cleanup = Cleanup { containers, network: Some(prefix.clone()) };
+        let lab = Self { topology: topology(&prefix), prefix, shells: Arc::default(), _cleanup, _turn: turn };
         println!("== {} {images:?}", lab.prefix);
-        docker_ok(&["network", "create", &lab.prefix], "").await;
+        docker_ok(&["network", "create", &lab.prefix]).await;
         join_all(
             NODES
                 .iter()
@@ -174,7 +170,7 @@ impl Lab {
         let place = ["--name", &id, "--hostname", name, "--network", &self.prefix, "--network-alias", name];
         let other = format!("alt-{name}");
         let limits = ["--network-alias", &other, "--memory=1500m", "--cpus=2", "--init", "--entrypoint=sleep"];
-        docker_ok(&[&["run", "-d"], &place[..], &limits, &[image, "infinity"]].concat(), "").await;
+        docker_ok(&[&["run", "-d"], &place[..], &limits, &[image, "infinity"]].concat()).await;
         self.put(name, "/etc/clickhouse-server/config.d/base.xml", base).await;
         self.put(name, "/etc/clickhouse-server/config.d/interserver.xml", &interserver(name)).await;
         self.put(name, "/etc/clickhouse-server/config.d/macros.xml", &macros(shard, name)).await;
@@ -235,8 +231,7 @@ impl Lab {
     }
 
     async fn background(&self, node: &str, environment: &str, command: &str) {
-        docker_ok(&["exec", "-d", "-u", "clickhouse", "-e", environment, &self.id(node), "bash", "-c", command], "")
-            .await;
+        docker_ok(&["exec", "-d", "-u", "clickhouse", "-e", environment, &self.id(node), "bash", "-c", command]).await;
     }
 
     async fn start_server(&self, node: &str) {

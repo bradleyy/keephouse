@@ -3,21 +3,18 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use keephouse_core::check::{Finding, Severity};
-use keephouse_core::sql::{Query, Rows};
+use keephouse_core::check::Severity;
 use keephouse_core::{Error, ExitCode, Refusal, Result};
 use keephouse_migrate::catchup::CatchUp;
 use keephouse_migrate::catchup::report::Remedy;
-use keephouse_migrate::generate::Schema;
-use keephouse_migrate::report::{CheckReport, Event, FORMAT, Plan, Unchecked};
+use keephouse_migrate::generate::{Answers, Schema};
+use keephouse_migrate::report::{CheckReport, Event, FORMAT, MigrationStatus, Plan, Unchecked};
 use keephouse_migrate::{Engine, Held, Listener, Options, Ruling, Set, Source, files};
-use serde::Deserialize;
 use serde_json::json;
 use tokio::time::timeout;
 
-use crate::command::{Args, Verb};
+use crate::command::{Args, Make, Verb};
 use crate::consent::{consent, listen, stop};
-use crate::gate::is_applied;
 use crate::output::Output;
 use crate::settings::Settings;
 
@@ -76,8 +73,8 @@ pub fn read(settings: &Settings) -> Result<Set> {
 ///
 /// # Errors
 /// Also when there are none.
-pub fn read_for(verb: Verb, settings: &Settings) -> Result<Set> {
-    if verb == Verb::Make {
+pub fn read_for(verb: &Verb, settings: &Settings) -> Result<Set> {
+    if matches!(verb, Verb::Make(_)) {
         // It writes the first file into a folder that does not exist yet.
         return if settings.migrations.exists() { read(settings) } else { Ok(Set::default()) };
     }
@@ -107,7 +104,10 @@ impl Run {
     /// [`Error::Refused`] when a name is wrong, or [`Error::Stopped`] before the turn of this one came.
     pub fn may_begin(&self) -> Result<()> {
         // These say it later, together with everything else that they find.
-        let says_it = self.args.check || matches!(self.args.verb, Verb::Plan | Verb::Apply | Verb::Down);
+        let says_it = matches!(
+            self.args.verb,
+            Verb::Plan { .. } | Verb::Apply { .. } | Verb::Down { .. } | Verb::Make(Make { check: true, .. })
+        );
         if !self.refusals.is_empty() && !says_it {
             return Err(Error::Refused(self.refusals.clone()));
         }
@@ -118,14 +118,12 @@ impl Run {
     }
 
     fn options(&self) -> Options {
-        let defaults = Options::default();
-        Options {
-            place: self.out.app.place(self.args.verb),
-            stop: stop(),
-            wait_for_lock: self.args.wait.unwrap_or(defaults.wait_for_lock),
-            leave_behind: self.args.leave_behind.clone(),
-            ..defaults
+        let mut options = Options { place: self.out.app.place(&self.args.name), stop: stop(), ..Options::default() };
+        if let Some(patience) = self.args.verb.patience() {
+            options.leave_behind.clone_from(&patience.leave_behind);
+            options.wait_for_lock = patience.wait.unwrap_or(options.wait_for_lock);
         }
+        options
     }
 
     /// # Errors
@@ -149,7 +147,8 @@ impl Run {
         if let Some(tenant) = &self.out.tenant {
             self.out.text(&format!("This is for {tenant}, in the database {database}."));
         }
-        consent(self.args.yes, self.args.confirm.as_deref(), self.args.json, database, destroys)?;
+        let (yes, confirm) = self.args.verb.running().map_or((false, None), |run| (run.yes, run.confirm.as_deref()));
+        consent(yes, confirm, self.args.json, database, destroys)?;
         listen(self.out.app);
         Ok(())
     }
@@ -160,6 +159,7 @@ impl Run {
     /// [`Error::Refused`] with everything that forbids it.
     pub fn show(&self, plan: &mut Plan, order: Option<&[String]>) -> Result<ExitCode> {
         plan.refusals.extend(self.refusals.iter().cloned());
+        plan.refusals.iter_mut().for_each(|refusal| self.name_tenant(&mut refusal.fix));
         // The events of a run are its JSON, and one that has nothing to do says so at its end.
         let (runs, is_empty) = (self.args.runs(), order.map_or(plan.migrations.is_empty(), <[String]>::is_empty));
         if !runs || !self.out.json && !is_empty {
@@ -197,9 +197,11 @@ impl Run {
     ///
     /// # Errors
     /// When one is missing, or a question is open.
-    pub async fn make(&self, declared: &Schema) -> Result<ExitCode> {
-        let draft = self.engine().await?.make(&self.set, None, declared, &self.args.answers).await?;
-        if self.args.check {
+    pub async fn make(&self, args: Make, declared: &Schema) -> Result<ExitCode> {
+        let answers =
+            Answers { renamed: args.renamed.into_iter().collect(), dropped: args.dropped.into_iter().collect() };
+        let draft = self.engine().await?.make(&self.set, None, declared, &answers).await?;
+        if args.check {
             let mut refusals = self.refusals.clone();
             match draft.check() {
                 Ok(_) => (),
@@ -212,47 +214,24 @@ impl Run {
             self.out.draft(&draft, None)?;
             return Ok(ExitCode::Ok);
         }
-        let file =
-            draft.write(&self.settings.migrations, self.args.subject.as_deref()).map_err(|error| match error {
-                Error::Refused(mut refusals) => {
-                    for question in refusals.iter_mut().filter(|r| r.rule == "question") {
-                        question.fix = question.fix.take().map(|fix| format!("{fix}, with --renamed or --dropped"));
-                    }
-                    Error::Refused(refusals)
+        let file = draft.write(&self.settings.migrations, args.name.as_deref()).map_err(|error| match error {
+            Error::Refused(mut refusals) => {
+                for question in refusals.iter_mut().filter(|r| r.rule == "question") {
+                    question.fix = question.fix.take().map(|fix| format!("{fix}, with --renamed or --dropped"));
                 }
-                other => other,
-            })?;
+                Error::Refused(refusals)
+            }
+            other => other,
+        })?;
         self.out.draft(&draft, file.as_deref())?;
         Ok(ExitCode::Ok)
     }
 
-    /// Whether somebody has deleted the database and created it again. The ledger is in another one and still says that
-    /// everything is applied, so a run would find nothing to do.
-    ///
-    /// # Errors
-    /// When the servers cannot be asked.
-    pub async fn emptied(&self, engine: &Engine) -> Result<Option<Refusal>> {
-        #[derive(Deserialize)]
-        struct Count {
-            tables: u32,
+    /// The engine knows no tenants, and `settle` has to be told whose database it is about.
+    fn name_tenant(&self, fix: &mut Option<String>) {
+        if let (Some(slug), Some(fix)) = (&self.out.tenant, fix) {
+            *fix = fix.replace("--not-run`", &format!("--not-run --tenant {slug}`"));
         }
-        let applied = self.applied(engine).await?;
-        if applied.is_empty() {
-            return Ok(None);
-        }
-        let query = Query::new("SELECT toUInt32(count()) AS tables FROM system.tables WHERE database = {name:String}")
-            .param("name", &self.settings.database);
-        let target = self.settings.target()?;
-        for node in &target.nodes {
-            // What is wrong with a host that does not answer is said elsewhere.
-            let Ok(count) = target.sql.query(node, &query).await.and_then(Rows::decode::<Count>) else { continue };
-            if count.iter().any(|count| count.tables > 0) {
-                return Ok(None);
-            }
-        }
-        // Migrations need not leave a table behind, so what they should have left decides.
-        let is_missing = engine.expects_tables(&self.set).await?;
-        Ok(is_missing.then(|| emptied(&self.settings.database, &applied, self.out.tenant.as_deref())))
     }
 
     /// The ClickHouse migrations that are applied, in the order of the files.
@@ -261,7 +240,7 @@ impl Run {
     /// When the servers cannot be asked.
     pub async fn applied(&self, engine: &Engine) -> Result<Vec<String>> {
         let status = engine.status(&self.set).await?;
-        Ok(status.migrations.into_iter().filter(is_applied).map(|m| m.id).collect())
+        Ok(status.migrations.into_iter().filter(MigrationStatus::is_applied).map(|m| m.id).collect())
     }
 
     /// # Errors
@@ -271,33 +250,20 @@ impl Run {
         let status = engine.status(&self.set).await?;
         self.out.status(&status)?;
         // It has shown what it was asked for, so a question that fails here is no reason to fail.
-        if let Ok(Some(refusal)) = self.emptied(&engine).await {
+        if let Ok(Some(mut refusal)) = engine.emptied(&self.set, |id| id).await {
+            self.name_tenant(&mut refusal.fix);
             self.out.warn(&format!("Warning: {refusal}"));
         }
         Ok(if status.unchecked.is_empty() { ExitCode::Ok } else { ExitCode::Failure })
     }
 
-    /// What is wrong on the side of ClickHouse. A database that was made anew counts, though its ledger is in order.
+    /// What is wrong on the side of ClickHouse.
     ///
     /// # Errors
     /// When the servers cannot be asked.
     pub async fn check(&self, engine: &Engine) -> Result<CheckReport> {
         let mut report = engine.check(&self.set).await?;
-        match self.emptied(engine).await {
-            Ok(None) => (),
-            Ok(Some(Refusal { rule, reason, fix })) => report.findings.push(Finding {
-                check: format!("migrations/{rule}"),
-                severity: Severity::Critical,
-                subject: self.settings.database.clone(),
-                message: reason,
-                evidence: Vec::new(),
-                fix,
-            }),
-            Err(error) => report.unchecked.push(Unchecked {
-                subject: format!("whether `{}` was deleted and created again", self.settings.database),
-                reason: error.to_string(),
-            }),
-        }
+        report.findings.iter_mut().for_each(|finding| self.name_tenant(&mut finding.fix));
         Ok(report)
     }
 
@@ -343,12 +309,8 @@ impl Run {
 
     /// # Errors
     /// When there is no such step, or it is still at work.
-    pub async fn settle(&self) -> Result<ExitCode> {
-        let (id, step) = (self.args.subject.as_deref().unwrap_or_default(), self.args.step);
-        let (ruling, word) = match self.args.ruling {
-            Some(Ruling::Done) => (Ruling::Done, "done"),
-            _ => (Ruling::NotRun, "not-run"),
-        };
+    pub async fn settle(&self, id: &str, step: Option<usize>, done: bool) -> Result<ExitCode> {
+        let (ruling, word) = if done { (Ruling::Done, "done") } else { (Ruling::NotRun, "not-run") };
         self.engine().await?.settle(&self.set, id, step, ruling).await?;
         let what = step.map_or_else(|| id.to_owned(), |step| format!("step {step} of {id}"));
         self.out.text(&format!("Noted: {what} counts as {word}"));
@@ -373,19 +335,6 @@ pub fn cannot_tell(reason: String) -> Unchecked {
     Unchecked { subject: "what the two databases need of each other".into(), reason }
 }
 
-fn emptied(database: &str, applied: &[String], tenant: Option<&str>) -> Refusal {
-    let reason = format!(
-        "{} applied to the database `{database}`, and nothing of that is there: it was deleted and created again",
-        if applied.len() == 1 { "1 migration is".into() } else { format!("{} migrations are", applied.len()) }
-    );
-    let tenant = tenant.map(|slug| format!(" --tenant {slug}")).unwrap_or_default();
-    let commands: Vec<String> =
-        applied.iter().rev().map(|id| format!("`kh migrate settle {id} --not-run{tenant}`")).collect();
-    let commands = commands.join(", ");
-    let fix = format!("If `{database}` is the right one, say so with {commands}, and then run this again");
-    Refusal::new("database-emptied", reason).with_fix(fix)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,7 +352,7 @@ mod tests {
             let file = folder.path().join("0001_add_events.sql");
             let text = std::fs::read_to_string(&file).unwrap();
             std::fs::write(&file, text + "CREATE TABLE events (a UInt8) ENGINE = Memory;").unwrap();
-            assert_eq!(read_for(Verb::Apply, &settings).unwrap().migrations[0].id, "0001_add_events");
+            assert_eq!(read_for(&Verb::Status, &settings).unwrap().migrations[0].id, "0001_add_events");
         }
     }
 }

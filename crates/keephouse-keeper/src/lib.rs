@@ -176,6 +176,10 @@ impl Keeper for KeeperClient {
         if raft.status != 0 {
             let why = match raft.unknown_host() {
                 Some(why) => format!("no address for this name: {why}. Make it resolve on every Keeper node"),
+                // A name server that does not know a name can take longer than that to say so.
+                None if raft.timed_out() => {
+                    format!("{}. Make the name resolve, and open this port, on every Keeper node", raft.no_connection())
+                }
                 None => format!("{}. Open this port between all Keeper nodes", raft.no_connection()),
             };
             return Err(answers.unreachable(why));

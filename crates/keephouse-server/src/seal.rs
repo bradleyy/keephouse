@@ -84,33 +84,10 @@ fn decrypt(key: &str, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    use keephouse_core::{ClusterName, NodeId, NodeState, Phase};
-
     use super::*;
 
     fn opened(key: &str, stdout: &str) -> Result<Output, Failure> {
-        let node = Node {
-            id: NodeId::new("n"),
-            cluster: ClusterName::new("test"),
-            name: "ch1".into(),
-            roles: BTreeSet::new(),
-            shard: None,
-            replica: None,
-            keeper_id: None,
-            host: "ch1".into(),
-            address: None,
-            phase: Phase::Active,
-            operation: None,
-            data_disks: None,
-            zone: None,
-            machine_type: None,
-            image: None,
-            state: NodeState::Running,
-            launched_at: None,
-            tags: BTreeMap::new(),
-        };
+        let node = Node::new("n", "test", "ch1");
         open(key, "abc", &node, Output { status: 0, stdout: stdout.into(), stderr: "outer".into(), truncated: false })
     }
 

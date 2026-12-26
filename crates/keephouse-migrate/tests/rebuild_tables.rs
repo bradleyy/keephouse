@@ -5,15 +5,13 @@ mod common;
 mod rebuild_meddler;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use common::{Scene, Wire, node, text};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{Error, Node, Result};
-use keephouse_migrate::Request;
-use rebuild_meddler::{apply_at_last, said};
+use common::{Scene, VIEW, Verdict, is_one_of, node, tap};
+use keephouse_core::Error;
+use keephouse_core::sql::{Query, Sql};
+use rebuild_meddler::{apply, apply_at_last, said};
 
 /// Insert through one host again and again, in the shape of an existing table, until told to stop.
 fn keep_writing(scene: &Scene, host: usize, sql: String, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<u64> {
@@ -265,30 +263,6 @@ async fn a_replicated_database_works_too() {
     }
 }
 
-/// Stops a server right before a statement with this text is sent.
-struct Killer {
-    wire: Wire,
-    servers: &'static common::Servers,
-    text: &'static str,
-    host: usize,
-    killed: AtomicBool,
-}
-
-#[async_trait]
-impl Sql for Killer {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.wire.query(node, query).await
-    }
-
-    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
-        if text(query).contains(self.text) && !self.killed.swap(true, Ordering::SeqCst) {
-            let (servers, host) = (self.servers, self.host);
-            tokio::task::spawn_blocking(move || servers.kill(host)).await.unwrap();
-        }
-        self.wire.execute(node, query).await
-    }
-}
-
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn a_host_may_go_away_and_come_back() {
@@ -306,9 +280,7 @@ async fn a_host_may_go_away_and_come_back() {
         let scene = Scene::alone(&format!("rebuild_kill{number}")).await;
         scene.file(
             "0001_t.sql",
-            "CREATE TABLE t (id UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY id;
-             CREATE TABLE seen (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
-             CREATE MATERIALIZED VIEW reader TO seen AS SELECT id FROM t;",
+            &format!("CREATE TABLE t (id UInt64, s String) ENGINE = ReplicatedMergeTree ORDER BY id;\n{VIEW}"),
         );
         scene.apply().await.unwrap();
         for host in [1, 2] {
@@ -321,18 +293,21 @@ async fn a_host_may_go_away_and_come_back() {
             "-- rebuild\nCREATE TABLE t (id UInt64, s String) ENGINE = ReplicatedMergeTree \
                                     PARTITION BY id % 4 ORDER BY (s, id);",
         );
-        let wire = scene.wire();
-        let killer = Arc::new(Killer { wire, servers: scene.servers(), text, host, killed: AtomicBool::new(false) });
-        let mut target = scene.target(Arc::new(scene.wire()));
-        target.sql = killer;
-        let engine = scene.engine_with(target, scene.options()).await;
-        let answer = engine.apply(&scene.set(), &Request::default(), None).await;
+        // The server stops right before the statement is sent.
+        let (servers, left) = (scene.servers(), AtomicUsize::new(1));
+        let kills = tap(Arc::new(scene.wire()), move |_, query| {
+            if !is_one_of(query, text, &left) {
+                return Verdict::Passes;
+            }
+            let killed = tokio::task::spawn_blocking(move || servers.kill(host));
+            Verdict::Waits(Box::pin(async { killed.await.unwrap() }))
+        });
+        let answer = apply(&scene, kills).await;
         assert!(answer.is_err(), "{text}: {answer:?}");
         // The other host goes on taking rows while nobody is there to run the command again.
         let insert = Query::new("INSERT INTO t SETTINGS async_insert = 0 VALUES (5000, 'alone')");
         let alone = scene.wire().execute(&node(&format!("ch{}", 3 - host)), &insert).await;
         assert!(alone.is_ok(), "{text}: {alone:?}");
-        let servers = scene.servers();
         tokio::task::spawn_blocking(move || servers.revive(host)).await.unwrap();
         apply_at_last(&scene).await;
         scene.sync("t").await;

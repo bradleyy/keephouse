@@ -1,0 +1,30 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FindNodes",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeInstances", "ec2:DescribeInstanceTypes", "ec2:DescribeVolumes"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "RunOnClusterNodes",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+      "Condition": { "StringEquals": { "ssm:resourceTag/keephouse:cluster": "CLUSTER" } }
+    },
+    {
+      "Sid": "RunShellScriptsOnly",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ssm:REGION::document/AWS-RunShellScript"
+    },
+    {
+      "Sid": "FollowCommands",
+      "Effect": "Allow",
+      "Action": ["ssm:GetCommandInvocation", "ssm:CancelCommand"],
+      "Resource": "*"
+    }
+  ]
+}

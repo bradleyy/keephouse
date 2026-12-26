@@ -6,38 +6,30 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use common::docker;
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{Error, Node, Result};
+use common::{Verdict, broken, docker, tap};
+use keephouse_core::sql::Query;
 use keephouse_migrate::cluster::Target;
 use keephouse_migrate::connect::by_address;
-use keephouse_migrate::{Engine, Goal, Options, Request, Route, Set, Source};
+use keephouse_migrate::{Engine, Goal, Options, Request, Route, Ruling, Set, Source};
 use keephouse_server::Credentials;
-
-struct Server(String);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        docker(&["rm", "-f", "-v", &self.0]);
-    }
-}
+use keephouse_testkit::docker::Cleanup;
 
 /// Start it and connect to it.
-async fn engine(version: &str) -> (Server, Engine) {
+async fn engine(version: &str) -> (Cleanup, Engine) {
     let (server, address) = start(version);
     let credentials = Credentials::new("default", None).unwrap();
     let engine = connect(|| by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap()).await;
     (server, engine)
 }
 
-fn start(version: &str) -> (Server, String) {
+fn start(version: &str) -> (Cleanup, String) {
     let base = std::env::var("KH_TEST_PREFIX").unwrap_or_else(|_| "kh-test-migrate".into());
-    let server = Server(format!("{base}-{}", uuid::Uuid::new_v4().simple()));
+    let name = format!("{base}-{}", uuid::Uuid::new_v4().simple());
+    let server = Cleanup::of(&name);
     let image = format!("clickhouse/clickhouse-server:{version}");
     let limits = ["--memory=1500m", "--cpus=2", "-p", "127.0.0.1::8123", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1"];
-    docker(&[&["run", "-d", "--name", &server.0], &limits[..], &[&image]].concat());
-    let port = docker(&["port", &server.0, "8123/tcp"]);
+    docker(&[&["run", "-d", "--name", &name], &limits[..], &[&image]].concat());
+    let port = docker(&["port", &name, "8123/tcp"]);
     let address = format!("http://127.0.0.1:{}", port.lines().next().unwrap().rsplit(':').next().unwrap());
     (server, address)
 }
@@ -88,6 +80,39 @@ async fn one_server_needs_no_cluster() {
     }
 }
 
+/// The ledger is in another database, so it still says that everything is applied.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_database_that_was_made_anew_is_not_up_to_date() {
+    let (_server, address) = start(&common::version());
+    let credentials = Credentials::new("default", None).unwrap();
+    let target = || by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap();
+    let engine = connect(target).await;
+    let run = async |sql: &str| target().sql.execute(&target().nodes[0], &Query::new(sql)).await.unwrap();
+    let (_folder, set) = set("CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id;");
+    let latest = Request::default();
+    let refusals = async || engine.plan(&set, &latest).await.unwrap().refusals;
+    engine.apply(&set, &latest, None).await.unwrap();
+    assert_eq!(refusals().await, []);
+
+    run("DROP TABLE a SYNC").await;
+    let found = refusals().await;
+    assert!(found.len() == 1 && found[0].rule == "database-emptied", "{found:?}");
+    let fix = found[0].fix.as_deref().unwrap();
+    assert!(fix.contains("`kh migrate settle 0001_all --not-run`"), "{fix}");
+    assert!(engine.apply(&set, &latest, None).await.is_err());
+    let report = engine.check(&set).await.unwrap();
+    assert!(report.findings.iter().any(|f| f.check == "migrations/database-emptied"), "{report:?}");
+    // Who says that it is applied needs no table.
+    engine.settle(&set, "0001_all", None, Ruling::NotRun).await.unwrap();
+    engine.settle(&set, "0001_all", None, Ruling::Done).await.unwrap();
+    assert_eq!(refusals().await, []);
+
+    engine.settle(&set, "0001_all", None, Ruling::NotRun).await.unwrap();
+    assert_eq!(engine.apply(&set, &latest, None).await.unwrap(), ["0001_all"]);
+    assert_eq!(refusals().await, []);
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn an_old_server_is_not_changed() {
@@ -98,30 +123,6 @@ async fn an_old_server_is_not_changed() {
     assert!(plan.refusals[0].reason.contains("25.8."), "{:?}", plan.refusals);
     assert!(engine.apply(&set, &Request::default(), None).await.is_err());
     assert_eq!(engine.status(&set).await.unwrap().migrations.len(), 1);
-}
-
-/// The connection breaks at once, and a proxy hands the INSERT to the server a little later.
-struct Late {
-    sql: Arc<dyn Sql>,
-    late: Arc<Mutex<Option<Duration>>>,
-}
-
-#[async_trait]
-impl Sql for Late {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.sql.query(node, query).await
-    }
-
-    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
-        let late = if query.sql.starts_with("INSERT INTO t") { self.late.lock().unwrap().take() } else { None };
-        let Some(late) = late else { return self.sql.execute(node, query).await };
-        let (sql, to, query) = (self.sql.clone(), node.clone(), query.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(late).await;
-            let _ = sql.execute(&to, &query).await;
-        });
-        Err(Error::Sql { node: node.name.clone(), code: None, message: "the connection broke".into() })
-    }
 }
 
 /// Nothing drops the second copy of an INSERT into a table without replication.
@@ -136,10 +137,22 @@ async fn a_statement_that_arrives_late_is_not_sent_twice() {
     drop(connect(plain).await);
     plain().sql.execute(&node, &Query::new("CREATE DATABASE app")).await.unwrap();
     let credentials = credentials.clone().in_database("app").unwrap();
+    // The connection breaks at once, and a proxy hands the INSERT to the server this much later.
     let late = Arc::new(Mutex::new(None));
     let engine = connect(|| {
         let target = by_address(std::slice::from_ref(&address), None, None, &credentials).unwrap();
-        Target { sql: Arc::new(Late { sql: target.sql.clone(), late: late.clone() }), ..target }
+        let (proxy, late) = (target.sql.clone(), late.clone());
+        let sql = tap(target.sql.clone(), move |node, query| {
+            let late = if query.sql.starts_with("INSERT INTO t") { late.lock().unwrap().take() } else { None };
+            let Some(late) = late else { return Verdict::Passes };
+            let (proxy, to, query) = (proxy.clone(), node.clone(), query.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(late).await;
+                let _ = proxy.execute(&to, &query).await;
+            });
+            Verdict::FailsBefore(broken(node))
+        });
+        Target { sql, ..target }
     })
     .await;
     assert_eq!(engine.cluster().database(), "app");
