@@ -68,6 +68,8 @@ installed() {
 }
 names() { installed | cut -d ' ' -f 1; }
 is_cut_off() { installed | grep -qv ' installed$'; }
+# Every question below would take an empty list for "nothing is missing".
+if [ -z "$(installed)" ]; then fail "$manager does not say which ClickHouse packages are installed"; fi
 
 # apt gives a file its name when it is complete. dnf does not.
 has_file() {
