@@ -169,7 +169,7 @@ impl Lab {
         let id = self.id(name);
         let place = ["--name", &id, "--hostname", name, "--network", &self.prefix, "--network-alias", name];
         let other = format!("alt-{name}");
-        let limits = ["--network-alias", &other, "--memory=1500m", "--cpus=2", "--init", "--entrypoint=sleep"];
+        let limits = ["--network-alias", &other, "--memory=2500m", "--cpus=2", "--init", "--entrypoint=sleep"];
         docker_ok(&[&["run", "-d"], &place[..], &limits, &[image, "infinity"]].concat()).await;
         self.put(name, "/etc/clickhouse-server/config.d/base.xml", base).await;
         self.put(name, "/etc/clickhouse-server/config.d/interserver.xml", &interserver(name)).await;
@@ -550,7 +550,7 @@ const BASE: &str = "<clickhouse>
     <skip_binary_checksum_checks>1</skip_binary_checksum_checks>
     <keep_alive_timeout>3</keep_alive_timeout>
     <shutdown_wait_unfinished>5</shutdown_wait_unfinished>
-    <max_server_memory_usage>1300000000</max_server_memory_usage>
+    <max_server_memory_usage>2200000000</max_server_memory_usage>
     <mark_cache_size>16777216</mark_cache_size>
     <background_pool_size>4</background_pool_size>
     <merge_tree>
