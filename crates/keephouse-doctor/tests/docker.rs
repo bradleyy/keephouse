@@ -369,9 +369,10 @@ async fn story(image: &str) {
     let report = full_report(&cx, "after the faults").await;
     assert_ne!(report.exit_code(Severity::Critical), ExitCode::Ok);
     for name in ["ch3", "ch4"] {
-        // One entry for the checks that ask the server, and at most one more for each other way to ask.
+        // One entry for the checks that ask the server, at most one more for each other way to ask, and one for what ran
+        // out of time.
         let entries = report.unchecked.iter().filter(|gap| gap.places.iter().any(|place| place == name)).count();
-        assert!((1..=4).contains(&entries), "{name} is in {entries} entries");
+        assert!((1..=5).contains(&entries), "{name} is in {entries} entries");
     }
 
     // Its process is there and its port is open, so this is no refused connection.
