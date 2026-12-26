@@ -4,7 +4,7 @@
 use keephouse_testkit::docker::blocking;
 
 use super::*;
-use crate::common::in_node;
+use crate::common::{LastMoment, in_node};
 
 on_versions! {
     [OLDEST MIDDLE NEWEST]
@@ -72,14 +72,9 @@ async fn rows_that_come_at_the_very_end_are_not_destroyed(version: &str) {
     with_tables(&cluster, 1).await;
     cluster.sql("s1r1", "CREATE TABLE app.notes ON CLUSTER sim (id UInt64) ENGINE = MergeTree ORDER BY id").await;
     // Between the last look at the tables and the order to stop.
-    let world = cluster.clone();
-    let insert = tokio::spawn(async move {
-        let insert = "until [ -e /run/keephouse/clickhouse-server.stopped-by ]; do sleep 0.02; done
-            curl -sS --fail-with-body http://127.0.0.1:8124/ -d 'INSERT INTO app.notes VALUES (1)' && echo written";
-        world.shell("s1r4", insert).await
-    });
-    let refused = remove(&cluster, "s1r4", RemovalPolicy::default()).await;
-    assert_eq!(insert.await.unwrap(), "written");
+    let insert = "curl -sS --fail-with-body http://127.0.0.1:8124/ -d 'INSERT INTO app.notes VALUES (1)'";
+    let cx = OpCx { exec: Arc::new(LastMoment(cluster.clone(), insert)), ..cluster.op_cx() };
+    let refused = remove_with(cx, "s1r4", RemovalPolicy::default()).await;
     let text = refused.as_ref().unwrap_err().to_string();
     assert!(text.contains("app.notes (written at the very end)") && !text.contains("app.counted"), "{text}");
     assert_eq!(rules(refused), ["unreplicated-data"]);
@@ -152,6 +147,10 @@ async fn a_part_that_only_the_dead_node_had_is_given_up_by_number(version: &str)
         cluster.sql(peer, "SYSTEM STOP FETCHES app.events").await;
     }
     cluster.sql("s1r4", "INSERT INTO app.events SELECT number + 100, 'only here' FROM numbers(10)").await;
+    // What the view made of them is to be everywhere.
+    for peer in peers {
+        cluster.sql(peer, "SYSTEM SYNC REPLICA app.per_kind").await;
+    }
     cluster.kill("s1r4").await;
     cluster.eventually("s1r1", "SELECT max(active_replicas) FROM system.replicas", "3").await;
     for peer in peers {

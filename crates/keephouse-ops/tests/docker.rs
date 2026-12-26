@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{Docker, on_versions, rules};
+use common::{Docker, LastMoment, on_versions, rules};
 use keephouse_core::event::{Event, EventSink};
-use keephouse_core::exec::{NodeExec, Output, Script};
+use keephouse_core::exec::NodeExec;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::keeper::Keeper as _;
 use keephouse_core::lease::FREE;
@@ -69,23 +69,6 @@ impl EventSink for Warnings {
         if let Event::Warning { message } = event {
             self.0.lock().unwrap().push(message);
         }
-    }
-}
-
-/// Runs something on the machine in the last moment before the order to stop.
-struct LastMoment(Docker, &'static str);
-
-#[async_trait]
-impl NodeExec for LastMoment {
-    async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
-        if script.label == "stop clickhouse-server" {
-            self.0.shell(&node.name, self.1).await;
-        }
-        NodeExec::run(&self.0, node, script).await
-    }
-
-    async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
-        self.0.put_file(node, path, contents, mode, owner).await
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
@@ -262,7 +262,9 @@ impl Cluster {
     /// Ask until the answer is `expected`.
     pub async fn until(&self, node: &Node, sql: &str, expected: &str) {
         let mut last = String::new();
-        for _ in 0..240 {
+        // Two rounds in which ClickHouse waits half a minute before it tries again, on a slow machine.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(180) {
             last = self.value(node, sql).await;
             if last == expected {
                 return;

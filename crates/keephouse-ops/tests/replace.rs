@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use common::clients::{
     Clients, DURABLE_KINDS, HOSTS, KEEPERS, KINDS, first_keeper_node, in_traffic, setup, with_tables,
 };
-use common::killer::{Killer, Watch};
+use common::killer::Killer;
 use common::{Docker, Idle, Names, on_versions, rules};
 use futures_util::future::join_all;
 use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
@@ -602,10 +602,8 @@ async fn a_server_comes_back(version: &str) {
             }
         }
     };
-    let cx = on_local_disks(&cluster);
-    let cx = OpCx { events: Arc::new(Watch(cx.events.clone(), events)), ..cx };
-    let command = replacing(operation.clone(), policy);
-    let (refused, ()) = tokio::join!(command(cx), comes_back);
+    let mut killer = killer(&cluster, on_local_disks);
+    let (refused, ()) = tokio::join!(killer.patiently(replacing(operation.clone(), policy), events), comes_back);
     assert_eq!(rules(refused), ["server-is-back"]);
     assert_eq!(cluster.nodes().await.iter().filter(|n| n.state == NodeState::Running).count(), 4);
 
@@ -618,7 +616,6 @@ async fn a_server_comes_back(version: &str) {
             sleep(Duration::from_millis(300)).await;
         }
     });
-    let mut killer = killer(&cluster, on_local_disks);
     killer.run(replacing(operation, RemovalPolicy::default())).await.unwrap();
     assert!(!watcher.is_finished(), "{:?}", watcher.await);
     watcher.abort();

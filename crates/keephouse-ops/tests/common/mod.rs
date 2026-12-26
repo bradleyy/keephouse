@@ -701,3 +701,20 @@ impl Cloud for Docker {
         .await
     }
 }
+
+/// Runs something on the machine in the last moment before the order to stop.
+pub struct LastMoment(pub Docker, pub &'static str);
+
+#[async_trait]
+impl NodeExec for LastMoment {
+    async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
+        if script.label == "stop clickhouse-server" {
+            self.0.shell(&node.name, self.1).await;
+        }
+        NodeExec::run(&self.0, node, script).await
+    }
+
+    async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
+        self.0.put_file(node, path, contents, mode, owner).await
+    }
+}

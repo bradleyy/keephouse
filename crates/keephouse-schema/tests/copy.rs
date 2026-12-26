@@ -480,7 +480,10 @@ async fn objects_in_keeper_are_not_copied(images: [&'static str; 2]) {
         CREATE TABLE db.t_local (id UInt64) ENGINE = Null",
         )
         .await;
-    cluster.until(&same, "SELECT count() FROM system.users WHERE name = 'in_keeper'", "1").await;
+    for there in ["users WHERE name = 'in_keeper'", "named_collections WHERE name = 'nc'", "functions WHERE name = 'f'"]
+    {
+        cluster.until(&same, &format!("SELECT count() FROM system.{there}"), "1").await;
+    }
 
     let inventory = Inventory::read(&cluster, &source, Secrets::Avoid).await.unwrap();
     let stored = |name: &str| inventory.objects.iter().find(|object| object.key.name == name).unwrap().stored;
