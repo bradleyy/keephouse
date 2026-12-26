@@ -66,7 +66,7 @@ impl Ensemble {
         let members = self.members().to_vec();
         let (mut by_host, mut machines) = (BTreeMap::new(), BTreeMap::new());
         let (mut unclear, mut doubts) = (BTreeMap::new(), Vec::new());
-        let places = look.places(members.iter().map(|m| (m.host.as_str(), ""))).await;
+        let places = look.places(members.iter().map(|m| m.host.as_str())).await;
         for member in &members {
             match places.of(&member.host) {
                 Place::Machine(node) => {
@@ -566,7 +566,7 @@ pub(super) async fn config_files(look: &Look<'_>) -> Seen {
     };
     let members = ensemble.members();
     let named: BTreeSet<&str> = files.iter().flat_map(|(_, files)| files).flat_map(File::hosts).collect();
-    let hosts = Hosts { ensemble: &ensemble, places: look.places(named.into_iter().map(|host| (host, ""))).await };
+    let hosts = Hosts { ensemble: &ensemble, places: look.places(named).await };
     let mut findings = Vec::new();
     for (node, files) in &files {
         let raft: Vec<_> = files.iter().filter_map(|f| Some((&f.path, f.raft.as_ref()?))).collect();

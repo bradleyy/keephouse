@@ -1,11 +1,12 @@
 //! Who each server thinks it is, who its peers think it is, and what its machine's tags say.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use keephouse_core::check::{Finding, Severity};
 use keephouse_core::sql::Query;
 use keephouse_core::{Error, Node, Phase, Result};
-use keephouse_server::system::ClusterMember;
+use keephouse_server::system::{self, ClusterMember};
 use serde::Deserialize;
 
 use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback};
@@ -111,7 +112,7 @@ pub(super) async fn remote_servers(look: &Look<'_>) -> Seen {
     let (answers, mut gaps) = look.servers_say(|node| look.hosts(node)).await;
     let known: Vec<_> = answers.iter().map(|(node, hosts)| (*node, hosts.as_slice())).collect();
     let lines = known.iter().flat_map(|(_, hosts)| hosts.iter());
-    let places = look.places(lines.map(|h| (h.host_name.as_str(), h.host_address.as_str()))).await;
+    let places = look.places(lines.map(|h| h.host_name.as_str())).await;
     // While a machine comes or goes, the servers read the new list one after the other.
     let mut passing = judge_differences(&known);
     let mut findings = Vec::new();
@@ -149,7 +150,14 @@ pub(super) async fn remote_servers(look: &Look<'_>) -> Seen {
             unclear.insert(why);
             continue;
         }
-        passing.extend(judge_own_place(node, &own));
+        if own.iter().any(|h| h.is_local) {
+            continue;
+        }
+        let address = match own.first() {
+            Some(own) => address_of(look, node, &own.host_name).await,
+            None => Ok(String::new()),
+        };
+        passing.push(judge_own_place(node, own.first().copied(), address));
     }
     for why in unclear {
         gaps.add("", why);
@@ -217,34 +225,39 @@ fn judge_differences(servers: &[(&Node, &[ClusterMember])]) -> Vec<Finding> {
     findings
 }
 
-/// `ON CLUSTER` runs on a server only when the server recognises itself in the list.
-fn judge_own_place(node: &Node, own: &[&ClusterMember]) -> Option<Finding> {
-    if own.iter().any(|h| h.is_local) {
-        return None;
-    }
+async fn address_of(look: &Look<'_>, node: &Node, host: &str) -> Result<String> {
+    let asked = system::address_of(&*look.cx.sql, node, host);
+    let late = |_| Error::Other("no answer within 5 s".into());
+    tokio::time::timeout(Duration::from_secs(5), asked).await.map_err(late)?
+}
+
+/// `ON CLUSTER` runs on a server only when the server recognises itself in the list. `own` is its line there, and
+/// `address` what the server finds for the host in it.
+fn judge_own_place(node: &Node, own: Option<&ClusterMember>, address: Result<String>) -> Finding {
     let severity = if node.phase == Phase::Active { Severity::Warning } else { Severity::Info };
-    let Some(own) = own.first() else {
-        return Some(finding(
+    let Some(own) = own else {
+        return finding(
             severity,
             &node.name,
             "the server is not in its own remote_servers, so ON CLUSTER statements and Distributed queries leave it out",
             vec![format!("no line names {}", node.host)],
             "Add the node to remote_servers on every node",
-        ));
+        );
     };
     let name = format!("{}:{}", own.host_name, own.port);
-    let leads = match &*own.host_address {
-        "" => format!("the server finds no address for {name}"),
-        address => format!("{name} resolved to {address}, which is not an address of this server"),
+    let leads = match address.as_deref() {
+        Ok("") => format!("the server finds no address for {name}"),
+        Ok(address) => format!("{name} resolved to {address}, which is not an address of this server"),
+        Err(error) => format!("the server did not say where {name} leads: {error}"),
     };
-    Some(finding(
+    finding(
         severity,
         &node.name,
         "the server does not recognise itself in remote_servers, so it runs no ON CLUSTER statement",
         vec![leads],
         "The name must resolve to the machine itself, and the port must be the server's tcp_port. Correct the name service, \
          then restart the server",
-    ))
+    )
 }
 
 pub(super) async fn tags(look: &Look<'_>) -> Seen {
@@ -333,7 +346,8 @@ async fn is_another_name(look: &Look<'_>, node: &Node, hosts: &[ClusterMember]) 
     let own = hosts.iter().filter(|h| h.is_local).map(|h| h.host_name.clone());
     let names: BTreeSet<_> = own.chain([node.host.clone()]).collect();
     let addresses = look.addresses(names.clone()).await?;
-    let tagged = addresses.get(&node.host).cloned().unwrap_or_default();
+    let mut tagged = addresses.get(&node.host).cloned().unwrap_or_default();
+    tagged.extend(node.address.clone());
     if addresses.iter().any(|(host, found)| *host != node.host && !found.is_disjoint(&tagged)) {
         return Ok(true);
     }
@@ -348,8 +362,7 @@ fn judge_host_tag(node: &Node, hosts: &[ClusterMember]) -> Option<Finding> {
     // The stock configuration has a cluster of `localhost`, which is every machine's name for itself.
     let local = |h: &&ClusterMember| h.is_local && h.host_name != "localhost" && !is_loopback(&h.host_name);
     let own: BTreeSet<_> = hosts.iter().filter(local).map(|h| h.host_name.as_str()).collect();
-    let resolved = hosts.iter().filter(local).any(|h| Some(&h.host_address) == node.address.as_ref());
-    if own.is_empty() || own.contains(node.host.as_str()) || resolved {
+    if own.is_empty() || own.contains(node.host.as_str()) || node.address.as_deref().is_some_and(|a| own.contains(a)) {
         return None;
     }
     let own = own.into_iter().collect::<Vec<_>>().join(", ");
@@ -414,7 +427,6 @@ mod tests {
             shard_num: 1,
             replica_num: 1,
             host_name: host.into(),
-            host_address: "127.0.0.1".into(),
             port: 9000,
             is_local: true,
             internal_replication: true,
@@ -424,13 +436,12 @@ mod tests {
     #[test]
     fn a_server_that_does_not_find_itself_says_what_its_name_leads_to() {
         let node = SimCluster::shape(1, 2).build().node("s1r1");
-        assert_eq!(judge_own_place(&node, &[&line("s1r1")]), None);
-        let evidence = |address: &str| {
-            let own = ClusterMember { host_address: address.into(), is_local: false, ..line("s1r1") };
-            judge_own_place(&node, &[&own]).unwrap().evidence.join("; ")
-        };
-        assert_eq!(evidence("10.0.0.9"), "s1r1:9000 resolved to 10.0.0.9, which is not an address of this server");
-        assert_eq!(evidence(""), "the server finds no address for s1r1:9000");
+        let evidence = |address| judge_own_place(&node, Some(&line("s1r1")), address).evidence.join("; ");
+        let found = evidence(Ok("10.0.0.9".into()));
+        assert_eq!(found, "s1r1:9000 resolved to 10.0.0.9, which is not an address of this server");
+        assert_eq!(evidence(Ok(String::new())), "the server finds no address for s1r1:9000");
+        let silent = evidence(Err(Error::Other("no answer".into())));
+        assert_eq!(silent, "the server did not say where s1r1:9000 leads: no answer");
     }
 
     #[test]
