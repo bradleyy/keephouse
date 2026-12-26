@@ -615,6 +615,14 @@ impl Cloud for Docker {
 
     async fn point_name(&self, host: &str, id: &NodeId) -> Result<NameUpdate> {
         let (network, host, id) = (self.0.prefix.clone(), host.to_owned(), id.clone());
+        // A run that goes on sets the name again. The machine gets another address each time that it is put back into the
+        // network, and ClickHouse then does not know itself for a while.
+        let networks = docker_ok(&["inspect", "-f", "{{json .NetworkSettings.Networks}}", id.as_str()]).await;
+        let networks: serde_json::Value = serde_json::from_str(&networks).unwrap();
+        let names = networks[&network]["Aliases"].as_array();
+        if names.is_some_and(|names| names.iter().any(|name| *name == host)) {
+            return Ok(NameUpdate::Updated);
+        }
         to_the_end(async move {
             docker_ok(&["network", "disconnect", &network, id.as_str()]).await;
             docker_ok(&["network", "connect", "--alias", &host, &network, id.as_str()]).await;
