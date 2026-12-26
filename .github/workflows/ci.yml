@@ -106,7 +106,7 @@ jobs:
         run: |
           docker ps --all
           df --human-readable /
-          sudo dmesg | grep -i 'killed process' || true
+          sudo dmesg | grep -i --before-context=50 'killed process' || true
 
   # These are workspaces of their own, so that the dependencies of Cot and rustango stay out of kh.
   adapters:
