@@ -14,10 +14,11 @@ use keephouse_ops::begin::OperationId;
 use keephouse_ops::observe::Service;
 use keephouse_ops::replace::Setup;
 use keephouse_ops::steps::{AddKeeper, Launch, Mark, MoveName, StartService, UpdateClusterLists, WaitBoot};
+use keephouse_testkit::docker::docker;
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
-use super::Docker;
+use super::{Docker, in_node};
 
 /// The machines here configure themselves and do not run this. It is made all the same, because that checks it.
 pub fn setup() -> Setup<'static> {
@@ -157,12 +158,25 @@ impl Clients {
         let (balancer, stop) = (cluster.clone(), clients.stop.clone());
         clients.tasks.push(tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                let now = in_traffic(&balancer).await;
-                if now != known {
-                    let write =
-                        format!("echo '{now}' >/tmp/client/new; mv /tmp/client/new /tmp/client/traffic\n{NOTE_LIST}");
-                    balancer.shell(on, &write).await;
-                    known = now;
+                let tell = async {
+                    let now = in_traffic(&balancer).await;
+                    if now == known {
+                        return;
+                    }
+                    let write = format!(
+                        "set -e; echo '{now}' >/tmp/client/new; mv /tmp/client/new /tmp/client/traffic\n{NOTE_LIST}"
+                    );
+                    let on = balancer.node(on).await.id;
+                    let told = docker(&in_node(on.as_str(), &["bash", "-c", &write]), "").await;
+                    // Else the clients would go on with the old list.
+                    if told.success() {
+                        known = now;
+                    } else {
+                        eprintln!("---- the clients did not get their list: {} {} ----", told.status, told.stderr);
+                    }
+                };
+                if timeout(Duration::from_secs(10), tell).await.is_err() {
+                    eprintln!("---- Docker does not answer the load balancer ----");
                 }
                 sleep(Duration::from_millis(300)).await;
             }
@@ -210,7 +224,7 @@ impl Clients {
             assert!(is_expected, "a client got an error: {failed}\n{lists:#?}");
         }
         let asked = written.len() + reads.len();
-        assert!(failed.len() * 100 <= asked, "{} requests failed, and {asked} did not", failed.len());
+        assert!(failed.len() * 100 <= asked, "{} requests failed, and {asked} did not\n{lists:#?}", failed.len());
         reads.sort();
         reads.dedup();
         reads
