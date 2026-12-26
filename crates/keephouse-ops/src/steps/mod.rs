@@ -249,6 +249,28 @@ pub(crate) fn words(error: &Error) -> String {
     if matches!(error, Error::Refused(_) | Error::Halted { .. }) { error.to_string() } else { brief(error) }
 }
 
+/// Repeats work that does no harm twice, while a server is without Keeper. When the Keeper that it talks to dies, it ends
+/// everything that waits for a replica, and finds another one a moment later.
+pub(crate) async fn despite_keeper_loss<Fut>(work: impl Fn() -> Fut) -> Result<()>
+where
+    Fut: Future<Output = Result<()>>,
+{
+    const NO_ZOOKEEPER: i32 = 225;
+    const ABORTED: i32 = 236;
+    const TABLE_IS_READ_ONLY: i32 = 242;
+    const KEEPER_EXCEPTION: i32 = 999;
+    // Each try can take long, so they are counted and not timed.
+    for _ in 0..12 {
+        match work().await {
+            Err(Error::Sql { code: Some(NO_ZOOKEEPER | ABORTED | TABLE_IS_READ_ONLY | KEEPER_EXCEPTION), .. }) => {
+                sleep(5 * SECOND).await;
+            }
+            done => return done,
+        }
+    }
+    work().await
+}
+
 /// Look every `every` until nothing is missing. `look` returns what still is. An error counts as
 /// "unknown yet", except [`halt`] and a lost lock. What is missing is shown while it lasts.
 async fn until<Fut>(

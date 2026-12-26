@@ -3,11 +3,13 @@ mod bucket;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bucket::{Held, JOB, add_proxy, add_table, restart, servers, until_runs, with_bucket, world};
 use keephouse_core::lease::Lock;
 use keephouse_core::plan::{Danger, StopFlag};
+use keephouse_core::sql::Rows;
 use keephouse_core::{ClusterName, Error, Refusal};
 use keephouse_testkit::state::State;
 use keephouse_testkit::{Fault, Kind as Call, On, SimCluster, crash_everywhere};
@@ -245,6 +247,23 @@ async fn every_shard_is_synced_and_flushed_before_its_backup() {
     assert_eq!(journal.count("execute BACKUP DATABASE `app`, TABLE system.`functions`, TABLE system.`users` TO"), 2);
 }
 
+/// The Keeper beside a server that dies may be the one that the others talk to.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_loses_its_keeper_for_a_moment_makes_the_backup_all_the_same() {
+    for (fails, works) in [(3, true), (u32::MAX, false)] {
+        let sim = with_bucket(1, 2);
+        let asked = AtomicU32::new(0);
+        sim.on_sql("SYSTEM SYNC REPLICA ... LIGHTWEIGHT", move |ask, _| match asked.fetch_add(1, Ordering::Relaxed) {
+            0 => Err(ask.sql_error(236, "Shutdown is called for table")),
+            n if n < fails => Err(ask.sql_error(242, "Table is in readonly mode")),
+            _ => Ok(Rows::default()),
+        });
+        let done = full(sim.clone()).await;
+        assert_eq!(done.is_ok(), works, "{done:?}");
+        assert_eq!(sim.journal().count("execute BACKUP"), usize::from(works));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_server_that_is_not_behind_comes_first() {
     let sim = with_bucket(2, 2);
@@ -373,7 +392,7 @@ async fn a_limit_for_clients_does_not_end_what_comes_before_a_backup() {
             if query.settings.get("max_execution_time").is_none_or(|limit| limit != "0") {
                 return Err(ask.sql_error(159, "Timeout exceeded"));
             }
-            Ok(keephouse_core::sql::Rows::default())
+            Ok(Rows::default())
         });
     }
     full(sim.clone()).await.unwrap();

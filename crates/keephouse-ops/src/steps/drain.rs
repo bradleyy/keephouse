@@ -16,7 +16,10 @@ use keephouse_server::system;
 use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 
-use super::{Leaving, MINUTE, SECOND, Target, blocked_by, done_when, halt, leaving, patiently, refusals_of, until};
+use super::{
+    Leaving, MINUTE, SECOND, Target, blocked_by, despite_keeper_loss, done_when, halt, leaving, patiently, refusals_of,
+    until,
+};
 use crate::begin::OperationId;
 use crate::observe::{Listeners, PATIENCE, listeners, observe_removal, or_late, shard_peers};
 use crate::scale::is_half_made;
@@ -762,5 +765,5 @@ async fn fetch_all(cx: &OpCx, peer: &Node, tables: &[system::Replica]) -> Result
 async fn sync(cx: &OpCx, on: &Node, table: &system::Replica, from: &str) -> Result<()> {
     let name = format!("{}.{}", ident(&table.database), ident(&table.table));
     let sync = Query::new(format!("SYSTEM SYNC REPLICA {name} LIGHTWEIGHT{from}")).with_timeout(10 * MINUTE);
-    cx.sql.execute(on, &sync).await
+    despite_keeper_loss(|| cx.sql.execute(on, &sync)).await
 }
