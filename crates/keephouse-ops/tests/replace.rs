@@ -542,7 +542,9 @@ async fn a_lost_replica(version: &str) {
     sleep(Duration::from_secs(4)).await;
     cluster.sql("s1r1", "SYSTEM SYNC REPLICA app.events").await;
     for peer in ["s1r2", "s1r3"] {
-        cluster.sql(peer, "SYSTEM SYNC REPLICA app.events").await;
+        for table in ["app.events", "app.per_kind"] {
+            cluster.sql(peer, &format!("SYSTEM SYNC REPLICA {table}")).await;
+        }
         cluster.sql(peer, "SYSTEM STOP FETCHES app.per_kind").await;
     }
     // Into a table that no client uses, so that this part stays one of its own.
