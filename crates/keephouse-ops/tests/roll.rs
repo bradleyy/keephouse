@@ -1114,7 +1114,8 @@ impl AmazonLinux {
         told.lines().next_back() == Some("done")
     }
 
-    /// Kill the installation as soon as rpm knows that many of the new packages.
+    /// Kill the installation as soon as rpm knows that many of the new packages. It is over within 50 ms of
+    /// the first one, so it has to stand still during each look.
     async fn cut_off_installation(&self, version: &str, registered: usize) {
         let script = format!(
             "{{ echo 'task=install version={version} verb=install unit=clickhouse-server'; cat /packages.sh; }} >/cut.sh
@@ -1122,7 +1123,9 @@ impl AmazonLinux {
              if [ {registered} = 0 ]; then
                until ls /usr/bin | grep -q '^clickhouse;'; do kill -0 $! || exit 1; done
              else
-               until [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -ge {registered} ]; do kill -0 $! || exit 1; done
+               while kill -STOP -- -$! || exit 1; [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -lt {registered} ]; do
+                 kill -CONT -- -$!; sleep 0.005
+               done
              fi
              kill -9 -- -$!"
         );
