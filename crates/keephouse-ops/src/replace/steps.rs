@@ -40,25 +40,8 @@ pub(super) struct CheckDisk {
     pub answers: bool,
 }
 
-#[async_trait]
-impl Step for CheckDisk {
-    fn id(&self) -> &'static str {
-        "check-disk"
-    }
-
-    fn title(&self) -> String {
-        let (name, disk) = (&self.old.name, &self.disk);
-        match &self.silence {
-            None => format!("Check that {name} can go on on a new machine with its disk {disk}"),
-            Some(why) => format!("Check that {name} can go on on a new machine with its disk {disk}, although {why}"),
-        }
-    }
-
-    fn danger(&self) -> Danger {
-        Danger::None
-    }
-
-    async fn state(&self, cx: &OpCx) -> Result<StepState> {
+impl CheckDisk {
+    async fn look(&self, cx: &OpCx) -> Result<StepState> {
         let topology = cx.cloud.topology(&cx.cluster).await?;
         let old = topology.live().find(|n| n.id == self.old.id);
         let Some(old) = old.filter(|n| n.data_disks.iter().flatten().any(|d| d.id == self.disk)) else {
@@ -82,6 +65,29 @@ impl Step for CheckDisk {
             refusals.extend(waiting(cx, old).await?.refusal(&old.name, true));
         }
         Ok(done_unless(refusals))
+    }
+}
+
+#[async_trait]
+impl Step for CheckDisk {
+    fn id(&self) -> &'static str {
+        "check-disk"
+    }
+
+    fn title(&self) -> String {
+        let (name, disk) = (&self.old.name, &self.disk);
+        match &self.silence {
+            None => format!("Check that {name} can go on on a new machine with its disk {disk}"),
+            Some(why) => format!("Check that {name} can go on on a new machine with its disk {disk}, although {why}"),
+        }
+    }
+
+    fn danger(&self) -> Danger {
+        Danger::None
+    }
+
+    async fn state(&self, cx: &OpCx) -> Result<StepState> {
+        patiently(cx, self.id(), || self.look(cx), blocked_by).await
     }
 
     async fn run(&self, _cx: &OpCx) -> Result<()> {
@@ -146,7 +152,7 @@ impl Step for CheckLoss {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        patiently(|| self.look(cx), blocked_by).await
+        patiently(cx, self.id, || self.look(cx), blocked_by).await
     }
 
     async fn run(&self, _cx: &OpCx) -> Result<()> {

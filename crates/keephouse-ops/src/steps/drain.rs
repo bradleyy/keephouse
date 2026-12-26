@@ -676,7 +676,7 @@ impl HandOver {
             let node = self.target.find(&topology)?.ok_or_else(|| self.target.missing())?;
             self.check(cx, &topology, node).await
         };
-        match patiently(look, blocked_by).await? {
+        match patiently(cx, &self.id, look, blocked_by).await? {
             StepState::Blocked(refusals) => Err(Error::Refused(refusals)),
             _ => cx.exec.put_file(node, HANDED_OVER, self.operation.as_str().as_bytes(), 0o644, "root:root").await,
         }
@@ -711,7 +711,7 @@ impl Step for HandOver {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        patiently(|| self.look(cx), blocked_by).await
+        patiently(cx, &self.id, || self.look(cx), blocked_by).await
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {

@@ -1130,6 +1130,42 @@ async fn a_machine_that_dies_while_it_boots_is_launched_again() {
     assert_eq!(members(&sim), [2, 3, NEW]);
 }
 
+/// A run dies while it launches the machine. The provider lists that only when the next run has its plan already, and
+/// it boots then and cannot be asked.
+#[tokio::test(start_paused = true)]
+async fn a_launch_that_arrives_late_is_waited_for() {
+    let run = |sim| same_operation(sim, "s1r1", RemovalPolicy::default());
+    let whole = lost_replica();
+    run(whole.clone()).await.unwrap();
+    // Those of a run count from 1.
+    let launch = whole.journal().0.iter().position(|call| call.kind == Kind::Launch).unwrap() + 1;
+    for (boots_for, comes_up) in [(Duration::from_secs(120), true), (Duration::from_secs(3600), false)] {
+        let sim = lost_replica();
+        let id = OperationId::parse("replace:s1r1:0193e4a0000070008000000000000001").unwrap();
+        let cx = sim.op_cx();
+        let user_data = |spec: &NodeSpec| Ok(format!("{spec:?}"));
+        let setup = Setup { user_data: &user_data, ..setup() };
+        let next = build(&cx, &id, RemovalPolicy::default(), &setup).await.unwrap().plan;
+        assert!(sim.run_until(CrashPoint::After(launch), run).await.is_none());
+        let is_up = |is_up| sim.with(|state| state.machine_mut("s1r4").reachable = is_up);
+        is_up(false);
+        // For the provider it runs before it can be asked.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(sim.node("s1r4").state, NodeState::Running);
+        let boots = async {
+            tokio::time::sleep(boots_for).await;
+            is_up(true);
+        };
+        let (ended, ()) = tokio::join!(next.execute(&cx), boots);
+        if comes_up {
+            ended.unwrap();
+            assert_whole(&sim, &["s1r2", "s1r3", "s1r4"], 5);
+        } else {
+            assert_eq!(rules(ended), ["new-machine-silent"]);
+        }
+    }
+}
+
 /// What the machine is told to become.
 #[tokio::test(start_paused = true)]
 async fn the_new_machine_gets_a_description_that_fits_the_cluster() {

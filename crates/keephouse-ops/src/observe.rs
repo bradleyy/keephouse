@@ -24,6 +24,7 @@ use keephouse_keeper::Ensemble;
 use keephouse_schema::is_unfinished;
 use keephouse_server::system::{self, ClusterMember, Replica, Server, Table};
 
+pub(crate) use identity::NEW_IS_SILENT;
 pub use identity::{Identity, confirm_target, identify};
 pub(crate) use life::{ONLY_HEARD, Sign, find_or_gone, only_heard, sign_of_life};
 pub use removal::observe_removal;
