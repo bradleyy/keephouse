@@ -2,8 +2,8 @@
 source: crates/keephouse-cli/tests/commands.rs
 expression: "backend.asked.lock().unwrap().join(\"\\n\")"
 ---
-prod: ReplaceNode { node: "a", policy: RemovalPolicy { min_healthy_peers: 1, max_peer_delay_secs: 60, accept_unknown_parts: true, accept_lost_parts: 0, accept_unreplicated_loss: false } }
-prod: RemoveNode { node: "a", policy: RemovalPolicy { min_healthy_peers: 1, max_peer_delay_secs: 60, accept_unknown_parts: false, accept_lost_parts: 0, accept_unreplicated_loss: true } }
+prod: ReplaceNode { node: "a", policy: RemovalPolicy { max_peer_delay_secs: 60, accept_unknown_parts: true, accept_lost_parts: 0, accept_unreplicated_loss: false } }
+prod: RemoveNode { node: "a", policy: RemovalPolicy { max_peer_delay_secs: 60, accept_unknown_parts: false, accept_lost_parts: 0, accept_unreplicated_loss: true } }
 prod: AddNode(Server { shard: "2" })
 prod: AddNode(Keeper)
 prod: AddNode(Both { shard: "2" })
@@ -26,9 +26,10 @@ prod: Migrate { files: Migrations { dir: "migrations", database: None, wait: Non
 prod: RepairHosts(Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
 prod: ("compare", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
 prod: ("compare", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] })
-local: LocalUp(Wanted { keepers: None, shards: None, replicas: None, version: None })
-local: LocalUp(Wanted { keepers: Some(3), shards: Some(2), replicas: Some(3), version: Some("26.3") })
-prod: LocalDown
+local: ("local up", Wanted { keepers: None, shards: None, replicas: None, version: None })
+local: ("local up", Wanted { keepers: Some(3), shards: Some(2), replicas: Some(3), version: Some("26.3") })
+prod: "local status"
+prod: "local down"
 prod: ("settle", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Verdict { migration: "0002_x", step: Some(3), ruling: Done })
 prod: ("settle", Migrations { dir: "migrations", database: Some("shop"), wait: None, leave_behind: [] }, Verdict { migration: "0002_x", step: None, ruling: NotRun })
 prod: "status"
@@ -36,9 +37,7 @@ prod: ("doctor", [])
 prod: ("doctor", ["node", "replication/lag"])
 prod: ("backups", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") })
 prod: ("backups", BackupPlace { location: "s3://b/x", cluster: ClusterName("old") })
-prod: ("verify", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, "old", Objects)
-prod: ("verify", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, "old", Contents)
-no cluster: ("new", "ch", "x")
+prod: ("verify", BackupPlace { location: "s3://b/x", cluster: ClusterName("prod") }, "old")
 prod: ("make", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Wish { answers: Answers { renamed: {}, dropped: {} }, name: None, check: false, .. })
 prod: ("make", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Wish { answers: Answers { renamed: {"a": "b", "c.d": "e"}, dropped: {"f"} }, name: Some("x"), check: true, .. })
 prod: ("plan", Migrations { dir: "migrations", database: None, wait: None, leave_behind: [] }, Latest)

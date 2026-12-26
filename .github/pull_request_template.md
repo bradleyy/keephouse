@@ -5,7 +5,7 @@
 <!--
 The commands you ran and what they showed. For a behaviour that matters, say how you saw the test
 fail: break the code once and check that the test notices.
-If it touches real EC2, say whether you ran it there. "Not run on EC2" is a fine answer; silence is not.
+If it touches EC2, say whether you ran it there.
 -->
 
 - [ ] `cargo test --workspace`

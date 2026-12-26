@@ -367,6 +367,10 @@ fn a_database_that_was_made_anew_is_noticed() {
         status.code == 0 && status.err.contains("Warning: ") && status.err.contains("[database-emptied]"),
         "{status:?}"
     );
+    let check = project.run("clickhouse check --json");
+    let found =
+        check.json()["findings"].as_array().unwrap().iter().any(|f| f["check"] == "migrations/database-emptied");
+    assert!(check.code != 0 && found, "{check:?}");
     let mut settle = Vec::new();
     for flags in ["", "--with-cot"] {
         let run = project.run(&format!("clickhouse apply {flags} --yes"));

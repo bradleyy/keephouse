@@ -93,7 +93,7 @@ async fn an_on_cluster_statement_that_waits_for_it_keeps_a_server_out() {
     let sim = cluster();
     set(&sim, "s1r1", "ddl", "s1r1.sim");
     let why = missing(&sim).await;
-    assert!(why.contains("ON CLUSTER statement has not run on it yet"), "{why}");
+    assert!(why.contains("ON CLUSTER statement query-0000000001 has not run on it yet"), "{why}");
     set(&sim, "s1r1", "ddl", "s2r1.sim");
     assert_eq!(state(&sim, &ready(&sim)).await, StepState::Done, "it waits for another server");
     sim.inject(On::next(Kind::Query).matching("distributed_ddl_queue AS q").always(), Fault::Fails("no answer".into()));

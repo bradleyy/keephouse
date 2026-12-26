@@ -96,7 +96,7 @@ impl Gate {
     }
 
     pub fn target(self: &Arc<Self>, scene: &Scene) -> Target {
-        Target { sql: self.clone(), ..scene.target(Arc::new(scene.wire())) }
+        scene.target(self.clone())
     }
 
     pub async fn reached(&self) {

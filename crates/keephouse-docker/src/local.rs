@@ -1,38 +1,38 @@
-//! A whole cluster on this computer, and ways to break it.
+//! A whole cluster on this computer.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
 use futures_util::future::try_join_all;
+use keephouse_bootstrap::Layout;
 use keephouse_core::cloud::Cloud;
 use keephouse_core::exec::Script;
-use keephouse_core::{ClusterName, DiskKind, Error, Node, NodeId, Refusal, Result, Role, Topology, tags};
+use keephouse_core::keeper;
+use keephouse_core::{ClusterName, Error, Node, NodeId, Refusal, Result, Role, Topology, tags};
 use tokio::time::Instant;
 
 use crate::cloud::{Docker, members};
 use crate::command::{POLL, USUAL, docker, failure, remove, run};
 use crate::container::{
-    BASE, Container, HELPER, HostConfig, OPENED, SHAPE, Seen, TOKEN, Tags, change_tags, exists_for, is_gone, list, one,
+    BASE, Container, HELPER, HostConfig, OPENED, SHAPE, Seen, Tags, change_tags, exists_for, is_gone, list,
     traffic_network,
 };
-use crate::disk::LOCAL_SIZE;
 use crate::exec::run_script;
-use crate::machine::{NewContainer, NewDisk, destroy, digest, make, neighbours, start, waits_for_start};
-use crate::user_data::{LocalRole, Peers, render};
-use crate::{disk, engine, image, names, notes, traffic};
+use crate::machine::{NewContainer, digest, make, neighbours, start, waits_for_start};
+use crate::user_data::CLICKHOUSE_CLUSTER;
+use crate::{disk, engine, image, names, traffic, user_data};
 
 /// The ClickHouse version a local cluster runs unless told otherwise.
 pub const DEFAULT_VERSION: &str = "26.8.74.6";
 
-/// Idle, each of them uses about 120 MB. The limits are what they may grow to.
-const SERVER: HostConfig = HostConfig { memory: 1000 * 1024 * 1024, nano_cpus: 2_000_000_000 };
-const KEEPER: HostConfig = HostConfig { memory: 300 * 1024 * 1024, nano_cpus: 2_000_000_000 };
+/// What a node may grow to. Idle, it uses about 120 MB. An upgrade unpacks a program of 700 MB, and what the disk has not
+/// written yet counts as memory: with 500 MB a slow disk gets `apt-get` killed.
+const LIMITS: HostConfig = HostConfig { memory: 1000 * 1024 * 1024, nano_cpus: 2_000_000_000 };
 
 /// How long the nodes may take to form a cluster once they are started.
 const FORM: Duration = Duration::from_secs(300);
 
-/// How many nodes of each kind, and what they keep their data on.
+/// How many nodes of each kind.
 ///
 /// The default is the smallest cluster in which a server can be replaced. Its one Keeper is enough for that, but kh
 /// never takes the only Keeper down: to try that, ask for three.
@@ -42,47 +42,28 @@ pub struct Shape {
     pub shards: u32,
     /// Replicas in each shard.
     pub replicas: u32,
-    /// A network disk survives a stop and can move to another node. A local disk is small and in memory, and
-    /// a stop erases it.
-    pub disks: DiskKind,
 }
 
 impl Default for Shape {
     fn default() -> Self {
-        Self { keepers: 1, shards: 1, replicas: 2, disks: DiskKind::Network }
+        Self { keepers: 1, shards: 1, replicas: 2 }
     }
 }
 
 impl fmt::Display for Shape {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} keeper(s), {} shard(s) with {} replica(s) and {} disks",
-            self.keepers,
-            self.shards,
-            self.replicas,
-            disk_word(self.disks)
-        )
+        write!(f, "{} keeper(s) and {} shard(s) with {} replica(s)", self.keepers, self.shards, self.replicas)
     }
 }
 
 impl Shape {
     fn to_label(self) -> String {
-        format!("{}/{}/{}/{}", self.keepers, self.shards, self.replicas, disk_word(self.disks))
+        format!("{}/{}/{}", self.keepers, self.shards, self.replicas)
     }
 
     fn from_label(label: &str) -> Option<Self> {
-        let (numbers, disks) = label.rsplit_once('/')?;
-        let disks = [DiskKind::Network, DiskKind::Local].into_iter().find(|kind| disk_word(*kind) == disks)?;
-        let mut numbers = numbers.split('/').map(|n| n.parse().ok());
-        Some(Self { keepers: numbers.next()??, shards: numbers.next()??, replicas: numbers.next()??, disks })
-    }
-}
-
-fn disk_word(kind: DiskKind) -> &'static str {
-    match kind {
-        DiskKind::Network => "network",
-        DiskKind::Local => "local",
+        let mut numbers = label.split('/').map(|n| n.parse().ok());
+        Some(Self { keepers: numbers.next()??, shards: numbers.next()??, replicas: numbers.next()?? })
     }
 }
 
@@ -94,15 +75,6 @@ pub struct Wanted {
     /// In each shard.
     pub replicas: Option<u32>,
     pub version: Option<String>,
-}
-
-/// What [`LocalCluster::up`] leaves behind.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Up {
-    pub topology: Topology,
-    /// The servers that `up` made and does not let clients in to yet, by name, each with the reason. The next `up`
-    /// looks again.
-    pub kept_out: BTreeMap<String, String>,
 }
 
 /// A cluster of containers on this computer. The object holds only names; Docker holds the state.
@@ -135,7 +107,17 @@ pub enum Health {
 /// A node that [`LocalCluster::up`] makes.
 struct Member {
     name: String,
-    role: LocalRole,
+    duty: Duty,
+}
+
+enum Duty {
+    /// The replica has the name of the node.
+    Server {
+        shard: String,
+    },
+    Keeper {
+        id: u32,
+    },
 }
 
 impl Member {
@@ -152,9 +134,8 @@ impl LocalCluster {
         Ok(Self { cluster: ClusterName::new(name), prefix: "kh-".into() })
     }
 
-    /// Start every container, network, volume and image name with `prefix` in place of `kh-`, to show what
-    /// belongs to whom in one Docker engine. The cluster's own name stays, and it is what kh goes by, so
-    /// two clusters need two names whatever their prefixes are.
+    /// Start every name in Docker with `prefix` in place of `kh-`. kh goes by the cluster's own name, so two clusters
+    /// need two names whatever their prefixes are.
     ///
     /// # Errors
     /// When the prefix does not fit into a host name.
@@ -181,59 +162,65 @@ impl LocalCluster {
         traffic_network(&self.network())
     }
 
-    /// Start the cluster and wait until it works. On a cluster that is there already this starts what
-    /// is stopped and makes what is missing, so a run that was interrupted can be repeated.
+    /// Make the cluster, or start what is stopped of one that is there, and wait until it works.
     ///
-    /// What operations did stays done. Once one has added or removed a node, nothing is missing any more. A
-    /// machine that was switched off with [`Cloud::stop`] stays off. A server is put into client traffic once,
-    /// and only when it has every table that the others have, so one that was lost and made again waits for its
-    /// tables and the next `up`: [`Up::kept_out`] says so. Nodes in the middle of an operation are started, but
-    /// not waited for: they are well only when the operation has been run again.
+    /// It repairs nothing: what is missing stays missing, a server that left client traffic stays out, and a machine
+    /// that was switched off with [`Cloud::stop`] stays off. Nodes in the middle of an operation are started, but not
+    /// waited for: they are well only when the operation has been run again.
     ///
     /// # Errors
-    /// A refusal when the cluster runs with another shape or version, when one with another prefix has this
-    /// name, or when this Docker cannot run nodes.
-    pub async fn up(&self, shape: Shape, version: &str) -> Result<Up> {
+    /// A refusal when the cluster runs with another shape or version, when the run that made it has not come to its
+    /// end, when one with another prefix has this name, or when this Docker cannot run nodes.
+    pub async fn up(&self, shape: Shape, version: &str) -> Result<Topology> {
         if shape.keepers == 0 || shape.shards == 0 || shape.replicas == 0 {
             return Err(Error::Config(format!("a cluster needs at least one of each node, not {shape}")));
         }
         let there = self.containers().await?;
         self.check_same(&there, shape, version)?;
         self.check_name().await?;
-        // A cluster keeps the image it began with. A newer kh has another one for the same version.
-        let image = match there.first() {
-            Some(container) => {
-                engine::check().await?;
-                container.config.image.clone()
-            }
-            None => self.node_image(version).await?,
-        };
-        let base = self.network();
-        self.make_network(&base, &[]).await?;
-        // Without a way out it can never become the route that published ports depend on.
-        self.make_network(&self.traffic_network(), &["--internal"]).await?;
-
-        if !there.is_empty() {
-            tokio::try_join!(disk::sweep(&base, &image, &there), try_join_all(there.iter().map(wake)))?;
+        if there.is_empty() {
+            self.make_nodes(shape, version).await?;
+        } else {
+            engine::check().await?;
+            self.start_nodes().await?;
         }
-        // A change of names may have been interrupted when a node was out of the network.
-        try_join_all(there.iter().map(names::settle)).await?;
-        if !self.is_changed(&there).await? {
-            let all = members_of(shape);
-            let is_there = |member: &&Member| there.iter().any(|c| c.config.labels.get(TOKEN) == Some(&member.token()));
-            let missing = all.iter().filter(|member| !is_there(member));
-            try_join_all(missing.map(|member| self.make_node(member, &all, shape, &image))).await?;
-        }
-        let (busy, nodes): (Vec<_>, Vec<_>) = neighbours(&base)
-            .await?
-            .into_iter()
-            .partition(|(container, seen)| seen.in_operation() || container.switched_off(seen));
+        let nodes = neighbours(&self.network()).await?;
         let deadline = Instant::now() + FORM;
-        try_join_all(nodes.iter().map(|(container, _)| wait_formed(container, deadline))).await?;
-        let kept_out = open(&nodes, &busy).await?;
+        let settled = nodes.iter().filter(|(container, seen)| !seen.in_operation() && !container.switched_off(seen));
+        try_join_all(settled.map(|(container, _)| wait_formed(container, deadline))).await?;
+        if there.is_empty() {
+            open(&nodes).await?;
+        }
         // Another cluster may have taken the name while this one was made.
         self.check_name().await?;
-        Ok(Up { topology: Docker.topology(&self.cluster).await?, kept_out })
+        Docker.topology(&self.cluster).await
+    }
+
+    async fn make_nodes(&self, shape: Shape, version: &str) -> Result<()> {
+        let image = self.node_image(version).await?;
+        self.make_network(&self.network(), &[]).await?;
+        // Without a way out it can never become the route that published ports depend on.
+        self.make_network(&self.traffic_network(), &["--internal"]).await?;
+        let all = members_of(shape);
+        let layout = layout_of(&all)?;
+        try_join_all(all.iter().map(|member| self.make_node(member, &layout, shape, &image))).await.map(drop)
+    }
+
+    /// Start what went down with the computer.
+    async fn start_nodes(&self) -> Result<()> {
+        let nodes = neighbours(&self.network()).await?;
+        if nodes.iter().all(|(container, seen)| made_with(container).is_some() && !seen.tags.contains_key(OPENED)) {
+            let reason = format!("the run that began to make the cluster `{}` has not come to its end", self.cluster);
+            return Err(Refusal::new("local-cluster-unfinished", reason)
+                .with_fix("Wait for it. If it was cut short, remove what it left with `kh local down` and start again")
+                .into());
+        }
+        let off = nodes.iter().filter(|(container, seen)| {
+            (container.stopped() || waits_for_start(container)) && !container.switched_off(seen)
+        });
+        try_join_all(off.map(|(container, _)| start(container))).await?;
+        // A change of names may have been interrupted when a node was out of the network.
+        try_join_all(nodes.iter().map(|(container, _)| names::settle(container))).await.map(drop)
     }
 
     /// The shape and version for [`LocalCluster::up`]. What `wanted` leaves out is what `up` made the cluster
@@ -249,7 +236,6 @@ impl LocalCluster {
             keepers: wanted.keepers.unwrap_or(has.keepers),
             shards: wanted.shards.unwrap_or(has.shards),
             replicas: wanted.replicas.unwrap_or(has.replicas),
-            ..has
         };
         Ok((shape, wanted.version.unwrap_or_else(|| version.to_owned())))
     }
@@ -301,76 +287,8 @@ impl LocalCluster {
         Ok(())
     }
 
-    /// Cut the node off from every network, as when its rack loses its switch. Nobody gets an error,
-    /// only silence. Commands still reach it. A restart of the container also ends the partition.
-    ///
-    /// # Errors
-    /// When the node is not part of this cluster or does not run.
-    pub async fn partition(&self, node: &Node) -> Result<()> {
-        // The default route goes with the link, so keep it for `heal`.
-        // `*/` because a kernel with network bonding also has a file there, which is no link.
-        self.change_links(
-            node,
-            "cd /run && { [ -e kh-route ] || ip route show default >kh-route; }
-for link in /sys/class/net/*/; do link=$(basename \"$link\"); [ \"$link\" = lo ] || ip link set \"$link\" down; done",
-        )
-        .await
-    }
-
-    /// Undo [`LocalCluster::partition`]. Does nothing to a node that is connected. A name that was given to
-    /// another node in the meantime stays there.
-    ///
-    /// # Errors
-    /// When the node is not part of this cluster or does not run.
-    pub async fn heal(&self, node: &Node) -> Result<()> {
-        // A node that lost its name while it was cut off is out of the network, and gets its route with the
-        // network. `$route` has no quotes because it is several arguments.
-        self.change_links(
-            node,
-            "for link in /sys/class/net/*/; do link=$(basename \"$link\"); [ \"$link\" = lo ] || ip link set \"$link\" up; done
-cd /run && [ -e kh-route ] || exit 0
-while read -r route; do
-  link=${route##*dev }
-  [ ! -e \"/sys/class/net/${link%% *}\" ] || ip route replace $route
-done <kh-route
-mv kh-route kh-route.old",
-        )
-        .await?;
-        names::settle(&one(&node.id).await?).await
-    }
-
-    /// Lose the machine and its disk at once, without a permit: this is the accident that the
-    /// operations have to cope with. The disk goes also when it was moved there and would outlive the machine.
-    /// It works only on nodes of this local cluster.
-    ///
-    /// # Errors
-    /// When the node is not part of this cluster.
-    pub async fn kill_with_disk(&self, node: &Node) -> Result<()> {
-        let container = self.member(&node.id).await?;
-        let seen = container.look().await?;
-        notes::write(&container, &seen, notes::End::Lost).await?;
-        destroy(&node.id, &container, &seen, true).await
-    }
-
     async fn containers(&self) -> Result<Vec<Container>> {
         list(&format!("{BASE}={}", self.network())).await
-    }
-
-    async fn member(&self, id: &NodeId) -> Result<Container> {
-        let container = one(id).await?;
-        if container.base() == self.network() {
-            return Ok(container);
-        }
-        let reason = format!("container {id} belongs to {}, not to {}", container.base(), self.network());
-        Err(Refusal::new("wrong-cluster", reason).into())
-    }
-
-    async fn change_links(&self, node: &Node, script: &str) -> Result<()> {
-        let container = self.member(&node.id).await?;
-        // Only this one command may change the network; the node itself has no such right.
-        let args = ["exec", "--privileged", "--user", "root", &container.id, "/bin/sh", "-euc", script];
-        let done = run(&args, None, USUAL).await?;
-        if done.ok { Ok(()) } else { Err(failure(&args, format!("{}: {}", node.name, done.stderr))) }
     }
 
     fn check_same(&self, there: &[Container], shape: Shape, version: &str) -> Result<()> {
@@ -386,18 +304,6 @@ mv kh-route kh-route.old",
             }
         }
         Ok(())
-    }
-
-    /// Whether an operation has added or removed nodes since `up` made the cluster.
-    async fn is_changed(&self, there: &[Container]) -> Result<bool> {
-        if there.iter().any(|container| made_with(container).is_none()) {
-            return Ok(true);
-        }
-        // When there is nothing, this is a new cluster, whatever is known of an older one.
-        let Some(began) = there.iter().map(|container| container.created).min() else { return Ok(false) };
-        let notes = notes::read(&format!("{BASE}={}", self.network())).await?;
-        let is_there = |id: &NodeId| there.iter().any(|container| container.id == id.as_str());
-        Ok(notes.iter().any(|note| note.removed_after(began) && !is_there(&note.node.id)))
     }
 
     /// The topology and every permit go by the cluster's name, so nobody else may have it.
@@ -426,127 +332,60 @@ mv kh-route kh-route.old",
         if made.ok || exists_for(&base, "network", name).await? { Ok(()) } else { Err(failure(&args, made.stderr)) }
     }
 
-    async fn make_node(&self, member: &Member, all: &[Member], shape: Shape, image: &str) -> Result<()> {
+    async fn make_node(&self, member: &Member, layout: &Layout, shape: Shape, image: &str) -> Result<()> {
+        let name = &member.name;
         let mut tags = Tags::from([
-            (tags::NAME.into(), member.name.clone()),
+            (tags::NAME.into(), name.clone()),
             (tags::CLUSTER.into(), self.cluster.to_string()),
-            (tags::HOST.into(), member.name.clone()),
+            (tags::HOST.into(), name.clone()),
         ]);
-        let mut limits = match &member.role {
-            LocalRole::Server { shard, replica } => {
+        let user_data = match &member.duty {
+            Duty::Server { shard } => {
                 tags.insert(tags::ROLES.into(), "server".into());
                 tags.insert(tags::SHARD.into(), shard.clone());
-                tags.insert(tags::REPLICA.into(), replica.clone());
-                SERVER
+                tags.insert(tags::REPLICA.into(), name.clone());
+                user_data::server(layout, shard, name, name)?
             }
-            LocalRole::Keeper { id } => {
+            Duty::Keeper { id } => {
                 tags.insert(tags::ROLES.into(), "keeper".into());
                 tags.insert(tags::KEEPER_ID.into(), id.to_string());
-                KEEPER
-            }
-        };
-        let disk = match shape.disks {
-            DiskKind::Network => NewDisk::Network,
-            DiskKind::Local => {
-                limits.memory += LOCAL_SIZE;
-                NewDisk::Local
+                user_data::keeper(layout, *id)
             }
         };
         let container = make(NewContainer {
             base: &self.network(),
-            name: &member.name,
+            name,
             token: &member.token(),
             image,
-            limits,
+            limits: LIMITS,
             tags,
             named: true,
-            disk,
+            disk: true,
             label: (SHAPE, &shape.to_label()),
-            user_data: &render(&peers_of(member, all), &member.role, &member.name),
+            user_data: &user_data,
         })
         .await?;
         start(&container).await
     }
 }
 
-/// Start a node after the computer was off, or after an `up` that ended too early.
-async fn wake(container: &Container) -> Result<()> {
-    let seen = container.look().await?;
-    if container.switched_off(&seen) {
-        return Ok(());
-    }
-    // Whoever took it out of traffic was cut short. It must not get clients again just because it starts.
-    if seen.is_draining() {
-        traffic::state(&NodeId::new(&container.id)).await?;
-    }
-    if container.stopped() || waits_for_start(container) { start(container).await } else { Ok(()) }
-}
-
-/// Let clients in to each server that `up` has made, once, when it has all tables that there are. Returns the
-/// servers that have to wait, and what for.
-async fn open(nodes: &[(Container, Seen)], busy: &[(Container, Seen)]) -> Result<BTreeMap<String, String>> {
-    let servers = |nodes: &[(Container, Seen)]| {
-        let mut servers = Vec::new();
-        for (container, seen) in nodes {
-            let node = container.node(seen)?;
-            if node.has_role(Role::Server) {
-                servers.push((node, made_with(container).is_some() && !seen.tags.contains_key(OPENED)));
+/// Let clients in to a new cluster. From then on `up` only starts it.
+async fn open(nodes: &[(Container, Seen)]) -> Result<()> {
+    // `kh doctor` reads this log. By itself the server makes it some seconds after its first query.
+    let log = "curl -sS --fail-with-body --data-binary 'SYSTEM FLUSH LOGS query_log' http://127.0.0.1:8123/ >&2";
+    let log = Script::new("make the query log", log).with_timeout(Duration::from_secs(60));
+    for (container, seen) in nodes {
+        let node = container.node(seen)?;
+        if node.has_role(Role::Server) {
+            let made = run_script(&node.id, &node.name, &log).await?;
+            if !made.success() {
+                return Err(Error::Exec { node: node.name, status: made.status.to_string(), stderr: made.stderr });
             }
+            traffic::attach(&node.id, FORM).await?;
         }
-        Ok::<_, Error>(servers)
-    };
-    let (servers, busy) = (servers(nodes)?, servers(busy)?);
-    let new = || servers.iter().chain(&busy).filter(|(_, is_new)| *is_new).map(|(node, _)| node.name.clone());
-    if new().next().is_none() {
-        return Ok(BTreeMap::new());
     }
-    if !busy.is_empty() {
-        let busy: Vec<&str> = busy.iter().map(|(node, _)| node.name.as_str()).collect();
-        let why = format!(
-            "nobody can tell which tables it needs while a server is switched off or an operation is not over: {}",
-            busy.join(", ")
-        );
-        return Ok(new().map(|name| (name, why.clone())).collect());
-    }
-    let tables = try_join_all(servers.iter().map(|(node, _)| tables(node))).await?;
-    let mut kept_out = BTreeMap::new();
-    for ((node, _), own) in servers.iter().zip(&tables).filter(|((_, is_new), _)| *is_new) {
-        if let Some(why) = lacks(own, &tables) {
-            kept_out.insert(node.name.clone(), why);
-            continue;
-        }
-        traffic::attach(&node.id, FORM).await?;
-        change_tags(node.id.as_str(), &Tags::from([(OPENED.into(), "yes".into())])).await?;
-    }
-    Ok(kept_out)
-}
-
-/// What is missing on a server with the tables `own`, when all servers together have `tables`.
-fn lacks(own: &BTreeSet<String>, tables: &[BTreeSet<String>]) -> Option<String> {
-    let name = |table: &String| table.split('\t').take(2).collect::<Vec<_>>().join(".");
-    let missing: BTreeSet<String> = tables.iter().flatten().filter(|table| !own.contains(*table)).map(name).collect();
-    let few: Vec<&str> = missing.iter().take(5).map(String::as_str).collect();
-    let more =
-        if missing.len() > few.len() { format!(" and {} more", missing.len() - few.len()) } else { String::new() };
-    (!missing.is_empty()).then(|| {
-        format!(
-            "another server has tables that this one lacks, or has with another UUID: {}{more}. Create them here with the \
-             same UUID, or drop them where nobody needs them",
-            few.join(", ")
-        )
-    })
-}
-
-/// The tables on a server, by name and id: under the same name it may have another one than its peers.
-async fn tables(node: &Node) -> Result<BTreeSet<String>> {
-    let query = "SELECT database, name, uuid FROM system.tables
-WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') AND NOT is_temporary";
-    let ask = format!("curl -sS --fail -m 30 --data-binary @- http://127.0.0.1:8123/ <<'SQL'\n{query}\nSQL");
-    let output = run_script(&node.id, &node.name, &Script::new("list the tables", ask)).await?;
-    if output.success() {
-        return Ok(output.stdout.lines().map(str::to_owned).collect());
-    }
-    Err(Error::Exec { node: node.name.clone(), status: output.status.to_string(), stderr: output.stderr })
+    let opened = Tags::from([(OPENED.into(), "yes".into())]);
+    try_join_all(nodes.iter().map(|(container, _)| change_tags(&container.id, &opened))).await.map(drop)
 }
 
 /// `None` for a node that was launched later.
@@ -566,25 +405,25 @@ fn check_name(what: &str, name: &str) -> Result<()> {
 }
 
 fn members_of(shape: Shape) -> Vec<Member> {
-    let keepers = (1..=shape.keepers).map(|id| Member { name: format!("k{id}"), role: LocalRole::Keeper { id } });
+    let keepers = (1..=shape.keepers).map(|id| Member { name: format!("k{id}"), duty: Duty::Keeper { id } });
     let servers = (1..=shape.shards).flat_map(|s| {
-        (1..=shape.replicas).map(move |r| {
-            let name = format!("s{s}r{r}");
-            Member { role: LocalRole::Server { shard: s.to_string(), replica: name.clone() }, name }
-        })
+        (1..=shape.replicas)
+            .map(move |r| Member { name: format!("s{s}r{r}"), duty: Duty::Server { shard: s.to_string() } })
     });
     keepers.chain(servers).collect()
 }
 
-fn peers_of(member: &Member, all: &[Member]) -> Peers {
-    let mut peers = Peers::default();
-    for other in all.iter().filter(|m| m.name != member.name) {
-        match &other.role {
-            LocalRole::Server { shard, .. } => peers.servers.push((shard.clone(), other.name.clone())),
-            LocalRole::Keeper { id } => peers.keepers.push((*id, other.name.clone())),
+fn layout_of(members: &[Member]) -> Result<Layout> {
+    let (mut servers, mut keepers) = (Vec::new(), Vec::new());
+    for Member { name, duty } in members {
+        match duty {
+            Duty::Server { shard } => servers.push((shard.as_str(), name.as_str())),
+            Duty::Keeper { id } => {
+                keepers.push(keeper::Member { id: *id, host: name.clone(), raft_port: 9234, votes: true });
+            }
         }
     }
-    peers
+    Layout::of_hosts(CLICKHOUSE_CLUSTER, servers, &keepers)
 }
 
 /// `None` when the node was destroyed since it was listed.
@@ -685,7 +524,7 @@ grep -qE '^zk_server_state\\s+(leader|follower|observer|standalone)$' <<<\"$answ
 mod tests {
     use super::*;
 
-    const LARGE: Shape = Shape { keepers: 3, shards: 2, replicas: 2, disks: DiskKind::Network };
+    const LARGE: Shape = Shape { keepers: 3, shards: 2, replicas: 2 };
 
     #[test]
     fn a_shape_names_its_nodes_and_survives_in_a_label() {
@@ -693,29 +532,6 @@ mod tests {
         assert_eq!(names(Shape::default()), ["k1", "s1r1", "s1r2"]);
         assert_eq!(names(LARGE), ["k1", "k2", "k3", "s1r1", "s1r2", "s2r1", "s2r2"]);
         assert_eq!(Shape::from_label(&LARGE.to_label()), Some(LARGE));
-    }
-
-    #[test]
-    fn a_server_lacks_what_any_other_has() {
-        let tables = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<BTreeSet<_>>();
-        let all = [tables(&["d\tt\t1", "d\tu\t2"]), tables(&["d\tt\t9", "d\tu\t2"]), tables(&[])];
-        assert_eq!(lacks(&tables(&["d\tt\t1", "d\tu\t2", "d\tt\t9"]), &all), None);
-        let why = |own: &BTreeSet<String>| lacks(own, &all).unwrap();
-        assert!(why(&all[0]).contains("UUID: d.t. "), "the other one has another `t`: {}", why(&all[0]));
-        assert!(why(&all[2]).contains("UUID: d.t, d.u. "), "{}", why(&all[2]));
-        let many = [(0..7).map(|n| format!("d\tt{n}\t{n}")).collect::<BTreeSet<_>>()];
-        assert!(lacks(&tables(&[]), &many).unwrap().contains("d.t4 and 2 more. "));
-    }
-
-    #[test]
-    fn a_node_is_not_its_own_peer() {
-        let all = members_of(LARGE);
-        let peers = peers_of(&all[3], &all);
-        assert_eq!(peers.keepers.len(), 3);
-        assert_eq!(
-            peers.servers,
-            [("1".into(), "s1r2".into()), ("2".into(), "s2r1".into()), ("2".into(), "s2r2".into())]
-        );
     }
 
     #[test]

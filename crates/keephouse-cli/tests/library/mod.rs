@@ -6,21 +6,17 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-pub mod roll;
 #[path = "../../../keephouse-ops/src/testing.rs"]
 pub mod testing;
 mod tests;
 
-use std::time::Duration;
-
-use keephouse_core::exec::Output;
 use keephouse_core::sql::Rows;
 use keephouse_testkit::{Ask, Builder, SimCluster};
 use serde_json::json;
-pub use tests::bucket;
+pub use tests::{bucket, roll};
 
 pub mod begin {
-    pub use keephouse_ops::begin::OperationId;
+    pub use keephouse_ops::begin::{MigrationLock, OperationId};
 }
 
 pub mod observe {
@@ -70,7 +66,6 @@ pub mod job {
 }
 
 pub mod machine {
-    pub const CHECK_LABEL: &str = "read a table in a backup";
     pub const DELETE_LABEL: &str = "delete objects of a backup";
 }
 
@@ -82,7 +77,7 @@ pub mod missing {
 pub mod place {
     /// Not a pattern: the simulator compares it.
     pub const OWN_OBJECTS: &str =
-        r"^[0-9]{8}T[0-9]{6}Z-(full|incremental)/[A-Za-z0-9._-]+/[0-9]+(\.json|/(\.backup|\.lock|(data|metadata)/.+))$";
+        r"^[0-9]{8}T[0-9]{6}Z-(full|incremental)/[A-Za-z0-9._-]+/[0-9]+/(\.backup|\.lock|(data|metadata)/.+)$";
 
     /// Whether keephouse has made the name.
     pub fn parse_name(name: &str) -> Option<()> {
@@ -104,12 +99,29 @@ pub mod store {
     pub const NEEDS_PERMISSION: &str = "SELECT count() AS n FROM system.settings WHERE ...";
     pub const ATTEMPTS: &str = "SELECT toUInt32OrZero(splitByChar('/', rest)[1]) AS number, ...";
     pub const CHECK: &str = "WITH head AS (...";
-    pub const CONTENTS: &str = "SELECT database, name, countIf(is_part) AS parts, ...";
+    pub const CONTENTS: &str = "SELECT database, name, toBool(max(is_data)) AS has_data FROM ( ...";
     pub const ENTRIES: &str = "SELECT name, entry FROM (...";
     pub const FOLDERS: &str = "SELECT splitByChar('/', rest)[1] AS name, count() AS objects, ...";
-    pub const READ: &str = "SELECT text FROM s3(...";
     pub const STRANGE_BASES: &str = "SELECT DISTINCT extract(raw, ...";
     pub const WRITE: &str = "INSERT INTO FUNCTION s3(...";
+}
+
+pub mod keeper {
+    pub const SNAPSHOT_LABEL: &str = "look at the Keeper snapshots";
+    pub const TAKE_SNAPSHOT_LABEL: &str = "take a Keeper snapshot";
+}
+
+pub mod pin {
+    pub const PIN_PATH: &str = "/etc/clickhouse-server/users.d/zz-keephouse-compat.xml";
+}
+
+pub mod trial {
+    pub const LABEL: &str = "start ClickHouse on a copy of the configuration";
+    pub const CHECKSUM_LABEL: &str = "look which configuration was tried";
+}
+
+pub mod views {
+    pub const VIEWS: &str = "SELECT r.database AS database, r.view AS view, ...";
 }
 
 /// A cluster that nodes can be added to, removed from and replaced in, and that takes its time.
@@ -128,30 +140,17 @@ pub fn cluster(builder: Builder) -> SimCluster {
     sim.on_sql("SELECT DISTINCT cluster FROM system.clusters ...", |_, _| Ok(Rows::default()));
     sim.on_sql("SELECT database, table, data_path, ... FROM system.distribution_queue ...", |ask, _| Ok(queues(ask)));
     sim.on_script("look at the settings of the log", |_, _| {
-        let stdout = "level \nfile /var/log/clickhouse-server/clickhouse-server.log\n".into();
-        Ok(Output { status: 0, stdout, stderr: String::new(), truncated: false })
+        Ok(testing::says("level \nfile /var/log/clickhouse-server/clickhouse-server.log\n"))
     });
-    sim.with(|state| {
-        state.timing.stop = Duration::from_secs(7);
-        state.timing.start = Duration::from_secs(4);
-        state.timing.traffic = Duration::from_secs(5);
-        state.timing.topology_lag = Duration::from_secs(5);
-        state.timing.boot = Duration::from_secs(12);
-        state.timing.disk = Duration::from_secs(3);
-        state.timing.fetch = Duration::from_secs(12);
-        state.timing.keeper_catch_up = Duration::from_secs(4);
-    });
+    testing::slow_down(&sim);
     without_migrations(&sim);
     sim
 }
 
 /// The fact `pending` names the tables with such rows, and `queued` is the folder that they wait in.
 fn queues(ask: &Ask) -> Rows {
-    let fact = |name: &str| {
-        let file = ask.machine().files.get(&format!("/sim/{name}"));
-        file.map(|file| String::from_utf8(file.contents.clone()).unwrap()).unwrap_or_default()
-    };
-    let (pending, path) = (fact("pending"), format!("/var/lib/clickhouse/store/{}/", fact("queued")));
+    let [pending, queued] = ["pending", "queued"].map(|name| roll::fact(ask.machine(), name));
+    let path = format!("/var/lib/clickhouse/store/{queued}/");
     let tables = pending.lines().filter_map(|line| line.strip_prefix("distributed ")?.split_once('.'));
     Rows {
         columns: ["database", "table", "data_path", "files", "broken"].map(Into::into).into(),

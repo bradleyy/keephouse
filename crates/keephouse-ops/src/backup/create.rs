@@ -1,6 +1,7 @@
 //! `kh backup create`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,20 +12,22 @@ use jiff::{SignedDuration, Timestamp};
 use keephouse_core::event::Event;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
 use keephouse_core::sql::{Query, ident};
-use keephouse_core::text::{brief, statement};
+use keephouse_core::text::{brief, few, size, statement};
 use keephouse_core::{Error, Node, OLDEST_SUPPORTED, Refusal, Result};
 use keephouse_server::system;
 use serde::Deserialize;
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep};
 
-use super::catalogue::{Backup, Catalogue, Shard, size};
+use super::catalogue::{Backup, Catalogue, Shard};
 use super::flush::flush;
 use super::job::{Ended, Job, Statement, follow, jobs, jobs_on, start, without_limit};
-use super::missing::{few, missing, table};
+use super::missing::{missing, table};
 use super::place::{Kind, Place, folder, name, parse_name};
-use super::store::{Checked, Start, Store, failed, running};
+use super::store::{Checked, Store, failed, running};
 use super::verify::damage;
 use crate::observe::{look, unready, unready_but};
+use crate::steps::despite_keeper_loss;
 
 pub(super) const CLOCK: &str = "SELECT toUnixTimestamp(now()) AS now";
 
@@ -175,13 +178,14 @@ pub async fn create(cx: &OpCx, place: &Place, name: &str) -> Result<Plan> {
         "Save the rows of a table that is not replicated, except those on the server that makes the backup. The \
          backup says so when another server has rows of its own"
             .into(),
-        "Save tables and parts that are detached, users and rights that only another server of the shard has, or the \
-         rows of a Buffer table with no table behind it. The backup says so when there are any"
+        "Save tables and parts that are detached, or the rows of a Buffer table with no table behind it. The backup \
+         says so when there are any"
             .into(),
+        "Save users and rights that only another server of the shard has. `kh doctor` finds those".into(),
         "Stop writes. What is written while it runs may be in the backup or not, and not at the same moment for every \
          table and shard"
             .into(),
-        "Prove that the data can be restored. `kh backup verify` and a trial restore do".into(),
+        "Prove that the data can be restored. Only a restore into another cluster does".into(),
     ];
     if let Some(base) = &what.base {
         will_not.push(format!(
@@ -190,7 +194,8 @@ pub async fn create(cx: &OpCx, place: &Place, name: &str) -> Result<Plan> {
             base.name
         ));
     }
-    let steps: Vec<Box<dyn Step>> = vec![Box::new(BackUp(what.clone())), Box::new(Enter(what))];
+    let begun = Begun::default();
+    let steps: Vec<Box<dyn Step>> = vec![Box::new(BackUp(what.clone(), begun.clone())), Box::new(Enter(what, begun))];
     Ok(Plan { operation: format!("{} backup {name}", kind), steps, will_not })
 }
 
@@ -227,6 +232,20 @@ impl What {
         Some((base, base.shard(shard)?))
     }
 
+    /// The jobs for this shard, and where they run or ran.
+    async fn jobs(&self, cx: &OpCx, shard: &str) -> Result<Vec<(Node, Job)>> {
+        let topology = cx.cloud.topology(&cx.cluster).await?;
+        let nodes: Vec<_> = running(&topology).into_iter().filter(|n| n.shard.as_deref() == Some(shard)).collect();
+        let prefix = format!("{}{shard}:", ids(&self.cluster, &self.name));
+        let mut found = Vec::new();
+        for (node, answer) in jobs_on(cx, &nodes, &prefix).await {
+            // One that cannot be asked may still write into its own folder, which hurts nobody.
+            let jobs = answer.unwrap_or_default().into_iter().filter(|job| job.id.starts_with(&prefix));
+            found.extend(jobs.map(|job| (node.clone(), job)));
+        }
+        Ok(found)
+    }
+
     /// The newest attempt that is complete and built on the right base.
     async fn finished(&self, store: &Store<'_>, shard: &str) -> Result<Option<(u32, Checked)>> {
         let attempts = store.attempts(&self.name, shard).await?;
@@ -244,8 +263,11 @@ impl What {
 /// The rule of [`BackUp::choose`].
 const NO_REPLICA: &str = "no-healthy-replica";
 
+/// The folders that this process has begun to fill, with what they cannot have, one sentence each.
+type Begun = Arc<Mutex<BTreeMap<String, Vec<String>>>>;
+
 /// Runs `BACKUP` on one server of each shard.
-struct BackUp(What);
+struct BackUp(What, Begun);
 
 impl BackUp {
     /// The server that is to do it, or why there is none.
@@ -311,45 +333,27 @@ impl BackUp {
         }
     }
 
-    /// The newest job for this shard that still runs, and the highest number that was ever used.
-    async fn found(&self, cx: &OpCx, shard: &str) -> Result<(Option<(Node, Job)>, u32)> {
-        let topology = cx.cloud.topology(&cx.cluster).await?;
-        let nodes: Vec<_> = running(&topology).into_iter().filter(|n| n.shard.as_deref() == Some(shard)).collect();
-        let prefix = format!("{}{shard}:", ids(&self.0.cluster, &self.0.name));
-        let (mut runs, mut used) = (None, 0);
-        for (node, answer) in jobs_on(cx, &nodes, &prefix).await {
-            // One that cannot be asked may still write into its own folder, which hurts nobody.
-            for job in answer.unwrap_or_default().into_iter().filter(|job| job.id.starts_with(&prefix)) {
-                used = used.max(job.number());
-                if job.runs() {
-                    runs = Some((node.clone(), job));
-                }
-            }
-        }
-        Ok((runs, used))
-    }
-
     /// `notes` say what no backup that begins now can have.
     async fn one_shard(&self, cx: &OpCx, shard: &str, notes: &[String]) -> Result<()> {
         for _ in 0..TRIES {
             // The servers are asked before the bucket. The other way round, a backup that ends in between
             // would be neither running nor finished, and be made again.
-            let (runs, used) = self.found(cx, shard).await?;
+            let jobs = self.0.jobs(cx, shard).await?;
             let store = Store::open(cx, &self.0.place).await?;
             if self.0.finished(&store, shard).await?.is_some() {
                 return Ok(());
             }
-            let (node, id) = match runs {
+            let used = jobs.iter().map(|(_, job)| job.number()).max().unwrap_or(0);
+            let (node, id) = match jobs.into_iter().rfind(|(_, job)| job.runs()) {
                 Some((node, job)) => (node, job.id),
                 None => {
                     let node = self.choose_soon(cx, shard).await?;
-                    prepare(cx, &node).await?;
+                    despite_keeper_loss(|| prepare(cx, &node)).await?;
                     let in_bucket = store.attempts(&self.0.name, shard).await?;
                     let number = in_bucket.iter().map(|a| a.number).fold(used, u32::max) + 1;
                     let id = format!("{}{shard}:{number}", ids(&self.0.cluster, &self.0.name));
                     let folder = self.0.folder(shard, number);
-                    let known = Start { server: node.name.clone(), notes: notes.to_vec() };
-                    store.add_start(&folder, &known).await?;
+                    self.1.lock().await.insert(folder.clone(), notes.to_vec());
                     self.start(cx, &node, &id, &folder, shard).await?;
                     (node, id)
                 }
@@ -578,7 +582,7 @@ impl Step for BackUp {
         let mut refusals = Vec::new();
         let mut done = true;
         for shard in &self.0.shards {
-            let runs = self.found(cx, shard).await?.0.is_some();
+            let runs = self.0.jobs(cx, shard).await?.iter().any(|(_, job)| job.runs());
             if self.0.finished(&store, shard).await?.is_some() {
                 continue;
             }
@@ -608,22 +612,28 @@ impl Step for BackUp {
 }
 
 /// Writes the entry into the catalogue. Until then there is no backup.
-struct Enter(What);
+struct Enter(What, Begun);
 
 impl Enter {
     async fn entry(&self, cx: &OpCx, store: &Store<'_>) -> Result<Backup> {
         let What { cluster, name, kind, base, shards, .. } = &self.0;
         let mut backup = Backup::new(name, cluster, *kind, clock(cx, &store.via).await?);
         backup.base = base.as_ref().map(|base| base.name.clone());
-        let mut starts = BTreeMap::new();
+        let (mut makers, mut notes) = (BTreeMap::new(), Vec::new());
         for shard in shards {
             let (attempt, checked) = self
                 .0
                 .finished(store, shard)
                 .await?
                 .ok_or_else(|| Error::NotFound(format!("a complete backup of shard {shard} in {name}")))?;
-            let start = store.start(&self.0.folder(shard, attempt)).await?;
-            starts.extend(start.map(|start| (shard.clone(), start)));
+            match self.1.lock().await.get(&self.0.folder(shard, attempt)) {
+                Some(known) => notes.extend(known.iter().cloned()),
+                None => notes.push(
+                    "another run of kh began this backup, so rows that waited on a server then may not be in it".into(),
+                ),
+            }
+            let made = self.0.jobs(cx, shard).await?.into_iter().find(|(_, job)| job.number() == attempt);
+            makers.extend(made.map(|(node, _)| (shard.clone(), node.name)));
             backup.shards.push(Shard {
                 shard: shard.clone(),
                 attempt,
@@ -633,7 +643,7 @@ impl Enter {
                 stored_bytes: checked.stored_bytes,
             });
         }
-        (backup.version, backup.notes) = missing(cx, store, &backup, &starts).await?;
+        (backup.version, backup.notes) = missing(cx, store, &backup, &makers, notes).await?;
         // It may have been damaged since this backup was begun, which can take hours.
         refuse_damage(store, base.as_ref()).await?;
         Ok(backup)

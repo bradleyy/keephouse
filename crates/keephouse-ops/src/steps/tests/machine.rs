@@ -10,7 +10,7 @@ use keephouse_testkit::{Fault, Kind, On, SimCluster};
 use super::{blocked, state};
 use crate::observe::{Service, observe_removal};
 use crate::steps::*;
-use crate::testing::{cluster, cluster_with_keepers, get, op, rules, run, set};
+use crate::testing::{cluster, cluster_with_keepers, get, op, rules, run, says, set};
 
 fn request(sim: &SimCluster, name: &str, disk: bool) -> LaunchRequest {
     let tags = [(tags::REPLICA, name.to_owned()), (tags::HOST, format!("{name}.sim")), (tags::ROLES, "server".into())];
@@ -171,8 +171,31 @@ async fn a_name_that_the_provider_does_not_manage_is_for_the_operator() {
     // Once it has been moved by hand, the step is done.
     let id = sim.node("s1r2").id;
     sim.with(|state| state.names.insert("s1r1.sim".into(), id));
-    assert_eq!(state(&sim, &MoveName::new("s1r1.sim", to.clone())).await, StepState::Done);
+    run(&sim, vec![Box::new(MoveName::new("s1r1.sim", to.clone()))]).await.unwrap();
     assert!(MoveName::new("a'; reboot; '", to.clone()).state(&sim.op_cx()).await.is_err());
+}
+
+/// The resolver of a network remembers for a while that there was no such name.
+#[tokio::test(start_paused = true)]
+async fn nobody_asks_for_a_name_that_is_not_set_yet() {
+    let sim = cluster();
+    let to = Target::of(&sim.node("s1r2"));
+    sim.on_script(RESOLVE_LABEL, |ask, script| {
+        let is_set = ask.state.names.contains_key("s1r9.sim");
+        assert!(is_set, "asked too early: {}", script.body);
+        Ok(says(format!("{} STREAM s1r9.sim\n", ask.state.machine("s1r2").address)))
+    });
+    run(&sim, vec![Box::new(MoveName::new("s1r9.sim", to))]).await.unwrap();
+}
+
+/// In Docker a machine has no address when a run was killed that had just taken it out of its network to give it the name.
+#[tokio::test(start_paused = true)]
+async fn a_name_moves_to_a_machine_that_has_no_address_at_the_moment() {
+    let sim = cluster();
+    let to = Target::of(&sim.node("s1r2"));
+    sim.with(|state| state.machine_mut("s1r2").address.clear());
+    run(&sim, vec![Box::new(MoveName::new("s1r1.sim", to))]).await.unwrap();
+    assert!(sim.node("s1r2").address.is_some());
 }
 
 /// ClickHouse remembers addresses, and would go on talking to the old machine.

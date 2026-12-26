@@ -1,30 +1,22 @@
 # From GitHub Actions
 
-How to run `kh` in a workflow: health checks on a schedule, and migrations or node operations that someone approves.
+Health checks on a schedule, and migrations or node operations that someone approves.
 
-> **Nobody has run these workflows yet.** There is no release to download, and `kh` has never run on real EC2. Try them
-> on a test cluster first.
+> **Nobody has run these workflows yet.** There is no release to download. Try them on a test cluster first.
 
-`kh` needs no open port and no SSH key. It reaches the nodes through SSM, so a runner that GitHub hosts can do it with
-an AWS role alone.
+`kh` needs no open port and no SSH key. It reaches the nodes through SSM, so a runner that GitHub hosts can do it with an
+AWS role alone.
 
-## Know this first
-
-**Whoever can make a workflow use the role can be root on your nodes.** `kh` runs its commands on the nodes as root,
-even for `kh status` and `kh doctor`. [iam.md](iam.md#know-this-first) says why. So:
-
-- Let AWS give each role to one environment of your repository only, never to every branch or pull request.
-- Let these environments be used from your main branch only.
-- Never use them in a workflow for pull requests. Whoever opens one can change what it runs.
+**Whoever can make a workflow use the role can be root on your nodes**, even with the role for `kh doctor`.
+[iam.md](iam.md#know-this-first) says why. So let AWS give each role to one environment of your repository, let these
+environments be used from your main branch only, and never use them in a workflow for pull requests.
 
 ## Set it up once
 
-This guide uses two environments, each with a role of its own:
-
-| Environment | For | Policies from [iam.md](iam.md) | Reviewer |
+| Environment | For | [Policies](iam.md#the-policies) | Reviewer |
 |---|---|---|---|
-| `clickhouse-health` | `kh doctor` | [the first one](iam.md#look-and-run-commands-on-the-nodes), and the one for [the password](iam.md#read-the-clickhouse-password) | none, it runs every day |
-| `clickhouse` | what changes the cluster | [those for the operator](iam.md#for-the-operator) | yes |
+| `clickhouse-health` | `kh doctor` | `operator-look.json`, `operator-password.json` | none, it runs every day |
+| `clickhouse` | what changes the cluster | those for the operator | yes |
 
 1. In AWS, add GitHub as an identity provider: the URL is `https://token.actions.githubusercontent.com` and the audience
    `sts.amazonaws.com`.
@@ -49,17 +41,14 @@ This guide uses two environments, each with a role of its own:
    }
    ```
 
-   Repositories made after 15 July 2026 have numbers in that name, as in
-   `repo:OWNER@123456/REPO@456789:environment:...`. [GitHub's
-   guide](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws) has the
-   details.
-3. For the role that changes the cluster, raise the maximum session duration in AWS. A session lasts one hour unless you
-   ask for more, and a new node may copy data for longer than that. When it ends, `kh` can do nothing more, and you have
-   to run the command again.
+   Repositories made after 15 July 2026 have numbers in that name, as in `repo:OWNER@123456/REPO@456789:environment:...`.
+   [GitHub's guide](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
+   has the details.
+3. For the role that changes the cluster, raise the maximum session duration in AWS. A new node may copy data for longer
+   than the usual hour. When the session ends, `kh` stops, and you have to run the command again.
 4. In GitHub, make the two environments. Allow only your main branch in both, and add a required reviewer to
    `clickhouse`.
-5. Put `kh.toml` into the repository. It holds no secrets: `password` only says where the password is. With
-   `{ ssm-parameter = "/clickhouse/prod/admin" }` the role reads it, and GitHub never has it.
+5. Put `kh.toml` into the repository. It holds no secrets: `password` only says where the password is.
 
 ## Check the cluster every morning
 
@@ -98,17 +87,8 @@ jobs:
       - run: kh doctor --fail-on warning
 ```
 
-The job fails when `kh` ends with anything but 0:
-
-| Exit code | Here it means |
-|---|---|
-| 0 | nothing found that is bad enough |
-| 1 | it could not check everything, or could not start. This is not the same as healthy |
-| 2 | it found problems |
-
-For a problem that you know and accept, add a `silence` entry with a reason to `kh.toml`. The report still shows it, and
-it no longer fails the job. An entry accepts findings up to a warning. For a critical one it must say
-`severity = "critical"`.
+The job fails when `kh doctor` finds a problem, and also when it could not check everything. To accept a finding that you
+know, add a `silence` entry with a reason to [`kh.toml`](../crates/keephouse-cli/docs/kh.toml).
 
 ## Change the cluster
 
@@ -130,28 +110,10 @@ jobs:
       - run: kh migrate apply --yes
 ```
 
-- **`--yes` answers the question.** Nobody can type in a workflow, so without it `kh` changes nothing and fails. A step
-  that cannot be undone also needs `--confirm NAME`.
+- **`--yes` answers the question.** Without it `kh` changes nothing and fails, because nobody can type in a workflow. A
+  step that cannot be undone also needs `--confirm NAME`.
 - **The plan is made again when the command starts.** Someone who approves a job after reading a plan approves the
-  command, not that plan. If the cluster has changed since, so has the plan. `kh` still refuses whatever is not safe.
-- **A backup changes the cluster a little too.** It moves waiting rows to where they belong first, so
-  `kh backup create` needs `--yes` as well.
-- **Do not cancel a job that is running.** GitHub gives it about ten seconds, which is not enough to finish a step. `kh`
-  can cope with that, but a node may stay out of service until you run the same command again.
-
-`concurrency` keeps two jobs apart. `kh` has locks of its own as well, so a job and a person at a terminal do not get in
-each other's way: the one who comes second is told who holds the lock, and ends with 69. A migration waits up to ten
-minutes for the other one first; `--wait` changes that.
-
-## When a job failed
-
-Run the same command again. `kh` looks at the cluster, sees which steps are done, and goes on after them. The exit code
-says what to expect:
-
-| Exit code | Then |
-|---|---|
-| 65 | `kh` refused, because something was not safe. The message names the rule and what to do. Running it again changes nothing |
-| 69 | someone else is working on the cluster. Try again later |
-| 75 | it stopped on the way. Run it again to go on |
-
-With `--json`, `kh` writes one line for each event instead of text, for a workflow that wants to read them.
+  command, not that plan. `kh` still refuses whatever is not safe.
+- **Do not cancel a job that is running.** A node may stay out of service until you run the same command again.
+- **When a job failed**, run it again if the exit code is 75, and later if it is 69, because someone else is at work. With
+  65 the message says what to correct first.

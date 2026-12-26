@@ -1,20 +1,20 @@
 //! A machine with systemd and the packaged ClickHouse, in a container.
 
-use std::collections::BTreeMap;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use keephouse_core::check::{CheckCx, Finding};
-use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::{ClusterName, Node, NodeId, NodeState, Phase, Result, Role, Topology};
+use keephouse_core::exec::Output;
+use keephouse_core::{ClusterName, Node, Topology};
 use keephouse_server::{Credentials, ExecSql};
 use keephouse_testkit::SimCluster;
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
+use keephouse_testkit::docker::{Cleanup, DockerExec, docker, docker_fed, docker_ok, own_cgroups};
 
 use crate::report::{Limits, Report, run};
+use engine::node;
+
+#[path = "../../../tests/common/docker.rs"]
+mod engine;
 
 const PREFIX: &str = "c-doctor-node";
 
@@ -37,15 +37,8 @@ ENTRYPOINT ["/bin/sh", "/usr/local/lib/kh-lab/boot"]
 CMD []
 "#;
 
-/// The first program, as `image/boot` of keephouse-docker. systemd needs cgroups that it can write to. Where the engine
-/// mounts them read-only, this script has the right to mount, and gives it up before systemd starts.
-///
-/// Never leave out `bind`. Without it the cgroups of the whole computer change, and no container can start on it any more.
-const BOOT: &str = "if [ ! -w /sys/fs/cgroup ] && mount -o remount,bind,rw /sys/fs/cgroup; then
-  exec setpriv --inh-caps=-sys_admin --bounding-set=-sys_admin /lib/systemd/systemd
-fi
-exec /lib/systemd/systemd
-";
+/// The first program of the nodes that `kh` makes in Docker.
+const BOOT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../keephouse-docker/image/boot"));
 
 /// Small caches and pools, and a Keeper inside the server.
 const CONFIG: &str = "<clickhouse>
@@ -77,64 +70,11 @@ const USERS: &str =
 /// What keephouse-bootstrap tells systemd about the data disk.
 const DATA_DISK: &str = "[Unit]\nAssertPathIsMountPoint=/var/lib/clickhouse\n";
 
-async fn docker(args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // The command may end without reading everything.
-    let _ = stdin.write_all(input).await;
-    drop(stdin);
-    let output = child.wait_with_output().await.unwrap();
-    Output {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        truncated: false,
-    }
-}
-
-pub async fn docker_ok(args: &[&str], input: &str) -> String {
-    let output = docker(args, input.as_bytes()).await;
-    assert!(output.success(), "docker {args:?}: {}{}", output.stdout, output.stderr);
-    output.stdout.trim().to_owned()
-}
-
-/// What gives a container cgroups that it can write to, as `options_for` of keephouse-docker: Kiri takes the usual option
-/// and does nothing about it, so there [`BOOT`] needs the right to mount.
-async fn own_cgroups() -> &'static str {
-    let engine = docker_ok(&["info", "--format", "{{.OperatingSystem}}"], "").await;
-    if engine == "Kiri" { "--cap-add=SYS_ADMIN" } else { "--security-opt=writable-cgroups=true" }
-}
-
-struct DockerExec;
-
-#[async_trait]
-impl NodeExec for DockerExec {
-    async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
-        Ok(docker(&["exec", "-i", node.id.as_str(), "bash", "-s"], script.body.as_bytes()).await)
-    }
-
-    async fn put_file(&self, _: &Node, _: &str, _: &[u8], _: u32, _: &str) -> Result<()> {
-        unreachable!("a check changes nothing")
-    }
-}
-
-/// One machine. Dropping it removes the container.
+/// One machine.
 pub struct Lab {
     pub id: String,
     pub version: &'static str,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", &self.id]).output();
-    }
+    _cleanup: Cleanup,
 }
 
 /// What differs from a healthy machine before the first start.
@@ -156,15 +96,18 @@ impl Lab {
 
     pub async fn boot(name: &str, (version, base): (&'static str, &str), options: &Options<'_>) -> Self {
         let image = format!("{PREFIX}-img:{version}");
-        docker_ok(&["build", "-q", "-t", &image, "--build-arg", &format!("BASE={base}"), "-"], DOCKERFILE).await;
+        let base = format!("BASE={base}");
+        docker_fed(&["build", "-q", "-t", &image, "--build-arg", &base, "-"], DOCKERFILE).await;
         let unique = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() % 1_000_000;
-        let lab = Self { id: format!("{PREFIX}-{name}-{}-{unique}", version.replace('.', "")), version };
-        let mut args = vec!["create", "--name", &lab.id, "--memory=1500m", "--cpus=2", "--cgroupns=private"];
-        args.extend([own_cgroups().await, "--tmpfs=/run", "--tmpfs=/run/lock", "--cap-add=SYS_PTRACE"]);
+        let id = format!("{PREFIX}-{name}-{}-{unique}", version.replace('.', ""));
+        let lab = Self { _cleanup: Cleanup::of(&id), id, version };
+        let mut args = vec!["create", "--name", &lab.id, "--memory=1500m", "--cpus=2"];
+        args.extend(own_cgroups().await);
+        args.extend(["--ulimit=nofile=1048576:1048576", "--tmpfs=/run", "--tmpfs=/run/lock", "--cap-add=SYS_PTRACE"]);
         args.extend(options.data.unwrap_or(&["--tmpfs=/var/lib/clickhouse:size=1g"]));
         args.extend(options.docker);
         args.push(&image);
-        docker_ok(&args, "").await;
+        docker_ok(&args).await;
         let files = [
             ("/usr/local/lib/kh-lab/boot", BOOT),
             ("/etc/clickhouse-server/config.d/10-lab.xml", CONFIG),
@@ -177,9 +120,9 @@ impl Lab {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
         }
-        docker_ok(&["cp", "-q", &format!("{}/.", tree.display()), &format!("{}:/", lab.id)], "").await;
+        docker_ok(&["cp", "-q", &format!("{}/.", tree.display()), &format!("{}:/", lab.id)]).await;
         std::fs::remove_dir_all(tree).unwrap();
-        docker_ok(&["start", &lab.id], "").await;
+        docker_ok(&["start", &lab.id]).await;
         lab
     }
 
@@ -202,20 +145,20 @@ impl Lab {
     }
 
     pub async fn exec(&self, script: &str) -> Output {
-        docker(&["exec", "-i", &self.id, "bash", "-s"], script.as_bytes()).await
+        docker(&["exec", "-i", &self.id, "bash", "-s"], script).await
     }
 
     pub async fn sh(&self, script: &str) -> String {
-        docker_ok(&["exec", "-i", &self.id, "bash", "-euo", "pipefail", "-s"], script).await
+        docker_fed(&["exec", "-i", &self.id, "bash", "-euo", "pipefail", "-s"], script).await
     }
 
     pub async fn sql(&self, sql: &str) -> String {
-        docker_ok(&["exec", "-i", &self.id, "clickhouse-client", "-m", "--queries-file", "/dev/stdin"], sql).await
+        docker_fed(&["exec", "-i", &self.id, "clickhouse-client", "-m", "--queries-file", "/dev/stdin"], sql).await
     }
 
     /// For statements that fail on purpose. Each runs on its own.
     pub async fn sql_that_fails(&self, sql: &str) {
-        let output = docker(&["exec", "-i", &self.id, "clickhouse-client", "-q", sql], b"").await;
+        let output = docker(&["exec", "-i", &self.id, "clickhouse-client", "-q", sql], "").await;
         assert!(!output.success(), "this should have failed: {sql}");
     }
 
@@ -233,26 +176,7 @@ impl Lab {
     }
 
     pub fn node(&self) -> Node {
-        Node {
-            id: NodeId::new(&self.id),
-            cluster: ClusterName::new("test"),
-            name: "ch1".into(),
-            roles: [Role::Server].into(),
-            shard: Some("1".into()),
-            replica: Some("r1".into()),
-            keeper_id: None,
-            host: "ch1".into(),
-            address: None,
-            phase: Phase::Active,
-            operation: None,
-            data_disks: None,
-            zone: None,
-            machine_type: None,
-            image: None,
-            state: NodeState::Running,
-            launched_at: None,
-            tags: BTreeMap::new(),
-        }
+        Node { replica: Some("r1".into()), ..node(&self.id, "ch1", "1", None) }
     }
 
     pub async fn report(&self) -> Report {

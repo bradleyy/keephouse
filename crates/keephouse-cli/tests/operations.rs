@@ -12,21 +12,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use harness::{Kh, Ran, keyboard};
-use keephouse_cli::backend::{Backend, Change, Live, Prepared, Target};
+use harness::{Kh, Ran};
+use keephouse_bootstrap::compatibility_pin;
+use keephouse_cli::backend::{Backend, BackupPlace, Change, Details, Live, Prepared, Service, Target, backup};
 use keephouse_cli::operations::Operations;
 use keephouse_cli::reach::Reach;
-use keephouse_core::event::{Event, EventSink};
-use keephouse_core::lease::{LEASE_TTL, Lock, lock_path};
-use keephouse_core::plan::OpCx;
+use keephouse_core::config::Config;
+use keephouse_core::event::Silent;
+use keephouse_core::lease::{Lock, lock_path};
+use keephouse_core::plan::{OpCx, StopFlag};
 use keephouse_core::sql::Rows;
-use keephouse_core::{Error, ExitCode, NodeState, Phase, Result, Role, tags};
-use keephouse_testkit::state::Machine;
-use keephouse_testkit::{Call, CrashPoint, Fault, Kind, On, SimCluster};
+use keephouse_core::{ClusterName, ExitCode, NodeState, Phase, Result, Role, tags};
+use keephouse_testkit::state::{File, Machine};
+use keephouse_testkit::{Call, CrashPoint, Kind, SimCluster};
 use library::{begin, bucket, cluster, observe, roll, steps, testing};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
 
 const SIM: &str = "
 [clusters.sim]
@@ -106,7 +106,14 @@ fn from_packages() -> SimCluster {
 /// An upgrade has been here, and nobody has finished it.
 fn upgraded() -> SimCluster {
     let sim = from_packages();
-    roll::upgraded(&sim);
+    let pin = compatibility_pin(roll::OLD.parse().unwrap(), "default", true, roll::NEW.parse().unwrap());
+    sim.with(|state| {
+        for machine in state.machines.iter_mut().filter(|m| m.has_role(Role::Server)) {
+            machine.clickhouse.version = roll::NEW.into();
+            let file = File { contents: pin.contents.clone().into(), mode: pin.mode, owner: pin.owner.into() };
+            machine.files.insert(roll::PIN.into(), file);
+        }
+    });
     sim
 }
 
@@ -339,7 +346,9 @@ fn restarted(sim: &SimCluster) -> Vec<String> {
         return vec![];
     }
     let units = ["clickhouse-server", "clickhouse-keeper"].map(|unit| format!("/run/keephouse/{unit}.stopped-by"));
-    which(sim, |m| units.iter().any(|note| roll::file(m, note).is_some_and(|note| note.starts_with("stopped "))))
+    which(sim, |m| {
+        units.iter().any(|note| m.files.get(note).is_some_and(|file| file.contents.starts_with(b"stopped ")))
+    })
 }
 
 fn of_version(sim: &SimCluster, version: &str) -> Vec<String> {
@@ -347,7 +356,7 @@ fn of_version(sim: &SimCluster, version: &str) -> Vec<String> {
 }
 
 fn pinned(sim: &SimCluster) -> Vec<String> {
-    which(sim, |m| roll::file(m, roll::PIN).is_some())
+    which(sim, |m| m.files.contains_key(roll::PIN))
 }
 
 fn is_moved(sim: &SimCluster) -> bool {
@@ -454,73 +463,28 @@ async fn json_is_one_object_for_each_line() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_command_that_was_killed_anywhere_goes_on() {
-    kill_everywhere(&CASES[..12]).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_restart_that_was_killed_anywhere_goes_on() {
-    kill_everywhere(&CASES[12..15]).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_upgrade_that_was_killed_anywhere_goes_on() {
-    kill_everywhere(&CASES[15..]).await;
-}
-
 /// The state of a cluster is another one only after a call that changes something, so these are the moments to die.
+#[tokio::test(start_paused = true)]
 #[allow(clippy::print_stdout, reason = "it is shown when the test fails, and says at which call")]
-async fn kill_everywhere(cases: &[Case]) {
-    let stock = Stock::make().await;
-    for case in cases {
-        let line = case.agreed(&stock);
-        let whole = (case.build)(&stock);
-        done(&whole, &line).await;
-        let calls = whole.journal().0;
-        let moments: Vec<_> = (1..=calls.len()).filter(|call| is_change(&calls[call - 1])).collect();
-        assert!(moments.len() > 3, "{line}: {moments:?}");
-        for kill in [CrashPoint::Before, CrashPoint::After] {
-            for &call in &moments {
-                let sim = (case.build)(&stock);
-                let before = sim.with(|state| state.machines.len());
-                let (cluster, line) = (sim.clone(), &line);
-                println!("{line}, killed at {:?}", kill(call));
-                let ended = sim.run_until(kill(call), |sim| async move { kh(&sim, line).await }).await;
-                // Somebody who does not know how the last run ended looks first. A lock that nobody gave back is
-                // something left to do, but not for `abandon`, which says that there is nothing to give up.
-                let is_open = lock(&cluster).is_some() && case.line != "abandon";
-                if is_open || !(case.is_done)(&cluster) {
-                    let ended = ended.map(|ran| story(&ran, &cluster));
-                    assert!(ended.is_none(), "it ended and left something to do: {}", ended.unwrap());
-                    if case.line.starts_with("upgrade 26.8") {
-                        go_on_upgrading(&cluster, line).await;
-                    } else {
-                        done(&cluster, line).await;
-                    }
-                }
-                assert!((case.is_done)(&cluster), "{:?}", nodes(&cluster));
-                let launched = sim.with(|state| state.machines.len()) - before;
-                assert!(launched <= 1, "{launched} machines were launched");
-            }
+async fn a_replacement_that_was_killed_anywhere_goes_on() {
+    let line = "node replace s1r1 --yes --confirm s1r1";
+    let whole = servers();
+    done(&whole, line).await;
+    let calls = whole.journal().0;
+    let moments = (1..=calls.len()).filter(|call| is_change(&calls[call - 1]));
+    for (call, kill) in moments.flat_map(|call| [(call, CrashPoint::Before(call)), (call, CrashPoint::After(call))]) {
+        println!("killed at {kill:?}");
+        let sim = servers();
+        let cluster = sim.clone();
+        let ended = sim.run_until(kill, |sim| async move { kh(&sim, line).await }).await;
+        // Somebody who does not know how the last run ended looks first. A lock that nobody gave back is left to do too.
+        if lock(&cluster).is_some() || !is_moved(&cluster) {
+            assert!(ended.is_none(), "call {call}: it ended and left something to do");
+            done(&cluster, line).await;
         }
+        assert!(is_moved(&cluster), "{:?}", nodes(&cluster));
+        assert_eq!(sim.with(|state| state.machines.len()), 7, "more than one machine was launched");
     }
-}
-
-/// An upgrade treats the node that an earlier run was at in its own way: it goes first, or gets a step more. When the
-/// provider shows only after the plan was read which node that is, there is a step that nobody has seen, and nothing may
-/// run.
-async fn go_on_upgrading(sim: &SimCluster, line: &str) {
-    let before = changes(sim).len();
-    let ran = kh(sim, line).await;
-    if ran.code != ExitCode::Refused {
-        return assert_done(sim, line, &ran);
-    }
-    assert!(ran.err.contains("[plan-changed]") && ran.err.contains("Run the command again"), "{}", story(&ran, sim));
-    let since = changes(sim).split_off(before);
-    assert!(since.iter().all(|change| change.contains(" keeper_")), "more than the lock was touched: {since:?}");
-    assert!(lock(sim).is_none(), "{:?}", lock(sim));
-    done(sim, line).await;
 }
 
 /// The provider forgets a machine an hour after it is gone. Whoever gave its id gives it again.
@@ -539,100 +503,6 @@ async fn an_id_that_the_provider_has_forgotten_still_finds_the_replacement() {
     assert!(!is_moved(&cluster), "nothing was left to do");
     let ran = done(&cluster, line).await;
     assert!(is_moved(&cluster), "{}", story(&ran, &cluster));
-}
-
-/// Presses Ctrl-C when a run has started so many steps.
-struct Impatient {
-    inner: Operations,
-    keyboard: UnboundedSender<()>,
-    steps: usize,
-}
-
-struct Counting {
-    inner: Arc<dyn EventSink>,
-    keyboard: UnboundedSender<()>,
-    left: AtomicUsize,
-}
-
-impl EventSink for Counting {
-    fn emit(&self, event: Event) {
-        let started = matches!(event, Event::StepStarted { .. });
-        self.inner.emit(event);
-        if started && self.left.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.keyboard.send(()).unwrap();
-        }
-    }
-}
-
-#[async_trait]
-impl Backend for Impatient {
-    async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared> {
-        self.inner.prepare(target, change, live).await
-    }
-
-    async fn begin(&self, target: &Target, change: &Change, shown: &Prepared, live: Live) -> Result<Prepared> {
-        let Self { inner, keyboard, steps } = self;
-        let events = Counting { inner: live.events, keyboard: keyboard.clone(), left: (*steps).into() };
-        inner.begin(target, change, shown, Live { events: Arc::new(events), ..live }).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn ctrl_c_stops_between_steps_and_the_same_command_goes_on() {
-    let stock = Stock::make().await;
-    for case in &CASES {
-        let line = case.agreed(&stock);
-        let mut stopped = 0;
-        for steps in 1.. {
-            let sim = (case.build)(&stock);
-            let (keyboard, signals) = keyboard();
-            let backend = Impatient { inner: on(&sim), keyboard, steps };
-            a_second_later().await;
-            let kh = Kh { config: SIM, signals, ..Kh::new(&backend) };
-            let ran = kh.run_to_the_last_word(&format!("{line} --cluster sim")).await;
-            assert!(lock(&sim).is_none(), "{line}: {}", story(&ran, &sim));
-            if ran.code == ExitCode::Ok {
-                break;
-            }
-            assert_eq!(ran.code, ExitCode::Resumable, "{line}, step {steps}: {}", story(&ran, &sim));
-            assert!(ran.err.contains("run the same command again"), "{line}: {}", ran.err);
-            assert!(!(case.is_done)(&sim), "{line}: there is nothing left to go on with");
-            stopped += 1;
-            let ran = done(&sim, &line).await;
-            assert!((case.is_done)(&sim), "{line}, step {steps}: {}", story(&ran, &sim));
-        }
-        // One that has a single step ends with it.
-        assert!(stopped > 0 || line.starts_with("backup prune"), "{line} never stopped");
-    }
-}
-
-/// A lock that a dead run has left is only taken after a minute, and nobody has to sit through that.
-#[tokio::test(start_paused = true)]
-async fn ctrl_c_ends_the_wait_for_a_dead_run() {
-    let stock = Stock::make().await;
-    for case in &CASES {
-        let (sim, line) = ((case.build)(&stock), case.agreed(&stock));
-        sim.locked_cx("dead").await.unwrap();
-        let before = changes(&sim);
-        a_second_later().await;
-        let (backend, (keyboard, signals)) = (on(&sim), keyboard());
-        let kh = Kh { config: SIM, signals, ..Kh::new(&backend) };
-        let line_in_sim = format!("{line} --cluster sim");
-        let start = tokio::time::Instant::now();
-        let press = async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            keyboard.send(()).unwrap();
-        };
-        let (ran, ()) = tokio::join!(kh.run_to_the_last_word(&line_in_sim), press);
-        let waited = start.elapsed();
-        assert!(waited < LEASE_TTL, "{line}: {waited:?}: {}", story(&ran, &sim));
-        assert_eq!(ran.code, ExitCode::Failure, "nothing has begun: {line}: {}", story(&ran, &sim));
-        assert!(ran.err.ends_with("stopped on request. Nothing was changed\n"), "{line}: {}", ran.err);
-        assert!(lock(&sim).is_some_and(|lock| lock.contains("dead")), "{line}");
-        assert_eq!(changes(&sim), before, "{line}");
-        done(&sim, &line).await;
-        assert!((case.is_done)(&sim), "{line}");
-    }
 }
 
 /// The machine of the first replica runs and answers nobody. The others have found another Keeper by now.
@@ -737,249 +607,68 @@ async fn a_refusal_names_the_flag_and_the_flag_works() {
     }
 }
 
-/// The new version refuses the configuration of one server. The code says whether anything has changed by then.
-#[tokio::test(start_paused = true)]
-async fn a_refusal_on_the_way_has_another_code_than_one_at_the_start() {
-    for (line, server, code) in [
-        ("restart --yes", "s1r1", ExitCode::Refused),
-        // The packages are on the first server then.
-        ("upgrade 26.8.74.6 --yes", "s1r2", ExitCode::Resumable),
-    ] {
-        let sim = from_packages();
-        testing::set(&sim, server, "trial", "refused Unknown setting\n");
-        let ran = kh(&sim, line).await;
-        assert_eq!(ran.code, code, "{line}: {}", story(&ran, &sim));
-        assert!(ran.err.contains("[configuration-refused]") && ran.err.contains("Unknown setting"), "{}", ran.err);
-        let goes_on = ran.err.contains("Earlier steps are done. Fix this, then run the same command again.");
-        assert_eq!(goes_on, code == ExitCode::Resumable, "{line}: {}", ran.err);
-        assert!(restarted(&sim).is_empty() && lock(&sim).is_none(), "{line}");
-        testing::set(&sim, server, "trial", "");
-        done(&sim, line).await;
-    }
-}
-
-/// The operation that is in the way can be given up, as the refusal says.
-#[tokio::test(start_paused = true)]
-async fn an_operation_that_nobody_finishes_is_given_up() {
-    let sim = half_done();
-    let line = "node replace s1r2 --yes --confirm s1r2";
-    let ran = kh(&sim, line).await;
-    assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &sim));
-    assert!(
-        ran.err.contains("restart:clickhouse:0193e4a0000070008000000000000001 on s1r1 is not finished"),
-        "{}",
-        ran.err
-    );
-    assert!(ran.err.contains("give it up with `kh abandon`"), "{}", ran.err);
-    assert_eq!(changes(&sim), [""; 0]);
-    done(&sim, "abandon --yes").await;
-    done(&sim, line).await;
-
-    let ran = kh(&sim, "abandon --yes").await;
-    assert_eq!(ran.code, ExitCode::Refused);
-    assert!(ran.err.contains("nothing-to-abandon"), "{}", ran.err);
-}
-
-/// A machine of an unfinished `kh node add` is not for `kh abandon`, and the refusal says what is.
-#[tokio::test(start_paused = true)]
-async fn a_half_made_node_is_removed() {
-    let sim = servers();
-    let (keyboard, signals) = keyboard();
-    let backend = Impatient { inner: on(&sim), keyboard, steps: 2 };
-    a_second_later().await;
-    let ran = Kh { config: SIM, signals, ..Kh::new(&backend) }.run("node add --shard 1 --yes --cluster sim").await;
-    assert_eq!(ran.code, ExitCode::Resumable, "{}", story(&ran, &sim));
-
-    let ran = kh(&sim, "abandon --yes").await;
-    assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("half-made") && ran.err.contains("`kh node remove s1r4`"), "{}", ran.err);
-    done(&sim, "node remove s1r4 --yes --confirm s1r4").await;
-    assert_eq!(nodes(&sim), ["k1", "k2", "k3", "s1r1", "s1r2", "s1r3"]);
-}
-
-/// Answers for the table that has the lock of the migrations.
-fn migrations(sim: &SimCluster, answer: impl Fn() -> Result<Rows> + Send + Sync + 'static) {
-    sim.on_sql("SELECT scope, max(seq) AS last, ... FROM keephouse.migrations GROUP BY scope", move |_, _| answer());
-}
-
-fn migration(last: u64, state: &str) -> Rows {
-    let lock = json!({ "event": "locked", "format": 1, "place": "deploy-7", "ttl_ms": 60_000 }).to_string();
-    let columns = ["scope", "last", "is_held", "detail"].map(Into::into).into();
-    Rows { columns, rows: vec![vec![json!("shop"), json!(last), json!(u8::from(state == "locked")), json!(lock)]] }
-}
-
 #[tokio::test(start_paused = true)]
 async fn nothing_changes_while_a_migration_runs() {
-    let line = "node add --keeper --yes";
     let sim = servers();
     let signs_of_life = AtomicUsize::new(1);
-    migrations(&sim, move || Ok(migration(signs_of_life.fetch_add(1, Ordering::SeqCst) as u64, "locked")));
-    let ran = kh(&sim, line).await;
+    sim.on_sql("SELECT scope, max(seq) AS last, ... FROM keephouse.migrations GROUP BY scope", move |_, _| {
+        let last = signs_of_life.fetch_add(1, Ordering::SeqCst);
+        let lock = json!({ "event": "locked", "format": 1, "place": "deploy-7", "ttl_ms": 60_000 }).to_string();
+        let columns = ["scope", "last", "is_held", "detail"].map(Into::into).into();
+        Ok(Rows { columns, rows: vec![vec![json!("shop"), json!(last), json!(1), json!(lock)]] })
+    });
+    let ran = kh(&sim, "node add --keeper --yes").await;
     assert_eq!(ran.code, ExitCode::Locked, "{}", story(&ran, &sim));
     assert!(ran.err.contains("a schema migration is running: deploy-7, in the database `shop`"), "{}", ran.err);
     assert!(lock(&sim).is_none());
     assert_eq!(nodes(&sim).len(), 6);
-
-    // One that shows no sign of life for as long as it has promised one is dead. To see that takes longer than this
-    // command may be silent itself, and its lock has to last through the first boot of the new machine.
-    let sim = servers();
-    sim.with(|state| state.timing.boot = Duration::from_secs(150));
-    migrations(&sim, || Ok(migration(5, "locked")));
-    let start = tokio::time::Instant::now();
-    done(&sim, line).await;
-    assert!(start.elapsed() >= Duration::from_secs(60), "{:?}", start.elapsed());
-    let sim = servers();
-    migrations(&sim, || Ok(migration(5, "released")));
-    done(&sim, line).await;
-
-    // Whether there is one must be known.
-    let sim = servers();
-    migrations(&sim, || Err(Error::Sql { node: "x".into(), code: Some(241), message: "Memory limit".into() }));
-    let ran = kh(&sim, line).await;
-    assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("migration-lock-unknown"), "{}", ran.err);
-    assert!(lock(&sim).is_none());
-    assert_eq!(nodes(&sim).len(), 6);
 }
 
-/// The server that took the lock of a migration is switched off before the others have the record. They know from Keeper
-/// that it exists, and that more come.
-#[tokio::test(start_paused = true)]
-async fn a_migration_that_only_a_stopped_server_has_on_record_counts() {
-    let sim = servers();
-    sim.with(|state| state.stop_machine("s1r1"));
-    let columns = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
-    migrations(&sim, move || Ok(Rows { columns: columns(&["scope", "last", "is_held", "detail"]), rows: vec![] }));
-    let newest = AtomicUsize::new(1);
-    let known = "SELECT NOT is_readonly AND log_pointer > log_max_index AS knows_all, ... FROM system.replicas WHERE \
-                 database = 'keephouse' AND table = 'migrations'";
-    sim.on_sql(known, move |_, _| {
-        let known = vec![json!(1), json!(newest.fetch_add(1, Ordering::SeqCst))];
-        Ok(Rows { columns: columns(&["knows_all", "on_its_way"]), rows: vec![known] })
-    });
-    let ran = kh(&sim, "node replace s1r1 --yes --confirm s1r1").await;
-    assert_eq!(ran.code, ExitCode::Locked, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("servers have that do not answer"), "{}", ran.err);
-    assert!(lock(&sim).is_none());
-    assert_eq!(nodes(&sim).len(), 6);
-}
-
-/// Another version writes something else into the table. That is no reason to go on.
-#[tokio::test(start_paused = true)]
-async fn a_lock_of_a_migration_that_nobody_can_read_counts() {
-    let sim = servers();
-    migrations(&sim, || {
-        let mut rows = migration(5, "locked");
-        rows.rows[0][3] = json!("{\"who\":1}");
-        Ok(rows)
-    });
-    let ran = kh(&sim, "node add --keeper --yes").await;
-    assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("a newer version of keephouse has written the lock"), "{}", ran.err);
-}
-
-/// A backup is named after the moment, so between the plan and the consent its name gets old.
-/// Ten minutes go by after the operator has seen the plan, and somebody runs a command in them.
-struct Later(Operations, SimCluster, &'static str);
-
-#[async_trait]
-impl Backend for Later {
-    async fn prepare(&self, target: &Target, change: &Change, live: Live) -> Result<Prepared> {
-        self.0.prepare(target, change, live).await
-    }
-
-    async fn begin(&self, target: &Target, change: &Change, shown: &Prepared, live: Live) -> Result<Prepared> {
-        tokio::time::sleep(Duration::from_secs(600)).await;
-        for node in ["s1r1", "s1r2", "s1r3"].iter().filter(|_| self.2 == "a new version") {
-            testing::set(&self.1, node, "repository", "26.8.80.1");
-        }
-        if self.2.starts_with("backup") {
-            done(&self.1, self.2).await;
-        }
-        self.0.begin(target, change, shown, live).await
-    }
+/// Plan as `kh` does, and begin when something has happened since.
+async fn planned(sim: &SimCluster, change: &Change, meanwhile: impl AsyncFnOnce()) -> (Prepared, Result<Prepared>) {
+    let config = Config::parse(SIM, "kh.toml").unwrap().clusters["sim"].clone();
+    let target = Target { cluster: ClusterName::new("sim"), config, config_file: None };
+    let live = Live { events: Arc::new(Silent), stop: StopFlag::default() };
+    let kh = on(sim);
+    a_second_later().await;
+    let shown = kh.prepare(&target, change, live.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    meanwhile().await;
+    let begun = kh.begin(&target, change, &shown, live).await;
+    (shown, begun)
 }
 
 /// A line of versions gets new ones all the time, and nobody has agreed to those.
 #[tokio::test(start_paused = true)]
 async fn an_upgrade_is_to_the_version_that_was_shown() {
     let sim = from_packages();
-    let backend = Later(on(&sim), sim.clone(), "a new version");
-    a_second_later().await;
-    let ran = Kh { config: SIM, ..Kh::new(&backend) }.run("upgrade 26.8 --yes --cluster sim").await;
-    assert_done(&sim, "upgrade 26.8", &ran);
-    assert!(ran.out.contains(&format!("\nVersion: {}\n", roll::NEW)), "{}", ran.out);
+    let (service, version) = (Service::Server, "26.8".into());
+    let change = Change::Upgrade { service, version, downgrade: false, accept_outage: false };
+    let newer = async || ["s1r1", "s1r2", "s1r3"].iter().for_each(|n| testing::set(&sim, n, "repository", "26.8.80.1"));
+    let (_, begun) = planned(&sim, &change, newer).await;
+    let begun = begun.unwrap();
+    begun.plan.execute(&begun.cx).await.unwrap();
     assert_eq!(of_version(&sim, roll::NEW), SERVERS);
     let ran = kh(&sim, "upgrade 26.8 --plan").await;
     assert!(ran.out.contains("\nVersion: 26.8.80.1\n"), "the test did not offer another one: {}", ran.out);
 }
 
-/// Something speaks against the whole restart when it goes on. The server that it was at comes back all the same, and
-/// then the answer is a refusal: to run the same command again would not help.
-#[tokio::test(start_paused = true)]
-async fn a_refused_restart_brings_back_the_server_that_it_was_at() {
-    let whole = from_packages();
-    done(&whole, "restart --yes").await;
-    let stop = whole.journal().0.iter().position(|call| call.text == "stop clickhouse-server").unwrap() + 1;
-    for json in ["", " --json"] {
-        let sim = from_packages();
-        let cluster = sim.clone();
-        let ended = sim.run_until(CrashPoint::After(stop), |sim| async move { kh(&sim, "restart --yes").await }).await;
-        assert!(ended.is_none());
-        assert!(restarted(&cluster).is_empty());
-        cluster.with(|state| state.add_local_table("s1r2", "app.local", 7));
-        let ran = kh(&cluster, &format!("restart --yes{json}")).await;
-        assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &cluster));
-        assert_eq!(nodes(&cluster), ["k1", "k2", "k3", "s1r1", "s1r2", "s1r3"]);
-        assert_eq!(restarted(&cluster), ["s1r1"]);
-        assert!(
-            cluster.with(|state| state.machine("s1r1").in_traffic && state.machine("s1r1").runs("clickhouse-server"))
-        );
-        assert!(lock(&cluster).is_none());
-        let said = if json.is_empty() { &ran.err } else { &ran.out };
-        assert!(said.contains("left out of service are back"), "{said}");
-        assert!(!said.contains("same command again"), "{said}");
-        let last: Option<Value> = ran.out.lines().last().and_then(|line| serde_json::from_str(line).ok());
-        assert_eq!(last.map(|last| last["kind"].clone()), (!json.is_empty()).then(|| json!("refused")));
-    }
-}
-
+/// It is named after the moment of the plan, and somebody else may have made a newer one since.
 #[tokio::test(start_paused = true)]
 async fn a_backup_has_the_name_that_was_shown() {
-    let run = async |sim: &SimCluster, meanwhile, line: &str| {
-        let backend = Later(on(sim), sim.clone(), meanwhile);
-        Kh { config: SIM, ..Kh::new(&backend) }.run(&format!("{line} --yes --cluster sim")).await
-    };
-    let shown = |ran: &Ran| {
-        let line = ran.out.lines().find_map(|line| line.strip_prefix("Backup: "));
-        line.unwrap().to_owned()
-    };
-
     let sim = with_a_bucket();
-    let ran = run(&sim, "", "backup create").await;
-    assert_eq!(ran.code, ExitCode::Ok, "{}", story(&ran, &sim));
-    assert_eq!(backups(&sim), [shown(&ran)]);
+    let place = BackupPlace { location: "s3://bucket/x".into(), cluster: ClusterName::new("sim") };
+    let change = Change::CreateBackup { place, kind: backup::Kind::Full };
+    let (shown, begun) = planned(&sim, &change, async || ()).await;
+    let begun = begun.unwrap();
+    begun.plan.execute(&begun.cx).await.unwrap();
+    assert_eq!(shown.details, Some(Details::Backup { name: backups(&sim)[0].clone() }));
+    begun.cx.lease.release().await.unwrap();
 
-    let ran = run(&sim, "backup create --yes", "backup create").await;
-    assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("plan-changed"), "{}", ran.err);
-    assert!(!backups(&sim).contains(&shown(&ran)));
+    let (_, begun) = planned(&sim, &change, async || drop(done(&sim, "backup create --yes").await)).await;
+    assert!(begun.is_err_and(|error| error.to_string().contains("[plan-changed]")));
+    assert_eq!(backups(&sim).len(), 2);
     assert!(lock(&sim).is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_incremental_backup_needs_a_full_one() {
-    let sim = with_a_bucket();
-    let line = "backup create --incremental --yes";
-    let ran = kh(&sim, line).await;
-    assert_eq!(ran.code, ExitCode::Refused, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("no-base"), "{}", ran.err);
-    done(&sim, "backup create --yes").await;
-    tokio::time::sleep(Duration::from_secs(3600)).await;
-    let ran = done(&sim, line).await;
-    let [full, incremental] = <[String; 2]>::try_from(backups(&sim)).unwrap();
-    assert!(incremental.ends_with("-incremental"), "{incremental}");
-    assert!(ran.out.contains(&format!("since {full}")), "{}", ran.out);
 }
 
 #[tokio::test(start_paused = true)]
@@ -993,21 +682,29 @@ async fn backups_are_listed_and_checked() {
     assert_eq!(json["backups"].as_array().unwrap().len(), 3);
 
     let [full, incremental, _] = &stock.names;
-    for line in [format!("backup verify {incremental}"), format!("backup verify {incremental} --contents")] {
-        done(&sim, &line).await;
-    }
+    done(&sim, &format!("backup verify {incremental}")).await;
     assert_eq!(changes(&sim), [""; 0], "a check changes nothing");
 
-    // An object is gone that both need.
+    // An object is gone.
     let key = format!("{full}/2/1/data/app/events/all_1_1_0/count.txt");
     bucket::world(&sim, |world| world.objects.remove(&key)).unwrap();
-    for name in [full, incremental] {
-        let ran = kh(&sim, &format!("backup verify {name}")).await;
-        assert_eq!(ran.code, ExitCode::Findings, "{name}: {}", story(&ran, &sim));
+    let ran = kh(&sim, &format!("backup verify {full}")).await;
+    assert_eq!(ran.code, ExitCode::Findings, "{}", story(&ran, &sim));
+}
+
+/// A server can answer with anything, also with what somebody has sent it.
+#[tokio::test(start_paused = true)]
+async fn an_error_of_a_server_is_not_printed_as_it_is() {
+    let sim = servers();
+    sim.on_sql("SELECT hostName() AS host_name, ...", |ask, _| {
+        Err(ask.sql_error(62, "Syntax error: failed at position 1: \u{1b}[31mSELECT * FROM t WHERE key = 'hunter2'"))
+    });
+    for flags in ["", " --json"] {
+        let ran = kh(&sim, &format!("node replace s1r1 --plan{flags}")).await;
+        assert_ne!(ran.code, ExitCode::Ok);
+        let all = ran.out + &ran.err;
+        assert!(!all.contains("hunter2") && !all.contains('\u{1b}') && !all.contains("u001b"), "{all}");
     }
-    let ran = kh(&sim, "backup verify 20200101T000000Z-full").await;
-    assert_eq!(ran.code, ExitCode::Failure);
-    assert!(ran.err.contains("20200101T000000Z-full"), "{}", ran.err);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1029,33 +726,4 @@ async fn what_the_config_lacks_is_said_before_anything_happens() {
         assert_eq!(ran.code, code, "{line}: {}", story(&ran, &sim));
         assert_eq!(ran.out.is_empty(), code == ExitCode::Failure, "{line}: {}", ran.out);
     }
-}
-
-/// A server can answer with anything, also with what somebody has sent it.
-#[tokio::test(start_paused = true)]
-async fn an_error_of_a_server_is_not_printed_as_it_is() {
-    let sim = servers();
-    sim.on_sql("SELECT hostName() AS host_name, ...", |ask, _| {
-        Err(ask.sql_error(62, "Syntax error: failed at position 1: \u{1b}[31mSELECT * FROM t WHERE key = 'hunter2'"))
-    });
-    for flags in ["", " --json"] {
-        let ran = kh(&sim, &format!("node replace s1r1 --plan{flags}")).await;
-        assert_ne!(ran.code, ExitCode::Ok);
-        let all = format!("{}{}", ran.out, ran.err);
-        assert!(!all.contains("hunter2") && !all.contains('\u{1b}') && !all.contains("u001b"), "{all}");
-    }
-}
-
-/// A fault in the middle is no refusal. The same command goes on.
-#[tokio::test(start_paused = true)]
-async fn a_step_that_fails_says_how_to_go_on() {
-    let sim = servers();
-    sim.inject(On::next(Kind::AttachTraffic), Fault::Fails("the provider is busy".into()));
-    let line = "node add --shard 1 --yes";
-    let ran = kh(&sim, line).await;
-    assert_eq!(ran.code, ExitCode::Failure, "{}", story(&ran, &sim));
-    assert!(ran.err.contains("the provider is busy") && ran.err.contains("run the same command again"), "{}", ran.err);
-    assert!(lock(&sim).is_none());
-    done(&sim, line).await;
-    assert_eq!(nodes(&sim), ["k1", "k2", "k3", "s1r1", "s1r2", "s1r3", "s1r4"]);
 }

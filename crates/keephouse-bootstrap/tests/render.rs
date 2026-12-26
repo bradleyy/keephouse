@@ -8,9 +8,7 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use common::{layout, member, new_nodes, server, spec};
-use keephouse_bootstrap::{
-    Disk, Layout, NodeFile, NodeSpec, ServerSpec, compatibility_pin, keeper_compatibility_pin, secrets_file,
-};
+use keephouse_bootstrap::{Disk, Layout, NodeFile, NodeSpec, ServerSpec, compatibility_pin, keeper_compatibility_pin};
 use keephouse_core::config::{NewNodes, SqlObjects};
 
 /// The node that uses everything: a server and a Keeper that joins k1 and k2.
@@ -40,7 +38,7 @@ fn files_of_each_kind_of_node() {
         spec.files()
             .unwrap()
             .iter()
-            .map(|file| format!("{:04o} {:<10} {} secret={}\n", file.mode, file.owner, file.path, file.secret))
+            .map(|file| format!("{:04o} {:<10} {}\n", file.mode, file.owner, file.path))
             .collect()
     };
     let keeper = NodeSpec { server: None, ..full() };
@@ -262,15 +260,8 @@ fn the_disk_reaches_the_script() {
 }
 
 #[test]
-fn secrets_are_only_in_their_own_file() {
-    let file = secrets_file("main", &"inter<server".into(), &"clu&ster".into()).unwrap();
-    assert!(file.secret && file.mode == 0o400 && file.owner == "clickhouse:clickhouse", "{file:?}");
-    assert!(file.contents.contains("inter&lt;server") && file.contents.contains("clu&amp;ster"));
-    let debug = format!("{file:?}");
-    assert!(!debug.contains("&lt;server") && !debug.contains("&amp;ster"), "{debug}");
-
+fn no_file_ends_the_script_that_holds_it() {
     for file in full().files().unwrap() {
-        assert!(!file.secret, "{}", file.path);
         assert!(file.contents.ends_with('\n') && !file.contents.contains("KEEPHOUSE.END\n"), "{}", file.path);
     }
 }

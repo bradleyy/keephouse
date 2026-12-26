@@ -8,8 +8,10 @@ use keephouse_core::plan::{Danger, OpCx, Step, StepState};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role};
 use keephouse_schema::{Inventory, Kind, Object, Secrets, Stored};
+use tokio::time::sleep;
 
 use crate::begin::OperationId;
+use crate::steps::{SECOND, blocked_by};
 
 /// Refuses early when the node has a user, a view, a function or anything else made with SQL that no other
 /// server has. `CheckRemovable` looks only at rows.
@@ -23,6 +25,7 @@ pub(super) struct CheckOnlyHere {
     policy: RemovalPolicy,
 }
 
+const RULE: &str = "only-on-node";
 /// How many names fit into a message.
 const NAMES: usize = 20;
 
@@ -70,12 +73,36 @@ impl CheckOnlyHere {
             warn(format!("only {name} has these, and they are lost with it: {only}"));
             return Ok(None);
         }
-        Ok(Some(Refusal::new("only-on-node", format!("no other server has these, which are on {name}: {only}")).with_fix(
+        Ok(Some(Refusal::new(RULE, format!("no other server has these, which are on {name}: {only}")).with_fix(
             format!(
                 "Create on another server what is still needed, and drop it on {name}. If you give up all of it, pass \
                  --accept-unreplicated-loss"
             ),
         )))
+    }
+
+    async fn look(&self, cx: &OpCx) -> Result<StepState> {
+        let topology = cx.cloud.topology(&cx.cluster).await?;
+        let Some(node) = topology.nodes.iter().find(|n| n.id == self.node) else { return Ok(StepState::Done) };
+        // Once it is off the lists, what is dropped everywhere else stays on it.
+        if node.phase == Phase::Retiring && self.operation.owns(node) {
+            return Ok(StepState::Done);
+        }
+        if node.state == NodeState::Terminated {
+            let name = &node.name;
+            let message =
+                format!("users, views and functions that somebody made on {name} alone are gone with its machine");
+            cx.events.emit(Event::Warning { message });
+            return Ok(StepState::Done);
+        }
+        let others = topology.with_role(Role::Server).filter(|n| n.phase == Phase::Active && n.id != node.id);
+        let others: Vec<_> = others.filter(|n| n.state == NodeState::Running).collect();
+        match self.refusal(cx, node, &others).await {
+            Ok(None) => Ok(StepState::Done),
+            Ok(Some(refusal)) => Ok(StepState::Blocked(vec![refusal])),
+            Err(Error::Refused(refusals)) => Ok(StepState::Blocked(refusals)),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -126,27 +153,15 @@ impl Step for CheckOnlyHere {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        let topology = cx.cloud.topology(&cx.cluster).await?;
-        let Some(node) = topology.nodes.iter().find(|n| n.id == self.node) else { return Ok(StepState::Done) };
-        // Once it is off the lists, what is dropped everywhere else stays on it.
-        if node.phase == Phase::Retiring && self.operation.owns(node) {
-            return Ok(StepState::Done);
+        // An `ON CLUSTER` statement makes a table on one server a moment before the others.
+        for _ in 0..3 {
+            let found = self.look(cx).await?;
+            if !blocked_by(&found).iter().any(|refusal| refusal.rule == RULE) {
+                return Ok(found);
+            }
+            sleep(SECOND).await;
         }
-        if node.state == NodeState::Terminated {
-            let name = &node.name;
-            let message =
-                format!("users, views and functions that somebody made on {name} alone are gone with its machine");
-            cx.events.emit(Event::Warning { message });
-            return Ok(StepState::Done);
-        }
-        let others = topology.with_role(Role::Server).filter(|n| n.phase == Phase::Active && n.id != node.id);
-        let others: Vec<_> = others.filter(|n| n.state == NodeState::Running).collect();
-        match self.refusal(cx, node, &others).await {
-            Ok(None) => Ok(StepState::Done),
-            Ok(Some(refusal)) => Ok(StepState::Blocked(vec![refusal])),
-            Err(Error::Refused(refusals)) => Ok(StepState::Blocked(refusals)),
-            Err(error) => Err(error),
-        }
+        self.look(cx).await
     }
 
     async fn run(&self, _cx: &OpCx) -> Result<()> {

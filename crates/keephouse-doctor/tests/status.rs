@@ -510,9 +510,9 @@ async fn tables_are_unknown_while_they_load_and_for_a_user_who_may_not_see_them(
         Probe::Unknown(reason) => reason.as_str(),
         Probe::Seen(tables) => panic!("{name}: {tables:?}"),
     };
-    assert!(reason("s1r1").contains("still loading its tables, 12 jobs"), "{}", reason("s1r1"));
+    assert!(reason("s1r1").contains("still loading its tables: 12 jobs"), "{}", reason("s1r1"));
     assert!(reason("s1r2").contains("failed to load"), "{}", reason("s1r2"));
-    assert!(reason("s2r1").contains("grant it SHOW ON *.*"), "{}", reason("s2r1"));
+    assert!(reason("s2r1").contains("GRANT SHOW ON *.*"), "{}", reason("s2r1"));
     assert_eq!(shard(&status, "1").0, Health::Unknown);
     let asked = sim.journal().count("s1r1 query SELECT r.database");
     assert_eq!(asked, 0, "system.replicas hangs while tables load");

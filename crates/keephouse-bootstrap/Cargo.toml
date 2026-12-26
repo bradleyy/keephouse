@@ -15,8 +15,8 @@ workspace = true
 flate2.workspace = true
 jiff.workspace = true
 keephouse-core.workspace = true
-secrecy.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+keephouse-testkit.workspace = true
 tempfile.workspace = true

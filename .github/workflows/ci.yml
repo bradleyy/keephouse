@@ -45,7 +45,7 @@ jobs:
   test:
     name: Tests (${{ matrix.os }}, Rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
@@ -74,17 +74,24 @@ jobs:
   docker-tests:
     name: Tests against real containers (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: migrations, packages: --package keephouse-migrate }
-          - { part: nodes, packages: --package keephouse-ops --package keephouse-docker }
-          - { part: commands, packages: --package keephouse-cli }
-          - { part: the rest, packages: --workspace --exclude keephouse-migrate --exclude keephouse-ops --exclude keephouse-docker --exclude keephouse-cli }
+          - { part: migrations, tests: --package keephouse-migrate --lib --tests }
+          - { part: commands, tests: --package keephouse-cli --package keephouse-docker --tests }
+          - { part: backups, tests: --package keephouse-ops --test backup }
+          # A job that runs out of time does not say why a test failed, so the long ones are apart.
+          - { part: replacing nodes on the newest version, tests: --package keephouse-ops --test replace, names: NEWEST }
+          - { part: replacing nodes on the others, tests: --package keephouse-ops --test replace, names: --skip NEWEST }
+          - { part: scaling, tests: --package keephouse-ops --test scale }
+          - { part: upgrades, tests: --package keephouse-ops --test roll --test docker }
+          - { part: doctor, tests: --package keephouse-doctor --lib --test docker }
+          - { part: replication, tests: --package keephouse-doctor --test replication }
+          - { part: the rest, tests: --workspace --exclude keephouse-migrate --exclude keephouse-cli --exclude keephouse-docker --exclude keephouse-ops --exclude keephouse-doctor --lib --tests }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,12 +103,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Every ignored test is ignored for one reason: it needs Docker. Two at a time, because each
       # starts several servers.
-      - run: cargo test ${{ matrix.packages }} --locked --lib --bins --tests -- --ignored --test-threads=2
-      - name: Show containers left behind
+      - run: cargo test ${{ matrix.tests }} --locked --no-fail-fast -- --ignored --test-threads=2 ${{ matrix.names }}
+      - name: Show containers left behind, the disk, and what ran out of memory
         if: failure()
-        run: docker ps --all
+        run: |
+          docker ps --all
+          df --human-readable /
+          sudo dmesg | grep -i --before-context=50 'killed process' || true
 
-  # Each adapter is a workspace of its own, so that the dependencies of Cot and rustango stay out of kh.
+  # These are workspaces of their own, so that the dependencies of Cot and rustango stay out of kh.
   adapters:
     name: Adapter (${{ matrix.adapter }})
     runs-on: ubuntu-24.04
@@ -111,8 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `shared` is what the other two have in common.
-        adapter: [cot, rustango, shared]
+        adapter: [cot, rustango]
     defaults:
       run:
         working-directory: integrations/${{ matrix.adapter }}
@@ -136,10 +145,10 @@ jobs:
       # rustango without all of its features sees the tenants in another way.
       - if: matrix.adapter == 'rustango'
         run: cargo test --package test-project --features half-tenancy --locked our_feature -- --ignored
-      # These start ClickHouse and PostgreSQL in Docker. `shared` has none.
+      # These start ClickHouse and PostgreSQL in Docker.
       - run: cargo test --workspace --all-features --locked --lib --bins --tests -- --ignored --test-threads=2
 
-  # A Rust program with a Python package around it, and a workspace of its own like the adapters.
+  # The Python package. The other jobs check the Rust program in it.
   django:
     name: Django ${{ matrix.django }}, Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
@@ -162,20 +171,12 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: integrations/django
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo doc --workspace --no-deps --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo test --workspace --locked
       - name: Install Django and what the tests need
         run: |
           python -m pip install "django~=$DJANGO.0" "clickhouse-connect[async]" pytest pytest-django pytest-xdist \
@@ -190,7 +191,7 @@ jobs:
           ruff check python
           ruff format --check python
           mypy --strict
-      - run: cargo build --workspace --locked
+      - run: cargo build --package django-keephouse --package judge --locked
       # These start ClickHouse, PostgreSQL and MySQL in Docker.
       - run: python -m pytest tests -n 2
 
@@ -210,7 +211,7 @@ jobs:
           fallback: none
       - run: cargo deny --locked check
       - run: |
-          for adapter in cot django rustango shared; do
+          for adapter in cot rustango; do
             cargo deny --locked --manifest-path "integrations/$adapter/Cargo.toml" --config "$PWD/deny.toml" check
           done
 

@@ -218,18 +218,20 @@ pub(crate) fn copy(staging: &str, source: &Name, old: &Seen, new: &Seen, parts: 
         .filter_map(|column| column.wrong.as_ref())
         .map(|(test, message)| format!(" AND NOT throwIf({test}, {})", literal(message)))
         .collect();
-    // One block for each partition would make far too many parts out of a chunk.
-    let order = if old.partition_key == new.partition_key || new.partition_key.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", new.partition_key)
-    };
+    let names = list(columns.iter().map(|column| column.name.clone()));
+    let rows =
+        format!("FROM {} WHERE _part IN ({}){checks}", ident_of(source), list(parts.iter().map(|part| literal(part))));
+    if old.partition_key == new.partition_key || new.partition_key.is_empty() {
+        let values = list(columns.into_iter().map(|column| column.value));
+        return format!("INSERT INTO {staging} ({names}) SELECT {values} {rows}");
+    }
+    // One block for each partition would make far too many parts out of a chunk. The new key takes the new values, so it
+    // stands outside. The setting makes the values and the checks inside take the old ones.
+    let values = list(columns.into_iter().map(|column| format!("{} AS {}", column.value, column.name)));
     format!(
-        "INSERT INTO {staging} ({}) SELECT {} FROM {} WHERE _part IN ({}){checks}{order}",
-        list(columns.iter().map(|column| column.name.clone())),
-        list(columns.iter().map(|column| column.value.clone())),
-        ident_of(source),
-        list(parts.iter().map(|part| literal(part)))
+        "INSERT INTO {staging} ({names}) SELECT {names} FROM (SELECT {values} {rows}) ORDER BY {} \
+         SETTINGS prefer_column_name_to_alias = 1",
+        new.partition_key
     )
 }
 
@@ -410,8 +412,14 @@ mod tests {
              WHERE _part IN ('all_1_1_0')) != (SELECT (count(), sum(cityHash64(tuple(`id`, `s`, `m`)))) FROM k.s), \
              'the copy has other rows') FORMAT Null"
         );
-        new.partition_key = "toYYYYMM(d)".into();
-        assert!(copy("k.s", &name("t"), &old, &new, &["x"]).ends_with(" ORDER BY toYYYYMM(d)"));
+        let old = Seen { columns: vec![column("d", "String", "", "")], ..old };
+        let new = Seen { columns: vec![column("d", "Date", "", "")], partition_key: "toYYYYMM(d)".into(), ..new };
+        assert_eq!(
+            copy("k.s", &name("t"), &old, &new, &["x"]),
+            "INSERT INTO k.s (`d`) SELECT `d` FROM (SELECT CAST(`d`, 'Date') AS `d` FROM `shop`.`t` WHERE _part IN ('x') \
+             AND NOT throwIf(isNull(accurateCastOrNull(assumeNotNull(`d`), 'Date')), 'a value of d does not fit into Date')) \
+             ORDER BY toYYYYMM(d) SETTINGS prefer_column_name_to_alias = 1"
+        );
     }
 
     #[test]

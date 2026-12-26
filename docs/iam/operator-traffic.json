@@ -1,0 +1,22 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadTargets",
+      "Effect": "Allow",
+      "Action": [
+        "elasticloadbalancing:DescribeTargetGroups",
+        "elasticloadbalancing:DescribeTags",
+        "elasticloadbalancing:DescribeTargetHealth"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "MoveNodesInAndOut",
+      "Effect": "Allow",
+      "Action": ["elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets"],
+      "Resource": "arn:aws:elasticloadbalancing:REGION:ACCOUNT:targetgroup/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/keephouse:cluster": "CLUSTER" } }
+    }
+  ]
+}

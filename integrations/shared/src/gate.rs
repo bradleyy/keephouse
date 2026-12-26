@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keephouse_core::{Error, Refusal, Result};
-use keephouse_migrate::report::{Holder, MigrationStatus};
+use keephouse_migrate::report::Holder;
 use keephouse_migrate::{Direction, Engine, Options, Set};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -64,13 +64,6 @@ fn taker(holder: Option<Holder>) -> Option<String> {
     holder.filter(|holder| holder.is_alive && holder.direction != Some(Direction::Up)).map(|holder| holder.place)
 }
 
-/// Its up part has run to the end, and no down part has begun. The state does not say so: it is the same for every
-/// migration without a file, and a web server need not have the files.
-#[must_use]
-pub fn is_applied(migration: &MigrationStatus) -> bool {
-    migration.applied_at.is_some() && migration.stopped.is_none()
-}
-
 /// All hosts together know best, because one of them may lag behind. But one that takes a connection and says nothing,
 /// as a frozen machine does, holds that up for longer than a server that starts should wait. Then each is asked by
 /// itself, and what one of those that answer does not have is missing.
@@ -107,7 +100,7 @@ async fn look_at(settings: Settings, needs: Vec<String>) -> Result<Seen> {
     let engine = Engine::connect(settings.target()?, Options::default(), Arc::new(|_| ())).await?;
     // Without the files, which a web server need not have, the ledger alone says what was done.
     let status = engine.status(&Set::default()).await?;
-    let is_there = |id: &String| status.migrations.iter().any(|m| m.id == *id && is_applied(m));
+    let is_there = |id: &String| status.migrations.iter().any(|m| m.id == *id && m.is_applied());
     let missing = needs.into_iter().filter(|id| !is_there(id)).collect();
     Ok(Seen { missing, taker: taker(status.holder) })
 }

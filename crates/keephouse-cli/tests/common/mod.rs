@@ -2,9 +2,8 @@
 
 #![allow(dead_code, clippy::unwrap_used)] // Each test file uses its own part of this.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,114 +13,12 @@ use keephouse_cli::backend::{
     Backend, BackupPlace, Change, Details, Live, Made, Migrations, Prepared, Target, Verdict, Wish, backup, doctor,
     local, migrate,
 };
-use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
 use keephouse_core::event::Event;
-use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::guard::RemovalPermit;
-use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
-use keephouse_core::lease::{Lease, NoLease};
+use keephouse_core::lease::Lease;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState, StopFlag};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{ClusterName, Error, Moment, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology};
+use keephouse_core::{Error, Moment, Node, Refusal, Result, Role};
 use keephouse_testkit::SimCluster;
 use tokio::sync::mpsc::UnboundedSender;
-
-/// The shell must never reach a provider itself.
-struct Untouchable;
-
-#[async_trait]
-impl Cloud for Untouchable {
-    async fn topology(&self, _: &ClusterName) -> Result<Topology> {
-        unreachable!()
-    }
-    async fn mirror_blockers(&self, _: &NodeId) -> Result<Vec<Refusal>> {
-        unreachable!()
-    }
-    async fn launch(&self, _: &LaunchRequest) -> Result<Node> {
-        unreachable!()
-    }
-    async fn wait_ready(&self, _: &NodeId, _: Duration) -> Result<Node> {
-        unreachable!()
-    }
-    async fn set_tags(&self, _: &NodeId, _: &BTreeMap<String, String>) -> Result<()> {
-        unreachable!()
-    }
-    async fn traffic(&self, _: &NodeId) -> Result<Traffic> {
-        unreachable!()
-    }
-    async fn detach_traffic(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn attach_traffic(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn point_name(&self, _: &str, _: &NodeId) -> Result<NameUpdate> {
-        unreachable!()
-    }
-    async fn stop(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn detach_disk(&self, _: &NodeId, _: &str, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn attach_disk(&self, _: &NodeId, _: &str, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn terminate(&self, _: RemovalPermit) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl Keeper for Untouchable {
-    async fn members(&self, _: &Node) -> Result<Vec<Member>> {
-        unreachable!()
-    }
-    async fn status(&self, _: &Node) -> Result<MemberStatus> {
-        unreachable!()
-    }
-    async fn request_add(&self, _: &Node, _: &Member, _: &Node) -> Result<()> {
-        unreachable!()
-    }
-    async fn request_remove(&self, _: &Node, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    async fn request_leadership(&self, _: &Node) -> Result<()> {
-        unreachable!()
-    }
-    async fn get(&self, _: &Node, _: &str) -> Result<Option<Versioned>> {
-        unreachable!()
-    }
-    async fn create(&self, _: &Node, _: &str, _: &str) -> Result<bool> {
-        unreachable!()
-    }
-    async fn set(&self, _: &Node, _: &str, _: &str, _: i64) -> Result<bool> {
-        unreachable!()
-    }
-    async fn remove(&self, _: &Node, _: &str, _: i64) -> Result<bool> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl NodeExec for Untouchable {
-    async fn run(&self, _: &Node, _: &Script) -> Result<Output> {
-        unreachable!()
-    }
-    async fn put_file(&self, _: &Node, _: &str, _: &[u8], _: u32, _: &str) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl Sql for Untouchable {
-    async fn query(&self, _: &Node, _: &Query) -> Result<Rows> {
-        unreachable!()
-    }
-    async fn execute(&self, _: &Node, _: &Query) -> Result<()> {
-        unreachable!()
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub enum Does {
@@ -300,9 +197,25 @@ impl Lease for SlowEnd {
     }
 }
 
+/// The shell must never reach a provider itself.
+pub struct Untouched(SimCluster);
+
+impl Default for Untouched {
+    fn default() -> Self {
+        Self(SimCluster::shape(1, 1).build())
+    }
+}
+
+impl Drop for Untouched {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking() || self.0.journal().0.is_empty(), "{}", self.0.journal());
+    }
+}
+
 /// Answers from prepared values. What is not prepared is an error.
 #[derive(Default)]
 pub struct FakeBackend {
+    pub providers: Untouched,
     pub cluster: Arc<Cluster>,
     pub steps: Vec<FakeStep>,
     pub will_not: Vec<String>,
@@ -311,7 +224,6 @@ pub struct FakeBackend {
     pub details: Option<Details>,
     pub status: Option<doctor::ClusterStatus>,
     pub report: Option<doctor::Report>,
-    pub listed: Vec<doctor::Listed>,
     pub catalogue: Option<backup::Catalogue>,
     pub verified: Option<backup::Report>,
     pub plan: Option<migrate::Plan>,
@@ -320,7 +232,6 @@ pub struct FakeBackend {
     pub comparison: Option<migrate::Comparison>,
     /// What happens while the hosts are compared.
     pub comparing: Does,
-    pub new_file: Option<PathBuf>,
     pub made: Option<Made>,
     /// What making a migration still needs to know.
     pub question: Option<Refusal>,
@@ -384,10 +295,6 @@ impl FakeBackend {
     /// `what` is all that the shell passed on.
     async fn answer<T: Clone>(&self, target: &Target, what: impl Debug, value: Option<&T>) -> Result<T> {
         self.asked.lock().unwrap().push(format!("{}: {what:?}", target.cluster));
-        self.reply(value).await
-    }
-
-    async fn reply<T: Clone>(&self, value: Option<&T>) -> Result<T> {
         if self.hangs {
             std::future::pending::<()>().await;
         }
@@ -405,13 +312,9 @@ impl Backend for FakeBackend {
             cx: OpCx {
                 cluster: target.cluster.clone(),
                 clickhouse_cluster: target.config.clickhouse_cluster.clone(),
-                cloud: Arc::new(Untouchable),
-                exec: Arc::new(Untouchable),
-                sql: Arc::new(Untouchable),
-                keeper: Arc::new(Untouchable),
-                lease: Arc::new(NoLease),
                 events: live.events,
                 stop: live.stop,
+                ..self.providers.0.op_cx()
             },
             node: self.node.clone(),
             resumed: self.resumed,
@@ -444,11 +347,9 @@ impl Backend for FakeBackend {
         prepared.cx.lease = Arc::new(SlowEnd { lease: prepared.cx.lease, does, stop });
         Ok(prepared)
     }
+
     async fn status(&self, target: &Target) -> Result<doctor::ClusterStatus> {
         self.answer(target, "status", self.status.as_ref()).await
-    }
-    fn checks(&self) -> Result<Vec<doctor::Listed>> {
-        Ok(self.listed.clone())
     }
     async fn doctor(&self, target: &Target, wanted: &[String]) -> Result<doctor::Report> {
         self.answer(target, ("doctor", wanted), self.report.as_ref()).await
@@ -456,14 +357,8 @@ impl Backend for FakeBackend {
     async fn backups(&self, target: &Target, place: &BackupPlace) -> Result<backup::Catalogue> {
         self.answer(target, ("backups", place), self.catalogue.as_ref()).await
     }
-    async fn verify_backup(
-        &self,
-        target: &Target,
-        place: &BackupPlace,
-        name: &str,
-        depth: backup::Depth,
-    ) -> Result<backup::Report> {
-        self.answer(target, ("verify", place, name, depth), self.verified.as_ref()).await
+    async fn verify_backup(&self, target: &Target, place: &BackupPlace, name: &str) -> Result<backup::Report> {
+        self.answer(target, ("verify", place, name), self.verified.as_ref()).await
     }
     async fn plan_migrations(
         &self,
@@ -493,16 +388,18 @@ impl Backend for FakeBackend {
     async fn settle_migration(&self, target: &Target, files: &Migrations, verdict: &Verdict) -> Result<()> {
         self.answer(target, ("settle", files, verdict), Some(&())).await
     }
-    async fn new_migration(&self, dir: &Path, name: &str) -> Result<PathBuf> {
-        self.asked.lock().unwrap().push(format!("no cluster: {:?}", ("new", dir, name)));
-        self.reply(self.new_file.as_ref()).await
-    }
     async fn make_migration(&self, target: &Target, files: &Migrations, wish: &Wish) -> Result<Made> {
         self.schema.lock().unwrap().clone_from(&wish.schema);
         if let Some(question) = &self.question {
             return Err(question.clone().into());
         }
         self.answer(target, ("make", files, wish), self.made.as_ref()).await
+    }
+    async fn local_up(&self, target: &Target, wanted: local::Wanted) -> Result<()> {
+        self.answer(target, ("local up", wanted), Some(&())).await
+    }
+    async fn local_down(&self, target: &Target) -> Result<()> {
+        self.answer(target, "local down", Some(&())).await
     }
     async fn local_status(&self, target: &Target) -> Result<Vec<local::LocalNode>> {
         self.answer(target, "local status", self.local.as_ref()).await
@@ -511,24 +408,12 @@ impl Backend for FakeBackend {
 
 pub fn node(name: &str, shard: &str) -> Node {
     Node {
-        id: NodeId::new(format!("i-0{name}")),
-        cluster: ClusterName::new("prod"),
-        name: name.into(),
         roles: [Role::Server].into(),
         shard: Some(shard.into()),
         replica: Some(name.into()),
-        keeper_id: None,
         host: format!("{name}.internal"),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
         zone: Some("eu-west-1a".into()),
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
+        ..Node::new(&format!("i-0{name}"), "prod", name)
     }
 }
 
@@ -555,7 +440,7 @@ pub fn planned(id: &str, undo: migrate::Undo) -> migrate::PlannedMigration {
     let step = migrate::PlannedStep {
         step: 1,
         line: 3,
-        title: "ALTER TABLE events ADD COLUMN sku String".into(),
+        title: "alter table events: add column sku".into(),
         fingerprint: "a1".into(),
         route: Some(migrate::Route::Once),
         rewrites: migrate::Rewrites::Nothing,

@@ -1,15 +1,13 @@
 //! Whether the server runs, whether it will start again, and what a stop would cost.
 
-use std::fmt::Write as _;
-
 use keephouse_core::Result;
 use keephouse_core::check::{Finding, Looked, Severity};
-use keephouse_core::sql::literal;
 use keephouse_server::system;
 use serde::Deserialize;
 
-use super::facts::{At, FIND_SERVER, Facts, ago, finding, first_few, many, size};
+use super::facts::{At, FIND_SERVER, Facts, first_few, many};
 use crate::Gaps;
+use crate::common::{ago, finding};
 use keephouse_core::text::{brief, one_line};
 
 const DAY: u64 = 86_400;
@@ -101,15 +99,13 @@ pub(super) async fn tables_not_loaded(at: At<'_>) -> Result<Looked> {
     Ok(gaps.finish(findings))
 }
 
-/// ClickHouse reads its files again whenever one changes: it merges them, writes the result down, and takes it
-/// in. When that fails it goes on with the old settings, and only a counter and its log show it, until the next
-/// start fails. What it reads at a start only, such as the settings of MergeTree and the system logs, it does
-/// not look at then, and neither does this check.
+/// ClickHouse reads its files again whenever one changes. When that fails it goes on with the old settings, and only a
+/// counter and its log show it, until the next start fails.
 pub(super) async fn config(at: At<'_>) -> Result<Looked> {
     #[derive(Deserialize)]
     struct Counted {
         path: String,
-        /// Time and message.
+        /// Time and message of the last one.
         failures: Vec<(u64, String)>,
     }
     at.shows_all_rows(&["errors", "disks"]).await?;
@@ -124,17 +120,7 @@ pub(super) async fn config(at: At<'_>) -> Result<Looked> {
         return at.unclear("the server does not say where its data is");
     };
     let facts = at.facts("read the configuration files as ClickHouse does", CONFIG, &[&path]).await?;
-    // The counter knows the last failure only, but all the time since the start. The log knows each.
-    let mut refusals: Vec<_> = failures.into_iter().map(|(at, message)| Refusal { at, message }).collect();
-    let logged: Vec<_> = facts.all("refused").filter_map(|line| line.split_first()).collect();
-    refusals.extend(
-        when(&at, logged.iter().map(|(time, _)| time.as_str()))
-            .await?
-            .into_iter()
-            .zip(logged)
-            .map(|(at, (_, message))| Refusal { at, message: message.join(" ") }),
-    );
-    Ok(judge_config(&at, &facts, &refusals))
+    Ok(judge_config(&at, &facts, &failures))
 }
 
 /// `$1` is the directory of the default disk.
@@ -148,40 +134,14 @@ for set in config users; do
     *'Not found: keephouse_probe'*) ;;
     *) printf 'unread\t%s\t%s\n' "$set" "$(printf %s "${said:-no answer}" | cut -c 1-1000)" ;;
   esac
-done
-# The merged file is there when the others cannot be read, but it is empty for a moment while the server writes it.
-for from in "$1/preprocessed_configs/config.xml" /etc/clickhouse-server/config.xml; do
-  log=$(extract "$from" --key logger.errorlog)
-  [ -r "$log" ] && break
-  printf 'no_log\t%s\n' "$(printf %s "${log:-no answer}" | tr '\n\t' '  ' | cut -c 1-1000)"
-done
-if [ -r "$log" ]; then
-  printf 'log\t%s\n' "$log"
-  tail -c 100000000 "$log" |
-    grep -aE '<Error> (ConfigReloader: Error updating configuration|Context: .* reloading storage policies)' | tail -n 20 |
-    tr '\t' ' ' | cut -c 1-1000 | sed -nE 's/^([0-9.]+ [0-9:]+)[^<]*<Error> /refused\t\1\t/p'
-fi"#;
+done"#;
 
-/// What the server said when it did not take in a set of files that it could read.
-struct Refusal {
-    at: u64,
-    message: String,
+/// Not every message names a file, but the counted ones come with a stack trace.
+fn is_about_users(message: &str) -> bool {
+    message.contains("/users.") || message.contains("UsersConfigAccessStorage")
 }
 
-impl Refusal {
-    /// Not every message names a file, but the counted ones come with a stack trace.
-    fn is_about_users(&self) -> bool {
-        self.message.contains("/users.") || self.message.contains("UsersConfigAccessStorage")
-    }
-
-    /// A running server cannot take a disk or a policy away. A new one just starts without it.
-    fn is_over_with_a_start(&self) -> bool {
-        ["shall contain", "is missing in new configuration"].iter().any(|words| self.message.contains(words))
-    }
-}
-
-/// Whether the files could not even be merged, and not just some value in them be used. That this user may not
-/// open them is worded in other ways.
+/// Whether the files could not even be merged. That this user may not open them is worded in other ways.
 fn cannot_read(message: &str) -> bool {
     const WORDS: [&str; 5] = [
         "Failed to merge config",
@@ -193,25 +153,7 @@ fn cannot_read(message: &str) -> bool {
     WORDS.iter().any(|words| message.contains(words))
 }
 
-/// Times as the server writes them to its log, which are in its own time zone.
-async fn when(at: &At<'_>, times: impl Iterator<Item = &str>) -> Result<Vec<u64>> {
-    #[derive(Deserialize)]
-    struct Times {
-        times: Vec<u64>,
-    }
-    let times: Vec<_> = times.map(literal).collect();
-    if times.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sql = format!(
-        "SELECT arrayMap(t -> toUnixTimestamp(toDateTime(replaceAll(t, '.', '-'), serverTimezone())), [{}]) AS times",
-        times.join(", ")
-    );
-    let answer: Vec<Times> = at.rows(sql).await?;
-    Ok(answer.into_iter().flat_map(|answer| answer.times).collect())
-}
-
-fn judge_config(at: &At, facts: &Facts, refusals: &[Refusal]) -> Looked {
+fn judge_config(at: &At, facts: &Facts, failures: &[(u64, String)]) -> Looked {
     let mut findings = Vec::new();
     let mut gaps = Gaps::default();
     let mut broken = |message: &str| {
@@ -229,7 +171,6 @@ fn judge_config(at: &At, facts: &Facts, refusals: &[Refusal]) -> Looked {
              then run this check once more",
         ));
     };
-    let mut waiting = Vec::new();
     for set in ["config", "users"] {
         let about =
             |key| facts.all(key).find(|line| line.first().is_some_and(|s| s == set)).and_then(|line| line.get(1));
@@ -244,41 +185,18 @@ fn judge_config(at: &At, facts: &Facts, refusals: &[Refusal]) -> Looked {
             }
             continue;
         }
-        // Whatever the files say now, the server can read it. So a failure to do so is over.
-        let mut refused =
-            refusals.iter().filter(|r| r.is_about_users() == (set == "users") && !cannot_read(&r.message));
-        let Some(merged) = about("merged").and_then(|time| time.parse::<u64>().ok()) else {
-            if refused.next().is_some() {
-                let reason = "a configuration file could not be loaded, and nothing shows whether that is still so";
-                gaps.add(&at.node.name, reason);
-            }
-            continue;
-        };
-        // The others are over: the server took in a later change of the same files.
-        let standing = refused.filter(|refusal| refusal.at >= merged);
-        let (harmless, fatal): (Vec<_>, Vec<_>) = standing.partition(|refusal| refusal.is_over_with_a_start());
-        match fatal.last() {
-            Some(refusal) => broken(&refusal.message),
-            None => waiting.extend(harmless.last().map(|refusal| brief(&refusal.message))),
+        // The server can read what the files say now, so a failure to do so is over.
+        let refused = failures.iter().find(|(_, said)| is_about_users(said) == (set == "users") && !cannot_read(said));
+        let Some((failed_at, message)) = refused else { continue };
+        match about("merged").and_then(|time| time.parse::<u64>().ok()) {
+            // It took in a later change of the same files.
+            Some(merged) if *failed_at < merged => {}
+            Some(_) => broken(message),
+            None => gaps.add(
+                &at.node.name,
+                "a configuration file could not be loaded, and nothing shows whether that is still so",
+            ),
         }
-    }
-    if !waiting.is_empty() {
-        findings.push(at.finding(
-            Severity::Warning,
-            "the server did not take in a change of its storage policies, but will at its next start: tables that need what \
-             was removed then lose parts or keep it from starting",
-            waiting,
-            "Compare storage_policy in system.tables and disk_name in system.parts with the new configuration. Move what \
-             uses the old policy or disk before anything restarts this server, or put the policy back",
-        ));
-    }
-    if facts.text("log").is_none() {
-        // Either its path, or why the configuration did not tell it.
-        let what = brief(facts.text("no_log").unwrap_or_default());
-        gaps.add(
-            &at.node.name,
-            format!("cannot read the server's error log, where alone it says that it refused a storage policy: {what}"),
-        );
     }
     gaps.finish(findings)
 }
@@ -359,19 +277,16 @@ printf 'timeout\t%s\n' "$(systemctl show clickhouse-server -p TimeoutStopUSec --
     }
     let (evidence, fixes): (Vec<_>, Vec<_>) = causes.into_iter().unzip();
     let evidence = at_risk.into_iter().map(|risk| format!("at risk: {risk}")).chain(evidence).collect();
-    let mut fix = fixes.join(". ");
-    // Writing to a `String` cannot fail.
-    let _ = write!(
-        fix,
-        ". Until that is in place, run SYSTEM FLUSH ASYNC INSERT QUEUE and OPTIMIZE TABLE on each Buffer table before \
-         a stop; kh restart does"
+    let fix = format!(
+        "{}. Until that is in place, run SYSTEM FLUSH ASYNC INSERT QUEUE and OPTIMIZE TABLE on each Buffer table before \
+         a stop; kh restart does",
+        fixes.join(". ")
     );
     let message = "the next stop of ClickHouse can lose rows that clients were told are inserted";
     Ok(at.seen(&tables, vec![at.finding(Severity::Warning, message, evidence, fix)]))
 }
 
 /// Each way a normal stop can cut the server off before it wrote what it holds in memory, and its remedy.
-/// All of them were seen to lose rows on 26.3 or 26.12.
 fn unsafe_stop(settings: &Stopping, unit: &Facts) -> Vec<(String, String)> {
     // An idle native connection closes itself after 10 s, an idle HTTP connection after this.
     const NATIVE_POLL_SECS: u64 = 10;
@@ -433,8 +348,7 @@ fn systemd_secs(text: &str) -> Option<u64> {
 }
 
 /// How many inserts of the last hour were told "done" before they were on disk. `None` without a query log.
-/// Not every insert with that setting goes through the queue: on 26.3 an INSERT ... SELECT never does, and on
-/// 26.12 it can.
+/// Not every insert with that setting goes through the queue.
 async fn unconfirmed_inserts(at: &At<'_>) -> Result<Option<u64>> {
     #[derive(Deserialize)]
     struct Count {
@@ -472,7 +386,7 @@ pub(super) async fn crashes(at: At<'_>) -> Result<Looked> {
     // systemd's own words are the one record of every kind of end: a signal, the OOM killer, a failed start.
     let facts = at
         .facts(
-            "look for crashes in the journal and for core files",
+            "look for crashes in the journal",
             r#"
 unit() { journalctl -q -u clickhouse-server --no-pager -o short-unix "$@" 2>/dev/null; }
 seen() { awk '{ last = $1 } END { printf "%s\t%d\t%d\n", "'"$1"'", NR, last }'; }
@@ -482,11 +396,7 @@ if [ -n "$(unit -n 1)" ]; then
   # Not `-k`, which shows this boot only. The client and clickhouse-local have names of their own.
   journalctl -q _TRANSPORT=kernel --since -7d --no-pager -o short-unix 2>/dev/null |
     grep -i 'out of memory: killed process [0-9]* (clickhouse-serv)' | seen oom
-fi
-find /var/lib/systemd/coredump /var/crash /var/lib/apport/coredump /opt/cores /var/log/clickhouse-server \
-  /var/lib/clickhouse -maxdepth 1 -type f \( -name core -o -name 'core.*' -o -name '*.crash' \) \
-  -printf 'core\t%b\t%p\n' 2>/dev/null | sort -t "$(printf '\t')" -k 2 -nr |
-  awk '{ blocks += $2 } NR <= 3; END { printf "cores\t%.0f\n", blocks }'"#,
+fi"#,
             &[],
         )
         .await?;
@@ -495,12 +405,8 @@ find /var/lib/systemd/coredump /var/crash /var/lib/apport/coredump /opt/cores /v
         secs_ago: s.secs_ago,
         how: format!("signal {} in {}", s.signal, s.version),
     });
-    let mut findings: Vec<_> = judge_ends(&at, ends, &facts).into_iter().collect();
+    let findings = judge_ends(&at, ends, &facts).into_iter().collect();
     let mut gaps = Gaps::default();
-    match facts.number("cores") {
-        Some(blocks) => findings.extend(judge_cores(&at, &facts, blocks)),
-        None => gaps.add(&at.node.name, "cannot tell how much space the core files of crashed programs take"),
-    }
     if facts.all("restarts").next().is_none() {
         gaps.add(&at.node.name, "there is no systemd journal of clickhouse-server that would show a restart");
     }
@@ -540,76 +446,6 @@ fn judge_ends(at: &At, crash: Option<Ended>, facts: &Facts) -> Option<Finding> {
     };
     let severity = if latest < DAY { Severity::Critical } else { Severity::Warning };
     Some(at.finding(severity, "ClickHouse ended without having been asked to", evidence, fix))
-}
-
-fn judge_cores(at: &At, facts: &Facts, blocks: u64) -> Option<Finding> {
-    const WORTH_CLEANING: u64 = 1 << 30;
-    const BLOCK: u64 = 512;
-    let total = blocks * BLOCK;
-    (total >= WORTH_CLEANING).then(|| {
-        let largest = facts.all("core").filter_map(|values| {
-            Some(format!("{} in {}", size(values.first()?.parse::<u64>().ok()? * BLOCK), values.get(1)?))
-        });
-        let evidence = [format!("{} in all", size(total))].into_iter().chain(largest).collect();
-        at.finding(
-            Severity::Warning,
-            "core files of crashed programs take up disk space",
-            evidence,
-            "Delete them once nobody needs them to look into the crash",
-        )
-    })
-}
-
-pub(super) async fn version(at: At<'_>) -> Result<Looked> {
-    #[derive(Deserialize)]
-    struct Version {
-        version: String,
-        year: i32,
-        month: i32,
-    }
-    let rows: Vec<Version> =
-        at.rows("SELECT version() AS version, toYear(today()) % 100 AS year, toMonth(today()) AS month").await?;
-    let Some(Version { version, year, month }) = rows.into_iter().next() else {
-        return at.unclear("no answer to SELECT version()");
-    };
-    let Some(line) = line_of(&version) else {
-        return at.unclear(format!("cannot read the ClickHouse version `{version}`"));
-    };
-    let supported = supported_lines((year, month));
-    // A line that is newer than any this program can know of is no reason to complain.
-    if supported.contains(&line) || line > supported[0] {
-        return Ok(Looked::default());
-    }
-    let names: Vec<_> = supported.iter().map(|(year, month)| format!("{year}.{month}")).collect();
-    let fix =
-        format!("Upgrade to a line that gets fixes: {}. Do not jump over more than a year at once", names.join(", "));
-    let evidence = vec![format!("it runs {version}")];
-    Ok(vec![at.finding(Severity::Warning, "this version of ClickHouse gets no more security fixes", evidence, fix)]
-        .into())
-}
-
-/// Year and month of a release line.
-type Line = (i32, i32);
-
-fn line_of(version: &str) -> Option<Line> {
-    let mut parts = version.split('.').map(|part| part.parse().ok());
-    Some((parts.next()??, parts.next()??))
-}
-
-/// The lines ClickHouse supports: the three newest, and the two newest long-term ones, which come out in
-/// March and August. Newest first.
-///
-/// A new line comes out late in its month, so until the month is over it is not counted.
-fn supported_lines((year, month): Line) -> Vec<Line> {
-    const NEWEST_KNOWN: i32 = 26 * 12 + 11;
-    let newest = (year * 12 + month - 2).max(NEWEST_KNOWN);
-    let line = |months: i32| (months / 12, months % 12 + 1);
-    let long_term = (0..24).map(|back| line(newest - back)).filter(|(_, month)| [3, 8].contains(month)).take(2);
-    let mut lines: Vec<_> = (0..3).map(|back| line(newest - back)).chain(long_term).collect();
-    lines.sort_unstable();
-    lines.dedup();
-    lines.reverse();
-    lines
 }
 
 #[cfg(test)]
@@ -665,51 +501,43 @@ mod tests {
         assert_eq!(judge("now\t1000000\nrestarts\t2\t990000"), Some(Severity::Critical));
         assert_eq!(judge("now\t1000000\nrestarts\t2\t900000"), Some(Severity::Warning));
         assert_eq!(judge("now\t1000000\nrestarts\t1\t900000\noom\t1\t999000"), Some(Severity::Critical));
-        let cores = |text: &str, blocks| judge_cores(&desk.at(), &Facts::parse(text), blocks).map(|f| f.evidence.len());
-        assert_eq!((cores("core\t2000000\t/a/core.1", 2_000_000), cores("", 0)), (None, None));
-        // Many small ones.
-        assert_eq!(cores("core\t1000\t/a/core.1", 4_000_000), Some(2));
     }
 
     #[test]
     fn a_refused_configuration_counts_until_the_same_files_are_taken_in() {
         let desk = Desk::default();
-        let judge = |text: &str, refusals: &[(u64, &str)]| {
-            let refusals: Vec<_> = refusals.iter().map(|(at, m)| Refusal { at: *at, message: (*m).into() }).collect();
-            let facts = Facts::parse(&format!("log\t/x\nmerged\tconfig\t100\nmerged\tusers\t200\n{text}"));
-            let Looked { findings, gaps } = judge_config(&desk.at(), &facts, &refusals);
+        let judge = |text: &str, failure: Option<(u64, &str)>| {
+            let failures: Vec<_> = failure.into_iter().map(|(at, message)| (at, message.to_owned())).collect();
+            let facts = Facts::parse(&format!("merged\tconfig\t100\nmerged\tusers\t200\n{text}"));
+            let Looked { findings, gaps } = judge_config(&desk.at(), &facts, &failures);
             (findings.into_iter().map(|finding| finding.severity).collect::<Vec<_>>(), gaps.len())
         };
         const USERS: &str = "Invalid address: 1.2.3.400, Stack trace: 3. DB::UsersConfigAccessStorage::parse";
-        assert_eq!(judge("", &[]), (vec![], 0));
-        assert_eq!(judge("", &[(100, "Unknown disk x")]), (vec![Severity::Critical], 0));
-        assert_eq!(judge("", &[(99, "Unknown disk x")]), (vec![], 0));
+        assert_eq!(judge("", None), (vec![], 0));
+        assert_eq!(judge("", Some((100, "bad value"))), (vec![Severity::Critical], 0));
+        assert_eq!(judge("", Some((99, "bad value"))), (vec![], 0));
         // Each set of files has its own time.
-        assert_eq!(judge("", &[(150, USERS)]), (vec![], 0));
-        assert_eq!(judge("", &[(200, USERS)]), (vec![Severity::Critical], 0));
-        assert_eq!(judge("", &[(90, "bad"), (201, USERS)]), (vec![Severity::Critical], 0));
+        assert_eq!(judge("", Some((150, USERS))), (vec![], 0));
+        assert_eq!(judge("", Some((200, USERS))), (vec![Severity::Critical], 0));
         // A file that nobody can read shows by itself, and what was said about one before is over.
         const UNREAD: &str = "Failed to merge config '/etc/clickhouse-server/users.d/x.xml'";
-        assert_eq!(judge("", &[(300, UNREAD)]), (vec![], 0));
-        assert_eq!(judge(&format!("unread\tusers\t{UNREAD}"), &[(300, USERS)]), (vec![Severity::Critical], 0));
-        assert_eq!(judge("unread\tconfig\tcommand not found", &[]), (vec![], 1));
-        const POLICY: (u64, &str) = (101, "New storage policy `p` shall contain disks of");
-        assert_eq!(judge("", &[POLICY]), (vec![Severity::Warning], 0));
-        assert_eq!(judge("", &[(100, "Unknown disk x"), POLICY]), (vec![Severity::Critical], 0));
+        assert_eq!(judge("", Some((300, UNREAD))), (vec![], 0));
+        assert_eq!(judge(&format!("unread\tusers\t{UNREAD}"), Some((300, USERS))), (vec![Severity::Critical], 0));
+        assert_eq!(judge("unread\tconfig\tcommand not found", None), (vec![], 1));
+        let nothing_merged = judge_config(&desk.at(), &Facts::parse(""), &[(100, "bad value".into())]);
+        assert_eq!((nothing_merged.findings.len(), nothing_merged.gaps.len()), (0, 1));
     }
 
     #[test]
     fn a_refused_configuration_says_in_which_file() {
         let desk = Desk::default();
-        let facts = Facts::parse("log\t/x\nmerged\tconfig\t100\nmerged\tusers\t200");
-        let evidence = |message: &str| {
-            let refusal = Refusal { at: 300, message: message.into() };
-            judge_config(&desk.at(), &facts, &[refusal]).findings.remove(0).evidence
-        };
+        let facts = Facts::parse("merged\tconfig\t100\nmerged\tusers\t200");
+        let evidence =
+            |message: &str| judge_config(&desk.at(), &facts, &[(300, message.into())]).findings.remove(0).evidence;
         let told = evidence("Cannot parse '/etc/clickhouse-server/config.d/x.xml': 'hunter2' is no number");
         assert_eq!(told[1], "the message names /etc/clickhouse-server/config.d/x.xml");
         assert!(!told.join(" ").contains("hunter2"), "{told:?}");
-        assert_eq!(evidence("Unknown disk x").len(), 1);
+        assert_eq!(evidence("bad value").len(), 1);
         // 26.3 and 26.12.
         for words in
             ["while parsing setting 'mark_cache_size' value", "while setting 'mark_cache_size' to value 'many'"]
@@ -718,16 +546,5 @@ mod tests {
             assert_eq!(told[1..], ["the message names the setting mark_cache_size"], "{words}");
             assert!(!told[0].contains("many"), "{told:?}");
         }
-    }
-
-    #[test]
-    fn support_ends_when_newer_lines_come_out() {
-        assert_eq!(supported_lines((26, 12)), [(26, 12), (26, 11), (26, 10), (26, 8), (26, 3)]);
-        // Some time later, without a new release of kh.
-        assert_eq!(supported_lines((27, 2)), [(27, 1), (26, 12), (26, 11), (26, 8), (26, 3)]);
-        assert_eq!(supported_lines((27, 5)), [(27, 4), (27, 3), (27, 2), (26, 8)]);
-        // A machine whose clock is years behind.
-        assert_eq!(supported_lines((20, 1))[0], (26, 12));
-        assert_eq!((line_of("26.8.74.6"), line_of("26"), line_of("x.y")), (Some((26, 8)), None, None));
     }
 }

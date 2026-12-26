@@ -20,9 +20,9 @@ use keephouse_ops::backup::{self, Place};
 use keephouse_ops::begin::{self, Begun, MigrationLock, OperationId, abandon, begin_abandon};
 use keephouse_ops::replace::{self, Replacement, Setup};
 use keephouse_ops::roll::{self, Upgrade};
-use keephouse_ops::scale::{self, NewNode, Removal};
+use keephouse_ops::scale::{self, Removal};
 
-use crate::backend::{BackupPlace, Change, Details, Live, Prepared, Target, not_built};
+use crate::backend::{BackupPlace, Change, Details, Live, Prepared, Target};
 use crate::blocking;
 use crate::config::setting;
 use crate::plan::changed;
@@ -119,30 +119,30 @@ async fn key(cx: &OpCx, target: &Target, change: &Change, settled: Option<&Detai
         Change::ReplaceNode { node, .. } => (replace::KIND, name_of(cx, node).await?),
         Change::AddNode(roles) => (scale::ADD, roles.subject()),
         Change::Restart(request) => (roll::RESTART, request.subject()),
-        Change::Upgrade { .. } => (roll::UPGRADE, upgrade(change, settled)?.subject()),
+        Change::Upgrade { .. } => (roll::UPGRADE, upgrade(change, settled).subject()),
         Change::FinishUpgrade { .. } => (roll::FINISH_UPGRADE, roll::FINISH_UPGRADE_SUBJECT.to_owned()),
-        Change::CreateBackup { .. } => (backup::CREATE, name(settled)?.to_owned()),
+        Change::CreateBackup { .. } => (backup::CREATE, name(settled).to_owned()),
         Change::RestoreBackup { backup, wanted, .. } => (backup::RESTORE, wanted.subject(backup)),
         Change::PruneBackups { .. } => (backup::PRUNE, target.cluster.to_string()),
-        _ => return not_built(),
+        other => unreachable!("not an operation of keephouse-ops: {other:?}"),
     })
 }
 
 /// The name of the backup that [`prepare`] has thought of.
-fn name(settled: Option<&Details>) -> Result<&str> {
+fn name(settled: Option<&Details>) -> &str {
     match settled {
-        Some(Details::Backup { name }) => Ok(name),
-        _ => not_built(),
+        Some(Details::Backup { name }) => name,
+        other => unreachable!("not the name of a backup: {other:?}"),
     }
 }
 
 /// With the version that [`prepare`] has found.
-fn upgrade(change: &Change, settled: Option<&Details>) -> Result<Upgrade> {
+fn upgrade(change: &Change, settled: Option<&Details>) -> Upgrade {
     match (change, settled) {
         (&Change::Upgrade { service, downgrade, accept_outage, .. }, Some(&Details::Version { version })) => {
-            Ok(Upgrade { service, version, downgrade, accept_outage })
+            Upgrade { service, version, downgrade, accept_outage }
         }
-        _ => not_built(),
+        other => unreachable!("not an upgrade: {other:?}"),
     }
 }
 
@@ -178,7 +178,7 @@ async fn plan(
     let Begun { cx, operation, topology, .. } = begun;
     let plan = match change {
         Change::ReplaceNode { policy, .. } => {
-            let user_data = |spec: &NodeSpec| first_boot(target, topology, Some(operation.subject()), spec);
+            let user_data = |spec: &NodeSpec| first_boot(target, spec);
             let setup = Setup { user_data: &user_data, settings: settings(target)? };
             let Replacement { plan, node } = replace::plan(begun, *policy, &setup).await?;
             return Ok((plan, Some(node)));
@@ -188,23 +188,23 @@ async fn plan(
             return Ok((plan, Some(node)));
         }
         Change::AddNode(roles) => {
-            let settings = settings(target)?;
-            let user_data = |new: &NewNode| first_boot(target, topology, None, &new.spec(settings.clone())?);
-            scale::add(cx, topology, operation, roles, &user_data).await?
+            let user_data = |spec: &NodeSpec| first_boot(target, spec);
+            let setup = Setup { user_data: &user_data, settings: settings(target)? };
+            scale::add(cx, topology, operation, roles, &setup).await?
         }
         Change::Restart(request) => {
             let node = request.node.as_ref().and_then(|node| topology.find(node)).cloned();
             return Ok((roll::restart(cx, operation, request).await?, node));
         }
-        Change::Upgrade { .. } => roll::upgrade(cx, operation, &upgrade(change, settled)?).await?,
+        Change::Upgrade { .. } => roll::upgrade(cx, operation, &upgrade(change, settled)).await?,
         Change::FinishUpgrade { accept_outage } => roll::finish_upgrade(cx, operation, *accept_outage).await?,
         Change::Abandon => abandon(cx, topology, operation).await?,
-        Change::CreateBackup { place: at, .. } => backup::create(cx, &place(target, at)?, name(settled)?).await?,
+        Change::CreateBackup { place: at, .. } => backup::create(cx, &place(target, at)?, name(settled)).await?,
         Change::RestoreBackup { place: at, backup, wanted } => {
             backup::restore(cx, topology, operation, &place(target, at)?, backup, wanted).await?
         }
         Change::PruneBackups { place: at, keep } => backup::prune(cx, &place(target, at)?, *keep).await?,
-        _ => return not_built(),
+        other => unreachable!("not an operation of keephouse-ops: {other:?}"),
     };
     Ok((plan, None))
 }

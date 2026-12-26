@@ -2,119 +2,17 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
+use keephouse_core::Moment;
 use keephouse_core::error::{Error, Refusal, Result};
 use keephouse_core::event::{Event, EventSink};
-use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::guard::RemovalPermit;
-use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
-use keephouse_core::lease::{Lease, NoLease};
-use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState, StopFlag};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{ClusterName, Moment, Node, NodeId, Topology};
-
-/// A provider no step in these tests may touch.
-struct Untouched;
-
-#[async_trait]
-impl Cloud for Untouched {
-    async fn topology(&self, _: &ClusterName) -> Result<Topology> {
-        unreachable!()
-    }
-    async fn mirror_blockers(&self, _: &NodeId) -> Result<Vec<Refusal>> {
-        unreachable!()
-    }
-    async fn traffic(&self, _: &NodeId) -> Result<Traffic> {
-        unreachable!()
-    }
-    async fn point_name(&self, _: &str, _: &NodeId) -> Result<NameUpdate> {
-        unreachable!()
-    }
-    async fn stop(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn detach_disk(&self, _: &NodeId, _: &str, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn attach_disk(&self, _: &NodeId, _: &str, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn launch(&self, _: &LaunchRequest) -> Result<Node> {
-        unreachable!()
-    }
-    async fn wait_ready(&self, _: &NodeId, _: Duration) -> Result<Node> {
-        unreachable!()
-    }
-    async fn set_tags(&self, _: &NodeId, _: &BTreeMap<String, String>) -> Result<()> {
-        unreachable!()
-    }
-    async fn detach_traffic(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn attach_traffic(&self, _: &NodeId, _: Duration) -> Result<()> {
-        unreachable!()
-    }
-    async fn terminate(&self, _: RemovalPermit) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl NodeExec for Untouched {
-    async fn run(&self, _: &Node, _: &Script) -> Result<Output> {
-        unreachable!()
-    }
-    async fn put_file(&self, _: &Node, _: &str, _: &[u8], _: u32, _: &str) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl Sql for Untouched {
-    async fn query(&self, _: &Node, _: &Query) -> Result<Rows> {
-        unreachable!()
-    }
-    async fn execute(&self, _: &Node, _: &Query) -> Result<()> {
-        unreachable!()
-    }
-}
-
-#[async_trait]
-impl Keeper for Untouched {
-    async fn members(&self, _: &Node) -> Result<Vec<Member>> {
-        unreachable!()
-    }
-    async fn status(&self, _: &Node) -> Result<MemberStatus> {
-        unreachable!()
-    }
-    async fn request_add(&self, _: &Node, _: &Member, _: &Node) -> Result<()> {
-        unreachable!()
-    }
-    async fn request_remove(&self, _: &Node, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    async fn request_leadership(&self, _: &Node) -> Result<()> {
-        unreachable!()
-    }
-    async fn get(&self, _: &Node, _: &str) -> Result<Option<Versioned>> {
-        unreachable!()
-    }
-    async fn create(&self, _: &Node, _: &str, _: &str) -> Result<bool> {
-        unreachable!()
-    }
-    async fn set(&self, _: &Node, _: &str, _: &str, _: i64) -> Result<bool> {
-        unreachable!()
-    }
-    async fn remove(&self, _: &Node, _: &str, _: i64) -> Result<bool> {
-        unreachable!()
-    }
-}
+use keephouse_core::lease::Lease;
+use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
+use keephouse_testkit::SimCluster;
 
 /// Renews until told otherwise.
 struct FlakyLease {
@@ -257,17 +155,7 @@ fn plan(world: &Arc<World>, steps: &[(&'static str, Behaviour)]) -> Plan {
 }
 
 fn cx(events: Arc<Recorder>) -> OpCx {
-    OpCx {
-        cluster: ClusterName::new("test"),
-        clickhouse_cluster: "test".into(),
-        cloud: Arc::new(Untouched),
-        exec: Arc::new(Untouched),
-        sql: Arc::new(Untouched),
-        keeper: Arc::new(Untouched),
-        lease: Arc::new(NoLease),
-        events,
-        stop: StopFlag::default(),
-    }
+    OpCx { events, ..SimCluster::shape(1, 1).build().op_cx() }
 }
 
 use Behaviour::{

@@ -1,72 +1,26 @@
 //! Who each server thinks it is, who its peers think it is, and what its machine's tags say.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use futures_util::future::join_all;
 use keephouse_core::check::{Finding, Severity};
 use keephouse_core::sql::Query;
 use keephouse_core::{Error, Node, Phase, Result};
-use keephouse_server::system::ClusterMember;
+use keephouse_server::system::{self, ClusterMember};
 use serde::Deserialize;
 
-use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback, shell};
+use super::facts::{Basics, CHANGES_MACHINES, Look, NO_ADDRESS, Place, is_loopback};
 use super::replicas::SEPARATE_TWINS;
 use super::{Seen, ago, finding, names};
-
-/// Tables to name per server.
-const NAMED: usize = 5;
-
-/// Something that will have another identity when the server starts next, because its macros changed.
-#[derive(Debug, Clone, Deserialize)]
-struct Moved {
-    name: String,
-    /// Its place in Keeper and its name there: as they are in use, and as they would be read now.
-    now: String,
-    next: String,
-    /// `next` could not be worked out and is what the engine says.
-    is_unread: bool,
-    /// Of the tables or of the databases.
-    count: u64,
-}
-
-/// Compares the arguments of an engine, which hold macros, with what the server made of them when it loaded the
-/// table or the database. `{things}` is [`TABLES`] or [`DATABASES`]; both pick the two arguments that name a
-/// replica, because an engine can have others. A macro that is gone stays as it is, and so differs.
-const JUDGED: &str = r"SELECT name, now, if(is_unread, concat('its engine is `', engine_full, '`'), next) AS next, is_unread,
-    count() OVER (PARTITION BY is_unread) AS count
-FROM (
-    SELECT *, toBool(empty(wanted)) AS is_unread FROM (
-        SELECT *, arrayStringConcat(arrayMap(text -> arrayFold((said, m) -> replaceAll(said, concat('{', m.1, '}'), m.2),
-            arrayConcat(own, (SELECT groupArray((macro, substitution)) FROM system.macros),
-                [('server_uuid', toString(serverUUID()))]),
-            replaceAll(replaceAll(text, '\\\'', '\''), '\\\\', '\\')), wanted), ' as ') AS filled,
-            if(is_table, concat('/', trim(LEADING '/' FROM replaceRegexpOne(replaceAll(filled, '/ as ', ' as '),
-                '^[^/]*:/', '/'))), filled) AS next
-        FROM ({things})
-    )
-)
-WHERE is_unread OR next != now
-ORDER BY is_unread, name LIMIT {named:UInt32} BY is_unread";
-
-/// The tables of a `Replicated` database get their macros from the database.
-const TABLES: &str = r"SELECT true AS is_table, concat('table ', t.database, '.', t.name) AS name, t.engine_full AS engine_full,
-        concat(r.zookeeper_path, ' as ', r.replica_name) AS now,
-        [('uuid', toString(t.uuid)), ('database', t.database), ('table', t.name)] AS own,
-        extractGroups(t.engine_full, '^[^(]*\\(\'((?:[^\'\\\\]|\\\\.)*)\', \'((?:[^\'\\\\]|\\\\.)*)\'') AS wanted
-    FROM system.tables AS t INNER JOIN system.replicas AS r ON r.database = t.database AND r.table = t.name
-    WHERE t.engine LIKE 'Replicated%'
-        AND t.database NOT IN (SELECT name FROM system.databases WHERE engine = 'Replicated')";
-
-const DATABASES: &str = r"SELECT false AS is_table, concat('database ', d.name) AS name, d.engine_full AS engine_full,
-        concat(r.shard_name, ' as ', r.replica_name) AS now,
-        [('uuid', toString(d.uuid)), ('database', d.name)] AS own,
-        extractGroups(d.engine_full,
-            '^[^(]*\\(\'(?:[^\'\\\\]|\\\\.)*\', \'((?:[^\'\\\\]|\\\\.)*)\', \'((?:[^\'\\\\]|\\\\.)*)\'') AS wanted
-    FROM system.databases AS d INNER JOIN system.database_replicas AS r ON r.database = d.name
-    WHERE d.engine = 'Replicated'";
+use crate::common::shell;
+use crate::gaps::shows_all_rows;
 
 pub(super) async fn macros(look: &Look<'_>) -> Seen {
-    let (answers, mut gaps) = look.servers_say(|node| look.basics(node)).await;
+    let ask = |node| async move {
+        shows_all_rows(&*look.cx.sql, node, &["macros"]).await?;
+        look.basics(node).await
+    };
+    let (answers, gaps) = look.servers_say(ask).await;
     let known: Vec<_> = answers.iter().map(|(node, basics)| (*node, &**basics)).collect();
     let mut findings = judge_macros(&known);
     for ((shard, replica), twins) in identities(&known).into_iter().filter(|(_, nodes)| nodes.len() > 1) {
@@ -76,30 +30,6 @@ pub(super) async fn macros(look: &Look<'_>) -> Seen {
             evidence.push(format!("{} has {holds}, started {} ago", node.name, ago(basics.uptime_secs)));
         }
         findings.push(judge_twins(names(twins.iter().map(|(node, _)| *node)), evidence));
-    }
-    let asked = answers.iter().map(|(node, _)| async move { (*node, moved(look, node).await) });
-    for (node, answers) in join_all(asked).await {
-        let (mut unread, mut moved) = (Vec::new(), Vec::new());
-        for answer in answers {
-            match answer {
-                Ok(things) => {
-                    for thing in things {
-                        if thing.is_unread { &mut unread } else { &mut moved }.push(thing);
-                    }
-                }
-                Err(error) => gaps.add(&node.name, error),
-            }
-        }
-        findings.extend(judge_moved(node, &moved));
-        if let Some(first) = unread.first() {
-            gaps.add(
-                &node.name,
-                format!(
-                    "cannot tell which replica {} of its tables and databases will be after a restart, such as {}: {}",
-                    first.count, first.name, first.next
-                ),
-            );
-        }
     }
     (findings, gaps)
 }
@@ -144,16 +74,6 @@ fn judge_twins(subject: String, evidence: Vec<String>) -> Finding {
     )
 }
 
-/// Without Keeper a server knows this of its tables and not of its databases, so there is an answer for each.
-async fn moved(look: &Look<'_>, node: &Node) -> Vec<Result<Vec<Moved>>> {
-    if let Err(error) = look.shows_all_tables(node).await {
-        return vec![Err(error)];
-    }
-    let ask = |things| look.rows(node, Query::new(JUDGED.replace("{things}", things)).param("named", NAMED));
-    let (tables, databases) = tokio::join!(ask(TABLES), ask(DATABASES));
-    vec![tables, databases]
-}
-
 fn judge_macros(servers: &[(&Node, &Basics)]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (node, basics) in servers {
@@ -188,28 +108,11 @@ fn judge_macros(servers: &[(&Node, &Basics)]) -> Vec<Finding> {
     findings
 }
 
-fn judge_moved(node: &Node, moved: &[Moved]) -> Option<Finding> {
-    let is_table = |m: &&Moved| m.name.starts_with("table ");
-    let (table, database) = (moved.iter().find(is_table), moved.iter().find(|m| !is_table(m)));
-    let count = table.or(database)?.count + table.and(database).map_or(0, |m| m.count);
-    let mut evidence: Vec<_> =
-        moved.iter().map(|m| format!("{} is {} and would be {}", m.name, m.now, m.next)).collect();
-    evidence.push(format!("{count} in all"));
-    Some(finding(
-        Severity::Critical,
-        &node.name,
-        "the macros changed since the tables were loaded: after the next start they are another replica and take no \
-         inserts, or the server does not start at all",
-        evidence,
-        "Put the old values back into <macros> before anything restarts this server",
-    ))
-}
-
 pub(super) async fn remote_servers(look: &Look<'_>) -> Seen {
     let (answers, mut gaps) = look.servers_say(|node| look.hosts(node)).await;
     let known: Vec<_> = answers.iter().map(|(node, hosts)| (*node, hosts.as_slice())).collect();
     let lines = known.iter().flat_map(|(_, hosts)| hosts.iter());
-    let places = look.places(lines.map(|h| (h.host_name.as_str(), h.host_address.as_str()))).await;
+    let places = look.places(lines.map(|h| h.host_name.as_str())).await;
     // While a machine comes or goes, the servers read the new list one after the other.
     let mut passing = judge_differences(&known);
     let mut findings = Vec::new();
@@ -247,7 +150,14 @@ pub(super) async fn remote_servers(look: &Look<'_>) -> Seen {
             unclear.insert(why);
             continue;
         }
-        passing.extend(judge_own_place(node, &own));
+        if own.iter().any(|h| h.is_local) {
+            continue;
+        }
+        let address = match own.first() {
+            Some(own) => address_of(look, node, &own.host_name).await,
+            None => Ok(String::new()),
+        };
+        passing.push(judge_own_place(node, own.first().copied(), address));
     }
     for why in unclear {
         gaps.add("", why);
@@ -315,34 +225,39 @@ fn judge_differences(servers: &[(&Node, &[ClusterMember])]) -> Vec<Finding> {
     findings
 }
 
-/// `ON CLUSTER` runs on a server only when the server recognises itself in the list.
-fn judge_own_place(node: &Node, own: &[&ClusterMember]) -> Option<Finding> {
-    if own.iter().any(|h| h.is_local) {
-        return None;
-    }
+async fn address_of(look: &Look<'_>, node: &Node, host: &str) -> Result<String> {
+    let asked = system::address_of(&*look.cx.sql, node, host);
+    let late = |_| Error::Other("no answer within 5 s".into());
+    tokio::time::timeout(Duration::from_secs(5), asked).await.map_err(late)?
+}
+
+/// `ON CLUSTER` runs on a server only when the server recognises itself in the list. `own` is its line there, and
+/// `address` what the server finds for the host in it.
+fn judge_own_place(node: &Node, own: Option<&ClusterMember>, address: Result<String>) -> Finding {
     let severity = if node.phase == Phase::Active { Severity::Warning } else { Severity::Info };
-    let Some(own) = own.first() else {
-        return Some(finding(
+    let Some(own) = own else {
+        return finding(
             severity,
             &node.name,
             "the server is not in its own remote_servers, so ON CLUSTER statements and Distributed queries leave it out",
             vec![format!("no line names {}", node.host)],
             "Add the node to remote_servers on every node",
-        ));
+        );
     };
     let name = format!("{}:{}", own.host_name, own.port);
-    let leads = match &*own.host_address {
-        "" => format!("the server finds no address for {name}"),
-        address => format!("{name} resolved to {address}, which is not an address of this server"),
+    let leads = match address.as_deref() {
+        Ok("") => format!("the server finds no address for {name}"),
+        Ok(address) => format!("{name} resolved to {address}, which is not an address of this server"),
+        Err(error) => format!("the server did not say where {name} leads: {error}"),
     };
-    Some(finding(
+    finding(
         severity,
         &node.name,
         "the server does not recognise itself in remote_servers, so it runs no ON CLUSTER statement",
         vec![leads],
         "The name must resolve to the machine itself, and the port must be the server's tcp_port. Correct the name service, \
          then restart the server",
-    ))
+    )
 }
 
 pub(super) async fn tags(look: &Look<'_>) -> Seen {
@@ -365,8 +280,8 @@ pub(super) async fn tags(look: &Look<'_>) -> Seen {
         }
     }
     if !look.keepers().is_empty() {
-        match look.ensemble().await {
-            Ok(ensemble) if !ensemble.members().is_empty() => {
+        match look.listed_ensemble().await {
+            Ok(ensemble) => {
                 ensemble.note_silent(look, &mut gaps);
                 for node in look.keepers() {
                     let member = ensemble.members().iter().find(|m| ensemble.runs(m) == Some(&node.id));
@@ -379,7 +294,7 @@ pub(super) async fn tags(look: &Look<'_>) -> Seen {
                     }
                 }
             }
-            _ => gaps.add("", "no Keeper lists its members, so the keeper-id tags were not compared"),
+            Err(error) => gaps.add("", format!("the keeper-id tags were not compared: {error}")),
         }
     }
 
@@ -431,7 +346,8 @@ async fn is_another_name(look: &Look<'_>, node: &Node, hosts: &[ClusterMember]) 
     let own = hosts.iter().filter(|h| h.is_local).map(|h| h.host_name.clone());
     let names: BTreeSet<_> = own.chain([node.host.clone()]).collect();
     let addresses = look.addresses(names.clone()).await?;
-    let tagged = addresses.get(&node.host).cloned().unwrap_or_default();
+    let mut tagged = addresses.get(&node.host).cloned().unwrap_or_default();
+    tagged.extend(node.address.clone());
     if addresses.iter().any(|(host, found)| *host != node.host && !found.is_disjoint(&tagged)) {
         return Ok(true);
     }
@@ -446,8 +362,7 @@ fn judge_host_tag(node: &Node, hosts: &[ClusterMember]) -> Option<Finding> {
     // The stock configuration has a cluster of `localhost`, which is every machine's name for itself.
     let local = |h: &&ClusterMember| h.is_local && h.host_name != "localhost" && !is_loopback(&h.host_name);
     let own: BTreeSet<_> = hosts.iter().filter(local).map(|h| h.host_name.as_str()).collect();
-    let resolved = hosts.iter().filter(local).any(|h| Some(&h.host_address) == node.address.as_ref());
-    if own.is_empty() || own.contains(node.host.as_str()) || resolved {
+    if own.is_empty() || own.contains(node.host.as_str()) || node.address.as_deref().is_some_and(|a| own.contains(a)) {
         return None;
     }
     let own = own.into_iter().collect::<Vec<_>>().join(", ");
@@ -512,7 +427,6 @@ mod tests {
             shard_num: 1,
             replica_num: 1,
             host_name: host.into(),
-            host_address: "127.0.0.1".into(),
             port: 9000,
             is_local: true,
             internal_replication: true,
@@ -522,13 +436,12 @@ mod tests {
     #[test]
     fn a_server_that_does_not_find_itself_says_what_its_name_leads_to() {
         let node = SimCluster::shape(1, 2).build().node("s1r1");
-        assert_eq!(judge_own_place(&node, &[&line("s1r1")]), None);
-        let evidence = |address: &str| {
-            let own = ClusterMember { host_address: address.into(), is_local: false, ..line("s1r1") };
-            judge_own_place(&node, &[&own]).unwrap().evidence.join("; ")
-        };
-        assert_eq!(evidence("10.0.0.9"), "s1r1:9000 resolved to 10.0.0.9, which is not an address of this server");
-        assert_eq!(evidence(""), "the server finds no address for s1r1:9000");
+        let evidence = |address| judge_own_place(&node, Some(&line("s1r1")), address).evidence.join("; ");
+        let found = evidence(Ok("10.0.0.9".into()));
+        assert_eq!(found, "s1r1:9000 resolved to 10.0.0.9, which is not an address of this server");
+        assert_eq!(evidence(Ok(String::new())), "the server finds no address for s1r1:9000");
+        let silent = evidence(Err(Error::Other("no answer".into())));
+        assert_eq!(silent, "the server did not say where s1r1:9000 leads: no answer");
     }
 
     #[test]

@@ -1,28 +1,21 @@
 //! Brings a host up to date that missed migrations.
 //!
-//! ON CLUSTER does not reach every host for certain. A statement waits in a queue for a host that is
-//! away, but only for a while: after a week, or after a thousand newer statements, ClickHouse throws it
-//! out, and the host comes back without the change and without an error. A new machine in the place of an
-//! old one has none of the tables. And people change tables by hand.
-//!
-//! [`CatchUp::compare`] looks at each host, at the ledger and at the other hosts, and explains every
-//! difference. [`CatchUp::repair`] gives a host what it lacks:
+//! A statement ON CLUSTER waits for a host that is away, but after a week, or a thousand newer statements, ClickHouse
+//! throws it out without an error. A new machine in the place of an old one has no tables, and people change tables by
+//! hand. [`CatchUp::compare`] explains every difference between the hosts, and [`CatchUp::repair`] gives a host what it
+//! lacks:
 //!
 //! - It creates what is missing, from the definition on another host.
-//! - It renames, exchanges, alters or drops what is there only if the ledger says that this very host
-//!   missed that step, and if the object still is what it was right before it. The ledger has a hash of
-//!   each definition from that moment, and the UUID. A host that got later steps in the meantime looks like
-//!   nothing in the ledger, and then the server has to show that nobody else changed the table since. What
-//!   fits neither is left to a person.
-//! - It never runs a step that changes rows. A replicated table gets its rows and its mutations from the
-//!   other replicas. For the others the comparison says what is missing.
-//! - What somebody changed by hand it reports and leaves alone, and so everything that no migration made.
+//! - It renames, exchanges, alters or drops something only if the ledger says that this very host missed that step, and
+//!   if the object is what it was right before it, by its UUID and a hash of its definition. A host that got later steps
+//!   meanwhile looks like nothing in the ledger. Then the server has to show that nobody else changed the table since.
+//! - It never runs a step that changes rows. A replicated table gets them from the other replicas, and for the others
+//!   the comparison says what is missing.
+//! - What somebody changed by hand, and what no migration made, it reports and leaves alone.
 //!
-//! A host that still has statements in the queue is waited for, because it would run them after the
-//! repair. One that cannot be reached, or does not answer in time, is left out until the repair is over. It
-//! is written down in the ledger as outstanding, and the next repair takes it up. So is how far a repaired
-//! host has come, because the records of the steps that it missed never change. As everywhere in keephouse,
-//! the live state decides: a repair looks again after every round, and running it again after a crash
+//! It waits for a host with statements in the queue, because that would run them after the repair. One that does not
+//! answer is written down in the ledger as outstanding, for the next repair. So is how far a repaired host has come,
+//! because the records of the steps that it missed never change. It looks again after every round, and after a crash it
 //! continues.
 //!
 //! Beyond the rights for migrations, the user needs `SHOW DATABASES, SHOW TABLES, SHOW DICTIONARIES, SHOW COLUMNS
@@ -44,9 +37,11 @@ use futures_util::future::join_all;
 use keephouse_core::{Error, Refusal, Result};
 use tokio::time::Instant;
 
-use crate::cluster::Target;
+use crate::cluster::{self, Target};
 use crate::engine::{Engine, Listener, Options};
 use crate::files::Set;
+use crate::history::{History, Past};
+use crate::ledger::Ledger;
 use crate::route::Route;
 use book::{Book, Waiting};
 use crew::Crew;
@@ -180,6 +175,54 @@ impl CatchUp {
     }
 }
 
+impl Engine {
+    /// Why nobody should build on the ledger: somebody has deleted the database and created it again, or its tables. The
+    /// ledger is in another database and still says that everything is applied, so a run would find nothing to do.
+    /// `name` turns the id of a migration into the one that people know.
+    ///
+    /// # Errors
+    /// When no server can read the ledger.
+    pub async fn emptied(&self, set: &Set, name: impl Fn(&str) -> &str) -> Result<Option<Refusal>> {
+        let database = &self.cluster.database;
+        let look = cluster::Look::default().param("database", database).select(
+            "SELECT 'tables', '', toJSONString(toUInt32(count())) FROM system.tables WHERE database = {database:String}",
+        );
+        // What is wrong with a host that does not answer is said elsewhere.
+        let sights = self.cluster.everywhere(&look).await;
+        let counts = sights.iter().flatten().filter_map(|sight| sight.json::<u32>("tables").ok()).flatten();
+        if counts.map(|(_, tables)| tables).max() != Some(0) {
+            return Ok(None);
+        }
+        let (records, (last, _)) = Ledger::new(self.cluster.clone()).entries().await?;
+        let mut applied = History::fold(records.clone(), last)?.migrations;
+        applied.retain(|_, past| past.open.is_empty() && past.applied.is_some());
+        // Who has said that a migration is applied needs no table. Others need not leave one behind either, so what they
+        // should have left decides.
+        let is_by_word = |past: &Past| past.applied.as_ref().is_some_and(|applied| applied.by_word);
+        if applied.values().all(is_by_word) || !Book::read(records, set, database)?.expects_tables(database) {
+            return Ok(None);
+        }
+        // In the order in which they can go. One of an application may have several names in the ledger.
+        let others = applied.keys().filter(|id| set.find(id).is_none());
+        let known = set.migrations.iter().map(|m| &m.id).filter(|id| applied.contains_key(*id));
+        let mut names: Vec<&str> = Vec::new();
+        for id in known.chain(others).rev().map(|id| name(id)) {
+            if !names.contains(&id) {
+                names.push(id);
+            }
+        }
+        let many = if names.len() == 1 { "1 migration is".into() } else { format!("{} migrations are", names.len()) };
+        let place = if sights.iter().all(Result::is_ok) { "" } else { " on any host that answers" };
+        let reason = format!(
+            "{many} applied to the database `{database}`, and it has no table{place}: it was deleted and created again, \
+             or its tables were"
+        );
+        let commands: Vec<String> = names.iter().map(|id| format!("`kh migrate settle {id} --not-run`")).collect();
+        let fix = format!("If `{database}` is the right one, say so with {}", commands.join(", "));
+        Ok(Some(Refusal::new("database-emptied", reason).with_fix(fix)))
+    }
+}
+
 /// Which hosts a repair is about.
 #[derive(Debug, Clone, Default)]
 struct Scope {
@@ -215,10 +258,15 @@ fn outstanding(now: &Comparison, before: &[Waiting], at: jiff::Timestamp) -> Vec
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use jiff::Timestamp;
 
+    use super::book::tests::{applied, done, id, intent};
     use super::report::{Cause, Gap, What};
     use super::*;
+    use crate::action::{Action, Name, Thing};
+    use crate::ledger::tests::server;
 
     #[test]
     fn who_is_outstanding_and_since_when() {
@@ -249,5 +297,26 @@ mod tests {
         let all = outstanding(&comparison, &before, now);
         let all: Vec<(&str, Timestamp)> = all.iter().map(|w| (w.host.as_str(), w.since)).collect();
         assert_eq!(all, [("still", long_ago), ("new", now), ("left", now)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_database_without_tables_is_emptied() {
+        for (database, is_emptied) in [("shop", false), ("other", true)] {
+            let (server, cluster) = server().await;
+            let name = Name { database: Some(database.into()), name: "a".into() };
+            let create = Action::Create { thing: Thing::Table, name, engine: None, if_absent: false };
+            let records = [intent(id("0001", 1), create, vec![]), done(id("0001", 1), &[]), applied("0001")];
+            for (seq, record) in (1..).zip(&records) {
+                let detail = serde_json::to_string(record).unwrap();
+                let row = serde_json::json!({ "seq": seq, "epoch": 1, "run": "r", "event": "x", "detail": detail });
+                server.rows.lock().unwrap().push((seq, row));
+            }
+            let mut cluster = Arc::into_inner(cluster).unwrap();
+            cluster.database = database.into();
+            let listener = Arc::new(|_: &_| ());
+            let engine = Engine { cluster: cluster.into(), options: Options::default(), listener };
+            let found = engine.emptied(&Set::default(), |id| id).await.unwrap();
+            assert_eq!(found.map(|refusal| refusal.rule), is_emptied.then(|| "database-emptied".into()));
+        }
     }
 }

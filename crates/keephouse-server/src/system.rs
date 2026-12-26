@@ -1,8 +1,7 @@
 //! What the system tables of one node say, as structs.
 //!
 //! Only columns that exist in every supported version, 26.3 and later, are read. Ages are counted
-//! by the server, so a wrong clock here does not matter. ClickHouse adds a stack trace to some error
-//! texts; it is cut off here.
+//! by the server, so a wrong clock here does not matter. Every function fails when the node cannot be asked.
 //!
 //! ClickHouse leaves tables out of `system.tables`, `system.parts`, `system.replicas`,
 //! `system.replication_queue` and `system.mutations` when the user has no `SHOW TABLES` grant on
@@ -11,6 +10,8 @@
 //!
 //! While a server that has just started loads its tables, and for good once one of them failed to
 //! load, a query on `system.replicas` or `system.parts` hangs or fails. Ask [`loading`] first.
+
+#![allow(clippy::missing_errors_doc)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,8 +43,6 @@ pub struct Server {
     pub uptime_secs: u64,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn server(sql: &dyn Sql, node: &Node) -> Result<Server> {
     let rows = read(
         sql,
@@ -60,7 +59,7 @@ pub async fn server(sql: &dyn Sql, node: &Node) -> Result<Server> {
 
 /// The system tables that somebody decides from. Every supported server has them, unlike those that come with a configured
 /// Keeper or with the first row in them.
-const TELLING: [&str; 43] = [
+const TELLING: [&str; 42] = [
     "replicas",
     "tables",
     "columns",
@@ -84,7 +83,6 @@ const TELLING: [&str; 43] = [
     "distributed_ddl_queue",
     "errors",
     "functions",
-    "kafka_consumers",
     "macros",
     "merge_tree_settings",
     "named_collections",
@@ -117,9 +115,6 @@ const TELLING: [&str; 43] = [
 /// because no grant helps against that. For the others ask [`no_policy_hides`].
 ///
 /// While tables are loading, 26.3 and 26.8 may not answer before the last one is there: ask [`loading`] first.
-///
-/// # Errors
-/// When the node cannot be asked.
 pub async fn sees_every_table(sql: &dyn Sql, node: &Node) -> Result<bool> {
     const UNKNOWN_TABLE: i32 = 60;
     const ASYNC_LOAD_WAIT_FAILED: i32 = 722;
@@ -133,7 +128,7 @@ pub async fn sees_every_table(sql: &dyn Sql, node: &Node) -> Result<bool> {
             // 26.3 and 26.8 go through all tables to plan a read of `system.replicas`. Once one of them failed to load,
             // that fails, and so does every query there, so it hides nothing in silence.
             Err(Error::Sql { code: Some(ASYNC_LOAD_WAIT_FAILED), .. }) if tables.contains(&"replicas") => "replicas",
-            // 25.8 does not have this one. It gets no more fixes, and still has to be looked at.
+            // 25.8 does not have this one.
             Err(Error::Sql { code: Some(UNKNOWN_TABLE), .. }) if tables.contains(&"database_replicas") => {
                 "database_replicas"
             }
@@ -151,9 +146,6 @@ pub async fn sees_every_table(sql: &dyn Sql, node: &Node) -> Result<bool> {
 ///
 /// `system.row_policies` cannot tell: a policy on `system.*` can hide itself there, and since 26.8 the table is empty for
 /// a user without `SHOW ROW POLICIES`. A plan has every filter that the server adds for this user.
-///
-/// # Errors
-/// When the node cannot be asked, one of the tables does not exist, or the user may not read it.
 pub async fn no_policy_hides(sql: &dyn Sql, node: &Node, tables: &[&str]) -> Result<bool> {
     let reads: Vec<_> = tables.iter().map(|table| format!("SELECT 1 FROM system.{table}")).collect();
     let reads = reads.join(" UNION ALL ");
@@ -229,8 +221,6 @@ pub struct FailedLoad {
     pub reason: String,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn loading(sql: &dyn Sql, node: &Node) -> Result<Loading> {
     // The reason starts with the names of the jobs that led to it.
     let rows = read(
@@ -292,8 +282,6 @@ pub struct Replica {
     pub zookeeper_exception: String,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn replicas(sql: &dyn Sql, node: &Node) -> Result<Vec<Replica>> {
     // A replica that never caught up reports the seconds since 1970 as its delay. One that cannot
     // ask Keeper reports 0 for the delay and for everything Keeper holds, until its session expires.
@@ -386,8 +374,6 @@ pub struct QueueSummary {
     pub last_postpone_reason: String,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn replication_queue(sql: &dyn Sql, node: &Node) -> Result<Vec<QueueSummary>> {
     read(
         sql,
@@ -412,22 +398,20 @@ pub struct ClusterMember {
     pub shard_num: u32,
     pub replica_num: u32,
     pub host_name: String,
-    /// Where this node finds that name. Empty when it finds it nowhere.
-    pub host_address: String,
     pub port: u16,
     /// This node recognises itself here. `ON CLUSTER` skips a node that has no such line.
     pub is_local: bool,
     pub internal_replication: bool,
 }
 
-/// # Errors
-/// When the node cannot be asked.
+/// Without `host_address`: for that the server looks up every name, one after the other and each time again. A name service
+/// that gives no answer for the name of a dead machine then makes a server that is well look as if it did not answer.
 pub async fn clusters(sql: &dyn Sql, node: &Node) -> Result<Vec<ClusterMember>> {
     read(
         sql,
         node,
         "clusters",
-        "SELECT cluster, shard_num, replica_num, host_name, host_address, port, toBool(c.is_local) AS is_local,
+        "SELECT cluster, shard_num, replica_num, host_name, port, toBool(c.is_local) AS is_local,
             toBool(c.internal_replication) AS internal_replication,
             toBool(c.database_shard_name != '') AS of_database
         FROM system.clusters AS c ORDER BY cluster, shard_num, replica_num",
@@ -435,8 +419,17 @@ pub async fn clusters(sql: &dyn Sql, node: &Node) -> Result<Vec<ClusterMember>> 
     .await
 }
 
-/// # Errors
-/// When the node cannot be asked.
+/// Where this node finds a host of its clusters. Empty when it finds it nowhere. This can take long, see [`clusters`].
+pub async fn address_of(sql: &dyn Sql, node: &Node, host: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Row {
+        address: String,
+    }
+    let query = Query::new("SELECT any(host_address) AS address FROM system.clusters WHERE host_name = {host:String}");
+    let rows = sql.query(node, &query.param("host", host)).await?.decode::<Row>()?;
+    Ok(rows.into_iter().next().map(|row| row.address).unwrap_or_default())
+}
+
 pub async fn macros(sql: &dyn Sql, node: &Node) -> Result<BTreeMap<String, String>> {
     let rows = read(sql, node, "macros", "SELECT macro, substitution FROM system.macros");
     #[derive(Deserialize)]
@@ -465,8 +458,6 @@ pub struct Disk {
     pub is_broken: bool,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn disks(sql: &dyn Sql, node: &Node) -> Result<Vec<Disk>> {
     read(
         sql,
@@ -533,9 +524,6 @@ pub fn keeps_local_files(engine: &str) -> bool {
 /// Every table, view and dictionary except temporary ones and those of ClickHouse itself.
 ///
 /// Detached tables and detached parts are not in it, although they take space and may hold rows.
-///
-/// # Errors
-/// When the node cannot be asked.
 pub async fn tables(sql: &dyn Sql, node: &Node) -> Result<Vec<Table>> {
     read(
         sql,
@@ -546,40 +534,6 @@ pub async fn tables(sql: &dyn Sql, node: &Node) -> Result<Vec<Table>> {
         FROM system.tables AS t
         WHERE NOT is_temporary AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')
         ORDER BY database, name",
-    )
-    .await
-}
-
-/// The active parts of one table.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct PartsSummary {
-    pub database: String,
-    pub table: String,
-    pub partitions: u64,
-    pub parts: u64,
-    /// Inserts slow down, and then fail, when one partition has too many.
-    pub max_parts_in_partition: u64,
-    pub rows: u64,
-    pub bytes_on_disk: u64,
-}
-
-/// Every table with active parts, including ClickHouse's own logs.
-///
-/// # Errors
-/// When the node cannot be asked.
-pub async fn parts(sql: &dyn Sql, node: &Node) -> Result<Vec<PartsSummary>> {
-    read(
-        sql,
-        node,
-        "parts",
-        "SELECT database, table, count() AS partitions, sum(p.n) AS parts, max(p.n) AS max_parts_in_partition,
-            sum(p.partition_rows) AS rows, sum(p.partition_bytes) AS bytes_on_disk
-        FROM (
-            SELECT database, table, partition_id, count() AS n, sum(s.rows) AS partition_rows,
-                sum(s.bytes_on_disk) AS partition_bytes
-            FROM system.parts AS s WHERE active GROUP BY database, table, partition_id
-        ) AS p
-        GROUP BY database, table ORDER BY database, table",
     )
     .await
 }
@@ -600,8 +554,6 @@ pub struct Mutation {
     pub latest_fail_reason: String,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn unfinished_mutations(sql: &dyn Sql, node: &Node) -> Result<Vec<Mutation>> {
     read(
         sql,
@@ -635,10 +587,8 @@ pub struct DdlTask {
     pub exception_text: String,
 }
 
-/// Oldest first. ClickHouse itself removes entries after a while, a week by default.
-///
-/// # Errors
-/// When the node cannot be asked, or cannot reach Keeper.
+/// Oldest first. ClickHouse itself removes entries after a while, a week by default. It also fails when the node
+/// cannot reach Keeper.
 pub async fn unfinished_ddl(sql: &dyn Sql, node: &Node) -> Result<Vec<DdlTask>> {
     read(
         sql,
@@ -671,8 +621,6 @@ pub struct Process {
     pub statement: String,
 }
 
-/// # Errors
-/// When the node cannot be asked.
 pub async fn processes(sql: &dyn Sql, node: &Node) -> Result<Vec<Process>> {
     read(
         sql,
@@ -681,86 +629,6 @@ pub async fn processes(sql: &dyn Sql, node: &Node) -> Result<Vec<Process>> {
         "SELECT query_id, initial_query_id, user, query_kind AS kind, elapsed AS elapsed_secs,
             memory_usage AS memory_bytes, toBool(p.is_cancelled) AS is_cancelled, normalizeQuery(query) AS statement
         FROM system.processes AS p WHERE query_id != queryID() ORDER BY elapsed_secs DESC",
-    )
-    .await
-}
-
-/// How often the server hit one kind of error since it started.
-///
-/// What it said the last time is left out: ClickHouse keeps the words of every failed statement there, with the values
-/// in it, also when the statement was a [secret](Query::secret).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ErrorCount {
-    pub name: String,
-    pub code: i32,
-    pub count: u64,
-    pub last_secs_ago: u64,
-    /// Another server reported it, during a distributed query.
-    pub is_remote: bool,
-}
-
-/// # Errors
-/// When the node cannot be asked.
-pub async fn errors(sql: &dyn Sql, node: &Node) -> Result<Vec<ErrorCount>> {
-    read(
-        sql,
-        node,
-        "error counts",
-        "SELECT name, code, value AS count, greatest(dateDiff('second', last_error_time, now()), 0) AS last_secs_ago,
-            toBool(remote) AS is_remote
-        FROM system.errors ORDER BY count DESC, name",
-    )
-    .await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AccessKind {
-    User,
-    Role,
-    /// Everything granted to one user, including roles.
-    UserGrants,
-    RoleGrants,
-}
-
-/// A fingerprint of one user, or of the grants of one user or role. A role itself is only a name, so
-/// its fingerprint is empty.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct AccessDigest {
-    pub kind: AccessKind,
-    pub name: String,
-    pub digest: String,
-}
-
-/// Fingerprints to find users, roles and grants that differ between nodes.
-///
-/// Compare only nodes that run the same ClickHouse version, because the same grants read
-/// differently in another. Password hashes are not part of it: ClickHouse does not show them.
-///
-/// # Errors
-/// When the node cannot be asked, or the user may not read the access tables.
-pub async fn access_digests(sql: &dyn Sql, node: &Node) -> Result<Vec<AccessDigest>> {
-    // Ids and storage differ between nodes that hold the same users, so they are left out.
-    read(
-        sql,
-        node,
-        "users and grants",
-        "SELECT kind, name, digest FROM (
-        SELECT 'user' AS kind, name, hex(sipHash64(toString(tuple(* EXCEPT (id, storage))))) AS digest
-        FROM system.users
-        UNION ALL
-        SELECT 'role' AS kind, name, '' AS digest FROM system.roles
-        UNION ALL
-        SELECT if(isNull(user_name), 'role-grants', 'user-grants') AS kind, ifNull(user_name, role_name) AS name,
-            hex(sipHash64(toString(arraySort(groupArray(line))))) AS digest
-        FROM (
-            SELECT user_name, role_name, toString(tuple(* EXCEPT (user_name, role_name))) AS line FROM system.grants
-            UNION ALL
-            SELECT user_name, role_name, toString(tuple(* EXCEPT (user_name, role_name, granted_role_id))) AS line
-            FROM system.role_grants
-        )
-        GROUP BY user_name, role_name
-        ) ORDER BY kind, name",
     )
     .await
 }
@@ -776,8 +644,7 @@ pub struct KeeperConnection {
     pub session_secs: u64,
 }
 
-/// # Errors
-/// When the node cannot be asked, and also when it cannot reach Keeper.
+/// It also fails when the node cannot reach Keeper.
 pub async fn keeper_connections(sql: &dyn Sql, node: &Node) -> Result<Vec<KeeperConnection>> {
     read(
         sql,

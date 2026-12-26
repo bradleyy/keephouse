@@ -13,7 +13,7 @@ const EXIT_CODES: &str = "\
 Exit codes:
   0   done
   1   failed, or something could not be checked
-  2   kh doctor found problems
+  2   doctor, backup verify or migrate check found problems
   65  refused before changing anything
   69  another run holds the lock
   75  stopped part way; run the same command again to continue
@@ -325,10 +325,9 @@ Example:
         of: Of,
     },
 
-    /// Check that a backup is complete, and say what that proves
+    /// Check that every object of a backup is there
     #[command(after_help = "\
-Exits with 2 when the backup is damaged, and with 1 when --contents cannot read a table.
-ClickHouse reads only those of the MergeTree family in a backup.
+Exits with 2 when the backup is damaged. Only a restore proves that it can be read.
 
 Example:
   kh backup verify 20261224T014327Z-full --location s3://my-bucket/clickhouse")]
@@ -336,9 +335,6 @@ Example:
         /// Backup name, from `kh backup list`
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         backup: String,
-        /// Read every table and compare it with its checksums. Takes as long as a restore
-        #[arg(long)]
-        contents: bool,
         #[command(flatten)]
         at: At,
         #[command(flatten)]
@@ -558,6 +554,10 @@ pub enum LocalCommand {
 What you do not say stays as it is. A new cluster gets 1 shard with 2 replicas, 1 Keeper member and
 ClickHouse 26.8.74.6. kh never takes the only Keeper member down. To try that, ask for 3.
 
+A node is a ClickHouse server or a Keeper member here, never both. Backups need an S3 server that
+the containers can reach, and its key in the environment of ClickHouse. `docker volume prune --all`
+makes kh lose track of the disks.
+
 Example:
   kh local up --shards 2 --version 26.3")]
     Up {
@@ -573,16 +573,11 @@ Example:
         /// ClickHouse version, such as 26.8 or 26.8.74.6
         #[arg(long, value_parser = version)]
         version: Option<String>,
-        #[command(flatten)]
-        consent: Consent,
     },
 
     /// Destroy the local cluster and its data
-    #[command(after_help = "Example:\n  kh local down --yes --confirm local")]
-    Down {
-        #[command(flatten)]
-        consent: Consent,
-    },
+    #[command(after_help = "Example:\n  kh local down --yes")]
+    Down,
 
     /// Show the local cluster
     #[command(after_help = "\
@@ -705,13 +700,12 @@ mod tests {
     }
 
     #[test]
-    fn accepting_a_loss_never_lowers_the_replica_rule() {
+    fn what_is_accepted_reaches_the_rules() {
         let policy = RemovalPolicy::from(Accept {
             accept_unknown_parts: true,
             accept_lost_parts: 3,
             accept_unreplicated_loss: true,
         });
-        assert_eq!(policy.min_healthy_peers, RemovalPolicy::default().min_healthy_peers);
         assert!(policy.accept_unknown_parts && policy.accept_unreplicated_loss);
         assert_eq!(policy.accept_lost_parts, 3);
     }

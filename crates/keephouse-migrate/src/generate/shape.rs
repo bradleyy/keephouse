@@ -6,7 +6,6 @@ use keephouse_core::sql::literal;
 use keephouse_sql::{Tokens, split};
 
 use super::text::{called, canonical, key, says, skip};
-use crate::action::plain;
 
 /// A table. The texts are the server's own.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -190,7 +189,7 @@ impl View {
     pub fn read(text: &str) -> Option<Self> {
         let words = Tokens::of(text);
         let start = words.find(0, |i| says(&words, i, "AS")) + 1;
-        let to = split(text).ok()?.first()?.describe().to.and_then(|to| Some(plain(&to)?.name));
+        let to = split(text).ok()?.first()?.describe().to.map(|to| to.name);
         let query = words.slice(start..words.len()).to_owned();
         (!query.is_empty()).then_some(Self { to, query })
     }

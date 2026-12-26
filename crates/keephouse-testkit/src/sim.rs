@@ -89,7 +89,7 @@ pub(crate) const POLL: Duration = Duration::from_secs(1);
 
 /// More calls than any sound operation makes in one run. A run that polls for something that never
 /// comes would otherwise go on for ever, because waiting costs nothing on a paused clock.
-const MOST_CALLS: usize = 10_000;
+const MOST_CALLS: usize = 20_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A failed assertion inside `with` poisons the lock. The test is already failing by then.
@@ -161,13 +161,6 @@ impl SimCluster {
         reply: impl Fn(&mut Ask, &Script) -> Result<Output> + Send + Sync + 'static,
     ) {
         lock(&self.world.responders).add_script(pattern, Arc::new(reply));
-    }
-
-    /// Give a system table, such as `system.mutations`, for the built-in SELECT to read. A query of
-    /// `keephouse_server::system` that reads the same table is then an error: answer it with
-    /// [`SimCluster::on_sql`].
-    pub fn on_table(&self, name: &str, rows: impl Fn(&State, &Machine) -> Rows + Send + Sync + 'static) {
-        lock(&self.world.responders).add_table(name, Arc::new(rows));
     }
 
     /// Make matching calls go wrong.
@@ -268,10 +261,6 @@ impl SimCluster {
         let failed = |message: &str| failure(&call, message);
         let mut look = || match &fault {
             Some(Fault::Fails(message)) => Err(failed(message)).into(),
-            Some(Fault::NotSent(message)) => match call.kind {
-                Kind::Run | Kind::PutFile | Kind::Query | Kind::Execute => Err(not_sent(&call.node, message)).into(),
-                _ => Err(failed("`Fault::NotSent` is for scripts, files and SQL only")).into(),
-            },
             Some(Fault::Exits(status, stderr)) => match exits {
                 Some(output) => Effect::Answer { result: Ok(output(*status, stderr.clone())), done: false },
                 None => Err(failed("`Fault::Exits` is for scripts only")).into(),
@@ -365,7 +354,7 @@ impl SimCluster {
 
     async fn sql(&self, kind: Kind, node: &Node, query: &Query) -> Result<Rows> {
         let sent = normalise(&query.sql);
-        let full = expand(node, query).ok().and_then(Result::ok).unwrap_or_else(|| sent.clone());
+        let full = expand(node, query).unwrap_or_else(|_| sent.clone());
         let reads = returns_rows(&sent);
         let call = self.describe(kind, Some(&node.id), shown(&sent, query), Some(full));
         // ClickHouse repeats the statement and its values in many messages.
@@ -402,20 +391,15 @@ impl SimCluster {
             let mut ask = Ask::new(state, node.id.clone(), now);
             ask.began = *began.get_or_insert(now);
             let responder = lock(&self.world.responders).sql_for(query);
-            let answer = match (responder, sql) {
-                (Some(reply), _) => reply(&mut ask, query).map(Ok),
-                (None, Err(why)) => Ok(Err(why)),
-                (None, Ok(sql)) => builtin::answer(&mut ask, &sql, query, &|name, state, machine| {
-                    let table = lock(&self.world.responders).table(name);
-                    table.map(|rows| rows(state, machine))
-                }),
+            let answer = match responder {
+                Some(reply) => reply(&mut ask, query).map(Some),
+                None => builtin::answer(&mut ask, &sql, query),
             };
             let (takes, again) = (ask.takes, ask.again);
             let answer = match answer {
-                Ok(Ok(rows)) => Ok(rows).into(),
-                Ok(Err(why)) => {
-                    let text = shown(&query.sql, query);
-                    Effect::Unanswered(unanswered("statement", &node.name, "on_sql", &why, &text))
+                Ok(Some(rows)) => Ok(rows).into(),
+                Ok(None) => {
+                    Effect::Unanswered(unanswered("statement", &node.name, "on_sql", &shown(&query.sql, query)))
                 }
                 Err(error) => Err(without_secret(error)).into(),
             };
@@ -434,9 +418,8 @@ fn after<T>(takes: Duration, answer: Effect<T>, answered: &mut Option<Effect<T>>
     Effect::Wait(takes)
 }
 
-/// `SELEC` stands for any syntax error, which a server finds before it looks at the rights.
 fn returns_rows(sql: &str) -> bool {
-    const READS: [&str; 9] = ["SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "CHECK", "SELEC"];
+    const READS: [&str; 8] = ["SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "CHECK"];
     let first = sql.trim_start_matches('(').split_whitespace().next().unwrap_or_default().to_uppercase();
     READS.contains(&&*first)
 }
@@ -450,14 +433,9 @@ fn shown(sql: &str, query: &Query) -> String {
 }
 
 /// `text` is the statement, or the label of the script. A script itself may hold a secret.
-fn unanswered(what: &str, node: &str, method: &str, why: &str, text: &str) -> Error {
-    Error::Other(
-        format!(
-            "the simulator has no responder for this {what} on {node}; add one with `SimCluster::{method}`. \
-             (Built in, it does not support {why}.)\n{text}"
-        )
-        .into(),
-    )
+fn unanswered(what: &str, node: &str, method: &str, text: &str) -> Error {
+    let why = format!("the simulator has no responder for this {what} on {node}; add one with `SimCluster::{method}`");
+    Error::Other(format!("{why}\n{text}").into())
 }
 
 fn failure(call: &Call, message: &str) -> Error {
@@ -555,6 +533,10 @@ impl Cloud for SimCluster {
                 return Ok(NameUpdate::NotManaged).into();
             }
             state.names.insert(host.to_owned(), id.clone());
+            let machine = state.machine_mut(id.as_str());
+            if machine.address.is_empty() {
+                machine.address = "10.0.1.1".into();
+            }
             Ok(NameUpdate::Updated).into()
         })
         .await
@@ -797,12 +779,12 @@ impl NodeExec for SimCluster {
             let mut ask = Ask::new(state, node.id.clone(), now);
             let responder = lock(&self.world.responders).script_for(script);
             let answer = match responder {
-                Some(reply) => reply(&mut ask, script).map(Ok),
+                Some(reply) => reply(&mut ask, script).map(Some),
                 None => Ok(shell::run(&mut ask, &script.body)),
             };
             let answer = match answer {
-                Ok(Ok(output)) => Effect::Answer { done: output.success(), result: Ok(output) },
-                Ok(Err(why)) => Effect::Unanswered(unanswered("script", &node.name, "on_script", &why, &script.label)),
+                Ok(Some(output)) => Effect::Answer { done: output.success(), result: Ok(output) },
+                Ok(None) => Effect::Unanswered(unanswered("script", &node.name, "on_script", &script.label)),
                 Err(error) => Err(error).into(),
             };
             after(ask.takes, answer, &mut answered)

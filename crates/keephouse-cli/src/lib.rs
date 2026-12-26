@@ -9,7 +9,6 @@ pub mod config;
 mod consent;
 mod failure;
 mod inspect;
-pub mod local;
 mod migrations;
 pub mod operations;
 mod ops;
@@ -32,18 +31,19 @@ use keephouse_core::check::Severity;
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::plan::StopFlag;
 use keephouse_core::text::brief;
-use keephouse_core::{ClusterName, Error, ExitCode, Result as CoreResult};
+use keephouse_core::{ClusterName, Error, ExitCode, Refusal, Result as CoreResult};
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use args::{
     At, BackupCommand, Cli, Command, Dir, Files, Global, LocalCommand, MigrateCommand, NodeCommand, Of, Patience,
 };
-use backend::backup::{Depth, Kind, Wanted};
+use backend::backup::{Kind, Wanted};
 use backend::local::Health;
 use backend::migrate::{Answers, Comparison, FORMAT, Goal, Ruling, What};
-use backend::nodes::{NewRoles, Restart, Service};
-use backend::{Backend, BackupPlace, Change, Live, Migrations, Prepared, Target, Verdict, Wish};
+use backend::{
+    Backend, BackupPlace, Change, Live, Migrations, NewRoles, Prepared, Restart, Service, Target, Verdict, Wish,
+};
 use config::Environment;
 use consent::{Decision, Given};
 use failure::Failure;
@@ -273,21 +273,7 @@ impl App<'_> {
             }
             Command::Backup(command) => self.backup(command).await,
             Command::Migrate(command) => self.migrate(command).await,
-            Command::Local(command) => {
-                let target = config::local(self.global.cluster.as_deref());
-                match command {
-                    LocalCommand::Up { shards, replicas, keepers, version, consent } => {
-                        let change = Change::LocalUp(backend::local::Wanted { keepers, shards, replicas, version });
-                        let code = self.change_on(&target, change, consent.confirm).await?;
-                        if !self.global.plan {
-                            self.say(&config::how_to_use(&target.cluster)?).await;
-                        }
-                        Ok(code)
-                    }
-                    LocalCommand::Down { consent } => self.change_on(&target, Change::LocalDown, consent.confirm).await,
-                    LocalCommand::Status => self.local_status(&target).await,
-                }
-            }
+            Command::Local(command) => self.local(command).await,
             Command::Completions { shell } => {
                 let mut script = Vec::new();
                 clap_complete::generate(shell, &mut Cli::command(), "kh", &mut script);
@@ -311,12 +297,7 @@ impl App<'_> {
         #[derive(Serialize)]
         struct Verified<'a> {
             backup: render::backup::Saved<'a>,
-            contents: bool,
             problems: &'a [String],
-            tables_read: usize,
-            not_read: &'a [String],
-            proves: Vec<String>,
-            does_not_prove: Vec<String>,
         }
         let backend = self.backend;
         let target = self.target()?;
@@ -335,24 +316,12 @@ impl App<'_> {
                 self.report(&backups, |look| render::backup::catalogue(&catalogue, look)).await?;
                 Ok(success_unless(!catalogue.unreadable.is_empty()))
             }
-            BackupCommand::Verify { backup, contents, at, of } => {
+            BackupCommand::Verify { backup, at, of } => {
                 let place = place(&target, at, Some(of))?;
-                let depth = if contents { Depth::Contents } else { Depth::Objects };
-                let report = self.reading(backend.verify_backup(&target, &place, &backup, depth)).await?;
-                let verified = Verified {
-                    backup: (&report.backup).into(),
-                    contents,
-                    problems: &report.problems,
-                    tables_read: report.read,
-                    not_read: &report.not_read,
-                    proves: report.proves(),
-                    does_not_prove: report.does_not_prove(),
-                };
+                let report = self.reading(backend.verify_backup(&target, &place, &backup)).await?;
+                let verified = Verified { backup: (&report.backup).into(), problems: &report.problems };
                 self.report(&verified, |look| render::backup::report(&report, look)).await?;
-                // ClickHouse can never open its own tables in a backup, such as that of the users. If that counted, no
-                // check of a whole backup would succeed.
-                let is_unread = report.not_read.iter().any(|table| !table.starts_with("system."));
-                Ok(if report.is_sound() { success_unless(is_unread) } else { ExitCode::Findings })
+                Ok(if report.is_sound() { ExitCode::Ok } else { ExitCode::Findings })
             }
             BackupCommand::Restore { backup, tables, into_tables_with_rows, at, of, consent } => {
                 let wanted = Wanted { tables, into_tables_with_rows };
@@ -375,15 +344,15 @@ impl App<'_> {
         let backend = self.backend;
         match command {
             MigrateCommand::New { name, files } => {
-                self.no_plan("new")?;
+                self.no_plan("migrate new")?;
                 self.state = MAYBE_WRITTEN;
-                let file = self.reading(backend.new_migration(&files.dir, &name)).await?;
+                let file = self.reading(async { migrations::new(&files.dir, &name) }).await?;
                 let words = format!("Wrote {}", file.display());
                 self.report(&Written { format: FORMAT, file: &file }, |look| render::note(&words, look)).await?;
                 Ok(ExitCode::Ok)
             }
             MigrateCommand::Make { name, schema, renamed, dropped, check, files } => {
-                self.no_plan("make")?;
+                self.no_plan("migrate make")?;
                 let target = self.target()?;
                 let schema = self.schema(&schema).await?;
                 let answers =
@@ -449,7 +418,7 @@ impl App<'_> {
                     step: Option<usize>,
                     ruling: &'a str,
                 }
-                self.no_plan("settle")?;
+                self.no_plan("migrate settle")?;
                 let target = self.target()?;
                 let (ruling, word) = if ruling.done { (Ruling::Done, "done") } else { (Ruling::NotRun, "not-run") };
                 let verdict = Verdict { migration, step, ruling };
@@ -527,10 +496,10 @@ impl App<'_> {
         self.environment.target(self.global.config.as_deref(), self.global.cluster.as_deref())
     }
 
-    /// `--plan` promises that nothing happens, and these commands would write a file.
+    /// `--plan` promises that nothing happens.
     fn no_plan(&self, command: &str) -> Result<(), Failure> {
         if self.global.plan {
-            return Err(Failure::usage(format!("`kh migrate {command}` has no plan to show. Run it without --plan")));
+            return Err(Failure::usage(format!("`kh {command}` has no plan to show. Run it without --plan")));
         }
         Ok(())
     }
@@ -539,6 +508,45 @@ impl App<'_> {
         let status = self.reading(self.backend.status(target)).await?;
         self.report(&status, |look| render::status::cluster(&status, look)).await?;
         Ok(success_unless(!render::status::all_answered(&status)))
+    }
+
+    /// The cluster in Docker is made to be thrown away, so there is no plan, no lock and no name to type.
+    async fn local(&mut self, command: LocalCommand) -> Result<ExitCode, Failure> {
+        #[derive(Serialize)]
+        struct Gone<'a> {
+            destroyed: &'a [&'a str],
+        }
+        let backend = self.backend;
+        let target = config::local(self.global.cluster.as_deref());
+        match command {
+            LocalCommand::Status => return self.local_status(&target).await,
+            LocalCommand::Up { shards, replicas, keepers, version } => {
+                self.no_plan("local up")?;
+                self.remark("Starting it in Docker. The first time this downloads ClickHouse.").await?;
+                self.state = "It may be half started. Run `kh local up` again";
+                let wanted = backend::local::Wanted { keepers, shards, replicas, version };
+                self.reading(backend.local_up(&target, wanted)).await?;
+                if self.global.json {
+                    self.local_status(&target).await?;
+                }
+                self.say(&config::how_to_use(&target.cluster)?).await;
+            }
+            LocalCommand::Down => {
+                self.no_plan("local down")?;
+                let nodes = self.reading(backend.local_status(&target)).await?;
+                let nodes: Vec<_> = nodes.iter().map(|local| local.node.name.as_str()).collect();
+                // A run that was cut short can leave disks and networks without a node.
+                let what = if nodes.is_empty() { "no node, but maybe disks".to_owned() } else { nodes.join(", ") };
+                let cluster = &target.cluster;
+                self.remark(&format!("This destroys the cluster `{cluster}` in Docker, with all its data: {what}."))
+                    .await?;
+                self.agree(consent::yes(self.global.yes, self.terminal.can_ask)).await?;
+                self.state = "Some of it may be gone. Run `kh local down` again";
+                self.reading(backend.local_down(&target)).await?;
+                self.report(&Gone { destroyed: &nodes }, |look| render::note("It is gone.", look)).await?;
+            }
+        }
+        Ok(ExitCode::Ok)
     }
 
     async fn local_status(&mut self, target: &Target) -> Result<ExitCode, Failure> {
@@ -573,7 +581,7 @@ impl App<'_> {
         struct Checks<'a> {
             checks: &'a [backend::doctor::Listed],
         }
-        let checks = self.backend.checks()?;
+        let checks = inspect::checks();
         self.report(&Checks { checks: &checks }, |look| render::doctor::checks(&checks, look)).await?;
         Ok(ExitCode::Ok)
     }
@@ -628,7 +636,8 @@ impl App<'_> {
             return Ok(ExitCode::Ok);
         }
         if !preview.nothing_to_do() {
-            self.agree(&preview, &Given { yes: self.global.yes, confirm }).await?;
+            let given = Given { yes: self.global.yes, confirm };
+            self.agree(consent::decide(&preview, &given, self.terminal.can_ask)).await?;
         }
         let operation = prepared.plan.operation.clone();
         let Some(prepared) = self.begin(target, &change, live, (&prepared, &preview), &progress).await? else {
@@ -719,6 +728,14 @@ impl App<'_> {
         unless_stopped(self.signals, self.state, self.terminal.out(text)).await?.map_err(|e| cannot_print(&e))
     }
 
+    /// What people have to know before it goes on.
+    async fn remark(&mut self, text: &str) -> Result<(), Failure> {
+        if self.global.json {
+            return Ok(());
+        }
+        self.must_print(&render::note(text, self.terminal.out_look)).await
+    }
+
     /// A closing remark for people. Losing it loses nothing.
     async fn say(&mut self, text: &str) {
         if !self.global.json {
@@ -727,11 +744,8 @@ impl App<'_> {
         }
     }
 
-    async fn agree(&mut self, preview: &Preview, given: &Given) -> Result<(), Failure> {
-        let Decision::Ask(question) = consent::decide(preview, given, self.terminal.can_ask).map_err(Error::from)?
-        else {
-            return Ok(());
-        };
+    async fn agree(&mut self, decision: Result<Decision, Refusal>) -> Result<(), Failure> {
+        let Decision::Ask(question) = decision.map_err(Error::from)? else { return Ok(()) };
         self.must_print(&format!("\n{}", question.prompt())).await?;
         let terminal = self.terminal.clone();
         let failed = |e| Error::Other(format!("cannot read the answer: {e}").into());
@@ -888,7 +902,7 @@ mod tests {
         let terminal = Terminal::new(Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()));
         let progress = Arc::new(Progress::new(Arc::new(terminal), false));
         let live = Live { events: progress.clone(), stop: StopFlag::default() };
-        let prepared = backend.prepare(&config::local(None), &Change::LocalDown, live).await.unwrap();
+        let prepared = backend.prepare(&config::local(None), &Change::Abandon, live).await.unwrap();
         let (keyboard, mut signals) = unbounded_channel();
         keyboard.send(()).unwrap();
         let failure = execute(&mut signals, &prepared, &progress).await.unwrap_err();

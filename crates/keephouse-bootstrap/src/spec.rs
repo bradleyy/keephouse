@@ -4,7 +4,7 @@ use keephouse_core::{ClusterName, Error, Result};
 use crate::config;
 use crate::disk::Disk;
 use crate::file::NodeFile;
-use crate::layout::{self, Layout};
+use crate::layout::Layout;
 use crate::quote::{plain, shell, xml};
 use crate::version::Version;
 
@@ -78,7 +78,7 @@ impl NodeSpec {
                 config::server_file(self.settings.sql_objects, self.settings.metrics),
                 config::log_tables_file(),
                 config::users_file(),
-                layout::macros_file(&self.layout.clickhouse_cluster, &server.shard, &server.replica, &self.host)?,
+                self.layout.macros_file(&server.shard, &server.replica, &self.host)?,
                 self.layout.cluster_file(),
             ]);
         }

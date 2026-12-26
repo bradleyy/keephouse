@@ -6,34 +6,23 @@ use async_trait::async_trait;
 use keephouse_core::config::SqlObjects;
 use keephouse_core::plan::{Danger, StepState};
 use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{DataDisk, Error, NodeState};
+use keephouse_core::{DataDisk, Error, NodeState, tags};
 use keephouse_testkit::state::{File, State};
 use keephouse_testkit::{Builder, CrashPoint, Fault, Kind, On, SimCluster, crash_everywhere};
 use serde_json::json;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::begin::{MigrationLock, begin};
-use crate::testing::{After, get, rules, set, teach};
+use crate::begin::begin;
+use crate::nodes::{OLD_NAMES, OTHER_LISTS};
+use crate::testing::{After, Idle, Warnings, get, lists, live, rules, set, slow_down, teach};
 
 mod given_up;
 mod trouble;
 mod version;
 
-const LISTS_FILE: &str = "/etc/clickhouse-server/config.d/zz-keephouse-cluster.xml";
-
 type Build = fn() -> SimCluster;
 type Check = fn(&SimCluster);
-
-/// No migration is running.
-struct Idle;
-
-#[async_trait]
-impl MigrationLock for Idle {
-    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
 
 /// The statements of this module, and a cluster so slow that a run can die while something is under way.
 fn ready(builder: Builder) -> SimCluster {
@@ -44,10 +33,8 @@ fn ready(builder: Builder) -> SimCluster {
         text.lines().map(|line| vec![json!(line)]).collect::<Vec<_>>()
     };
     // The facts `old-names` and `other-list`.
-    sim.on_sql(facts::OLD_NAMES, move |ask, _| {
-        Ok(Rows { columns: vec!["name".into()], rows: lines(ask, "old-names") })
-    });
-    sim.on_sql(facts::OTHER_LISTS, move |ask, query| {
+    sim.on_sql(OLD_NAMES, move |ask, _| Ok(Rows { columns: vec!["name".into()], rows: lines(ask, "old-names") }));
+    sim.on_sql(OTHER_LISTS, move |ask, query| {
         assert!(query.params["host"].ends_with(".sim") && query.params["own"] == "sim");
         Ok(Rows { columns: vec!["cluster".into()], rows: lines(ask, "other-list") })
     });
@@ -57,16 +44,7 @@ fn ready(builder: Builder) -> SimCluster {
         let stdout = format!("level {level}\nfile /var/log/clickhouse-server/clickhouse-server.log\n");
         Ok(keephouse_core::exec::Output { status: 0, stdout, stderr: String::new(), truncated: false })
     });
-    sim.with(|state| {
-        state.timing.stop = Duration::from_secs(7);
-        state.timing.start = Duration::from_secs(4);
-        state.timing.traffic = Duration::from_secs(5);
-        state.timing.topology_lag = Duration::from_secs(5);
-        state.timing.boot = Duration::from_secs(12);
-        state.timing.disk = Duration::from_secs(3);
-        state.timing.fetch = Duration::from_secs(12);
-        state.timing.keeper_catch_up = Duration::from_secs(4);
-    });
+    slow_down(&sim);
     sim
 }
 
@@ -185,78 +163,7 @@ impl Drop for Story<'_> {
 /// the end `check` must hold. This is what [`crash_everywhere`] does, on several threads because these
 /// commands are long. It leaves out the kills before a call: nothing happens between two calls.
 fn torture(build: impl Fn() -> SimCluster + Sync, node: &str, check: impl Fn(&SimCluster) + Sync) {
-    torture_with(RemovalPolicy::default(), build, node, check);
-}
-
-fn torture_with(
-    policy: RemovalPolicy,
-    build: impl Fn() -> SimCluster + Sync,
-    node: &str,
-    check: impl Fn(&SimCluster) + Sync,
-) {
-    let paused = || tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-    let command = |sim: SimCluster| same_operation(sim, node, policy);
-    let ends = async |sim: &SimCluster, story: String| {
-        let story = Story(sim, story);
-        let result = tokio::time::timeout(Duration::from_secs(24 * 3600), command(sim.clone())).await;
-        result
-            .unwrap_or_else(|_| panic!("{}: it does not end", story.1))
-            .unwrap_or_else(|e| panic!("{}: {e}", story.1));
-        sim.journal().assert_all_answered();
-        check(sim);
-    };
-    let calls = paused().block_on(async {
-        let sim = build();
-        ends(&sim, "nothing was done to it".into()).await;
-        sim.journal().0
-    });
-    assert!(calls.len() > 200, "{} calls are next to nothing", calls.len());
-
-    let next = AtomicUsize::new(0);
-    let some_calls = || {
-        loop {
-            let before = next.fetch_add(1, Ordering::Relaxed);
-            let Some(call) = calls.get(before) else { return };
-            let number = before + 1;
-            for pause in [0, 3600] {
-                paused().block_on(async {
-                    let sim = build();
-                    let died = sim.run_until(CrashPoint::After(number), command).await.is_none();
-                    // The last run died after its last call, which is no different from ending.
-                    assert!(died || number >= calls.len(), "a run was over before call {number}");
-                    tokio::time::advance(Duration::from_secs(pause)).await;
-                    ends(&sim, format!("killed after call {number}, and run again after {pause} s")).await;
-                });
-            }
-            paused().block_on(async {
-                let sim = build();
-                let earlier = calls[..before].iter().filter(|c| c.kind == call.kind).count();
-                sim.inject(On::next(call.kind).after(earlier.try_into().unwrap()), Fault::ReplyLost);
-                let story = format!("the reply to `{call}` was lost");
-                let first = command(sim.clone()).await;
-                sim.assert_faults_used();
-                if first.is_ok() {
-                    let _story = Story(&sim, story);
-                    check(&sim);
-                } else {
-                    // It may stop when it cannot know what happened.
-                    ends(&sim, story).await;
-                }
-            });
-        }
-    };
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(some_calls);
-        }
-    });
-}
-
-fn live(sim: &SimCluster) -> Vec<String> {
-    let mut live: Vec<_> =
-        sim.with(|state| state.machines.iter().filter(|m| m.is_live()).map(|m| m.name().to_owned()).collect());
-    live.sort();
-    live
+    crate::testing::torture(build, |sim| same_operation(sim, node, RemovalPolicy::default()), check);
 }
 
 /// Keeper members. The id of a new one comes from the time, so here it is `NEW`.
@@ -268,14 +175,6 @@ fn members(sim: &SimCluster) -> Vec<u32> {
 }
 
 const NEW: u32 = 1001;
-
-/// The hosts that a server lists, first the servers and then the Keeper nodes.
-fn lists(sim: &SimCluster, server: &str) -> (Vec<String>, Vec<String>) {
-    let file = sim.with(|state| String::from_utf8(state.machine(server).files[LISTS_FILE].contents.clone()).unwrap());
-    let (servers, keepers) = file.split_once("</remote_servers>").unwrap();
-    let hosts = |text: &str| text.split("<host>").skip(1).map(|h| h.split('<').next().unwrap().to_owned()).collect();
-    (hosts(servers), hosts(keepers))
-}
 
 /// Every node is in service, has all data, and nobody is working on it.
 fn assert_whole(sim: &SimCluster, nodes: &[&str], parts: usize) {
@@ -333,6 +232,23 @@ fn a_disk_that_can_move_takes_the_node_along() {
         assert_eq!(journal.count("DROP REPLICA"), 0);
         sim.with(|state| assert!(state.loose_disks.is_empty()));
     });
+}
+
+/// The new machine gets the old disk, so it lacks what the old one lacked.
+#[tokio::test(start_paused = true)]
+async fn an_old_difference_between_servers_does_not_stop_a_replacement() {
+    let sim = network_disks();
+    sim.with(|state| {
+        state.add_local_table("s1r2", "app.scratch", 7);
+        state.add_local_table("s1r3", "app.scratch", 7);
+    });
+    let warnings = Arc::new(Warnings::default());
+    let cx = OpCx { events: warnings.clone(), ..sim.op_cx() };
+    let begun = begin(cx, KIND, "s1r1", "test", &Idle).await.unwrap();
+    let ready = plan(&begun, RemovalPolicy::default(), &setup()).await.unwrap();
+    begun.execute(&ready.plan).await.unwrap();
+    let said = warnings.all();
+    assert!(said.iter().any(|w| w.contains("app.scratch is missing; s1r2 has it")), "{said:?}");
 }
 
 #[test]
@@ -901,23 +817,31 @@ async fn a_server_that_runs_again_is_not_destroyed() {
     assert_eq!(sim.journal().count("terminate"), 0);
 }
 
-/// While the node was away somebody created a table with `ON CLUSTER`. Without it the node gets no clients.
+/// While the node was away, or right before that, somebody created a table with `ON CLUSTER`. Without it the node gets
+/// no clients.
 #[tokio::test(start_paused = true)]
 async fn a_node_that_lacks_a_statement_gets_no_clients() {
-    let sim = network_disks();
-    let refused = struck(&sim, "add-keeper:s1r1", |sim| {
-        let ddl = File { contents: "s1r1.sim".into(), mode: 0o644, owner: "root:root".into() };
-        sim.with(|state| state.machines.last_mut().unwrap().files.insert("/sim/ddl".into(), ddl));
-    })
-    .await;
-    assert_eq!(rules(refused), ["ddl-running"]);
-    sim.with(|state| {
-        assert!(!state.machines.last().unwrap().in_traffic);
-        assert!(state.machine("i-0001").is_live());
-        state.machines.last_mut().unwrap().files.remove("/sim/ddl");
-    });
-    replaced(sim.clone(), "s1r1", RemovalPolicy::default()).await.unwrap();
-    assert_whole(&sim, &["s1r1", "s1r2", "s1r3"], 5);
+    for step in ["add-keeper:s1r1", "flush:s1r1"] {
+        let sim = network_disks();
+        let ended = struck(&sim, step, |sim| {
+            let ddl = File { contents: "s1r1.sim".into(), mode: 0o644, owner: "root:root".into() };
+            sim.with(|state| {
+                for id in [0, state.machines.len() - 1] {
+                    state.machines[id].files.insert("/sim/ddl".into(), ddl.clone());
+                }
+            });
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(10 * 60), ended).await;
+        assert!(ended.is_err(), "it did not wait: {ended:?}");
+        sim.with(|state| {
+            let new = state.machines.last().unwrap();
+            assert!(new.runs("clickhouse-server") && !new.in_traffic, "{step}");
+            assert!(state.machine("i-0001").is_live());
+            state.machines.last_mut().unwrap().files.remove("/sim/ddl");
+        });
+        replaced(sim.clone(), "s1r1", RemovalPolicy::default()).await.unwrap();
+        assert_whole(&sim, &["s1r1", "s1r2", "s1r3"], 5);
+    }
 }
 
 /// The old machine cannot be asked for a while, just when its ports are closed. One look at it goes on for 15
@@ -1204,6 +1128,59 @@ async fn a_machine_that_dies_while_it_boots_is_launched_again() {
     }
     assert_whole(&sim, &["s1r1", "s1r2", "s1r3"], 5);
     assert_eq!(members(&sim), [2, 3, NEW]);
+}
+
+/// A run dies while it launches the machine. The provider lists that only when the next run has its plan already, and
+/// it boots then and cannot be asked.
+#[tokio::test(start_paused = true)]
+async fn a_launch_that_arrives_late_is_waited_for() {
+    let run = |sim| same_operation(sim, "s1r1", RemovalPolicy::default());
+    let whole = lost_replica();
+    run(whole.clone()).await.unwrap();
+    // Those of a run count from 1.
+    let launch = whole.journal().0.iter().position(|call| call.kind == Kind::Launch).unwrap() + 1;
+    for (boots_for, comes_up) in [(Duration::from_secs(120), true), (Duration::from_secs(3600), false)] {
+        let sim = lost_replica();
+        let id = OperationId::parse("replace:s1r1:0193e4a0000070008000000000000001").unwrap();
+        let cx = sim.op_cx();
+        let user_data = |spec: &NodeSpec| Ok(format!("{spec:?}"));
+        let setup = Setup { user_data: &user_data, ..setup() };
+        let next = build(&cx, &id, RemovalPolicy::default(), &setup).await.unwrap().plan;
+        assert!(sim.run_until(CrashPoint::After(launch), run).await.is_none());
+        let is_up = |is_up| sim.with(|state| state.machine_mut("s1r4").reachable = is_up);
+        is_up(false);
+        // For the provider it runs before it can be asked.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(sim.node("s1r4").state, NodeState::Running);
+        let boots = async {
+            tokio::time::sleep(boots_for).await;
+            is_up(true);
+        };
+        let (ended, ()) = tokio::join!(next.execute(&cx), boots);
+        if comes_up {
+            ended.unwrap();
+            assert_whole(&sim, &["s1r2", "s1r3", "s1r4"], 5);
+        } else {
+            assert_eq!(rules(ended), ["new-machine-silent"]);
+        }
+    }
+}
+
+/// The servers that stay lose Keeper for a moment when the leader dies with the old machine.
+#[tokio::test(start_paused = true)]
+async fn peers_that_do_not_answer_at_first_are_asked_again() {
+    let run = async |failures| {
+        let sim = lost_replica();
+        let no_session = Fault::Fails("Code: 999. DB::Exception: Session expired".into());
+        sim.inject(On::next(Kind::Query).matching("system.replicas").times(failures), no_session);
+        let ended = same_operation(sim.clone(), "s1r1", RemovalPolicy::default()).await;
+        (sim, ended)
+    };
+    let (sim, ended) = run(6).await;
+    ended.unwrap();
+    sim.assert_faults_used();
+    assert_whole(&sim, &["s1r2", "s1r3", "s1r4"], 5);
+    assert_eq!(rules(run(1000).await.1), ["no-source"]);
 }
 
 /// What the machine is told to become.

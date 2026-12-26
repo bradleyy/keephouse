@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use keephouse_core::sql::{Query, ident, literal};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Refusal, Result};
-use keephouse_sql::{AlterKind, Kind, Name as Plain, Object as Class, TokenKind, Tokens, split};
+use keephouse_sql::{AlterKind, Kind, Object as Class, TokenKind, Tokens, split};
 use serde::Deserialize;
 
 use super::secrets::{Secrets, hides, restored};
@@ -556,7 +556,7 @@ impl Scratch<'_> {
     /// Send a statement that was put together from a file, after a last look at where it goes.
     async fn send(&self, text: &str) -> Result<()> {
         let statements = split(text).map_err(|e| Error::Other(Box::new(e)))?;
-        let inside = |name: &keephouse_sql::ObjectName| matches!(&name.database, Some(Plain::Plain(database)) if *database == self.database);
+        let inside = |name: &keephouse_sql::ObjectName| name.database.as_ref() == Some(&self.database);
         let [statement] = statements.as_slice() else { return Err(self.stray()) };
         let targets = statement.describe().targets;
         if targets.is_empty() || !targets.iter().all(inside) {

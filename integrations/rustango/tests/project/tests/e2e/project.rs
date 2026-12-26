@@ -178,11 +178,6 @@ impl Project {
         self.clickhouse.tables(&self.database)
     }
 
-    /// The rights that the README has below this title.
-    pub fn rights(&self, title: &str, user: &str) -> Vec<String> {
-        test_docker::rights(include_str!("../../../../README.md"), title, &self.database, user)
-    }
-
     pub fn applied(&self) -> Vec<String> {
         let status = self.run("clickhouse status --json").json();
         let all = status["migrations"].as_array().unwrap().iter().filter(|m| m["state"] == "applied");

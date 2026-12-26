@@ -11,15 +11,16 @@ use keephouse_core::event::Event;
 use keephouse_core::exec::Script;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
 use keephouse_core::sql::{Query, ident, literal};
+use keephouse_core::text::few;
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Role, Topology};
-use keephouse_schema::{Inventory, Key, Kind, Secrets, copy_only, lost_parts};
+use keephouse_schema::{Inventory, Key, Kind, Secrets, lost_parts};
 use keephouse_server::system;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::catalogue::{Backup, Shard};
 use super::job::{Ended, Job, Statement, follow, jobs, start, without_limit};
-use super::missing::{few, owner, table, version};
+use super::missing::{owner, table, version};
 use super::place::Place;
 use super::store::{Item, PERMISSION, Store, failed, running};
 use super::verify::damage;
@@ -134,7 +135,7 @@ fn will_not(wanted: &Wanted) -> Vec<String> {
         "Keep clients away. They see tables that are empty or half full until it has finished".to_owned(),
         "Hold back tables that work by themselves, such as Kafka tables, which start as soon as they are there".into(),
         "Wait for refreshable views. They start at once too, and are computed anew at the end".into(),
-        "Check every byte of the backup first. `kh backup verify` can".into(),
+        "Check every byte of the backup first".into(),
         "Change or delete tables that are there already, also when the backup does not have them".into(),
         "Put the rows of a table that is not replicated on more than one server of each shard".into(),
     ];
@@ -699,10 +700,15 @@ impl Restore {
 
     /// `RESTORE TABLE` does not create the database, and it needs the same UUID on every replica.
     async fn create_databases(&self, cx: &OpCx, task: &Task<'_>) -> Result<()> {
-        let (sql, first) = (cx.sql.as_ref(), &task.part.on);
-        let there = Inventory::read(sql, first, Secrets::Avoid).await?;
-        let databases = there.objects.into_iter().filter(|o| o.key.kind == Kind::Database && !o.hides_secret);
-        copy_only(sql, first, task.on, Secrets::Avoid, &databases.map(|object| object.key).collect()).await?;
+        let read = |node| Inventory::read(cx.sql.as_ref(), node, Secrets::Avoid);
+        let (first, here) = tokio::try_join!(read(&task.part.on), read(task.on))?;
+        let databases = first.objects.iter().filter(|o| o.key.kind == Kind::Database && !o.hides_secret);
+        for database in databases.filter(|o| here.get(&o.key).is_none()) {
+            let create = database.for_another_replica().replacen("CREATE DATABASE", "CREATE DATABASE IF NOT EXISTS", 1);
+            let create = Query::new(create).with_timeout(Duration::from_secs(180));
+            // Without the mark, the catch-up of migrations could take it for a change made by hand.
+            cx.sql.execute(task.on, &create.setting("log_comment", "keephouse:backup")).await?;
+        }
         Ok(())
     }
 

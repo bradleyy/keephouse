@@ -86,8 +86,10 @@ pub fn without_values(text: &str) -> String {
 /// A name that a person chose, such as that of a backup: on one line, not too long, and without passwords.
 pub fn one_line(text: impl Display) -> String {
     let text = text.to_string();
-    let line = text.split_whitespace().map(without_login).collect::<Vec<_>>().join(" ");
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // First, because a password may look like a login too.
     let line = without_password(&line);
+    let line = line.split(' ').map(without_login).collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(LONGEST) {
         Some((end, _)) => format!("{}...", &line[..end]),
         None => line,
@@ -221,12 +223,12 @@ fn without_login(word: &str) -> String {
     while let Some(scheme) = rest.find("://") {
         shown += &rest[..scheme + 3];
         rest = &rest[scheme + 3..];
-        // A password may hold any sign, also those that end the name of a host.
-        let end = rest.find(',').unwrap_or(rest.len());
-        rest = rest[..end].rfind('@').map_or(rest, |at| &rest[at + 1..]);
-        // More addresses may follow.
-        let next = rest.find("://").and_then(|scheme| rest[..scheme].rfind(','));
+        // More addresses may follow. A comma with an `@` before the next `://` is part of a password.
+        let begins = |scheme| rest[..scheme].rfind(',').filter(|comma| !rest[*comma..scheme].contains('@'));
+        let next = rest.match_indices("://").find_map(|(scheme, _)| begins(scheme));
         let (address, others) = rest.split_at(next.unwrap_or(rest.len()));
+        // A password may hold any sign, also those that end the name of a host.
+        let address = address.rfind('@').map_or(address, |at| &address[at + 1..]);
         shown += address.find(['?', '#']).map_or(address, |query| &address[..query]);
         if address.contains(['?', '#']) {
             shown += "?...";
@@ -254,9 +256,36 @@ fn without_password(line: &str) -> String {
         let start = line.len() - value.len();
         shown += &line[from..start];
         shown.push('?');
-        from = start + value.find([' ', ',', ';', '&', ')']).unwrap_or(value.len());
+        from = start
+            + match value.chars().next() {
+                Some(quote @ ('\'' | '"')) => closing(value, quote),
+                // It may hold any of these signs. At its end they belong to the text around it.
+                _ => value.split(' ').next().unwrap_or(value).trim_end_matches([',', ';', '&', ')']).len(),
+            };
     }
     shown + &line[from..]
+}
+
+/// `a, b and 3 more`.
+#[must_use]
+pub fn few(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let more = names.len().saturating_sub(SHOWN);
+    let shown = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if more == 0 { shown } else { format!("{shown} and {more} more") }
+}
+
+/// `84.2 MB`.
+#[must_use]
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut unit = 0;
+    let (mut whole, mut tenth) = (bytes, 0);
+    while whole >= 1000 && unit + 1 < UNITS.len() {
+        (whole, tenth) = (whole / 1000, whole % 1000 / 100);
+        unit += 1;
+    }
+    if unit == 0 { format!("{whole} B") } else { format!("{whole}.{tenth} {}", UNITS[unit]) }
 }
 
 #[cfg(test)]
@@ -370,15 +399,30 @@ mod tests {
             ("http://h/x?a=1,b=2,http://u:hunter2@h2/?c", "http://h/x?...,http://h2/?..."),
             ("see http://u:hun/ter2@h2/x now", "see http://h2/x now"),
             ("http://u:hun?ter2@h2/x", "http://h2/x"),
+            ("http://u:hun,ter2@h2/x", "http://h2/x"),
+            ("http://u:hun,ter2@h/,http://u:hun,ter2@h2/", "http://h/,http://h2/"),
+            ("jump(http://u:hun,ter2@proxy/http://h2/)", "jump(http://proxy/http://h2/)"),
             ("jump(http://proxy/http://u:hunter2@h2/)", "jump(http://h2/)"),
             ("cannot reach admin:hunter2@db:9000, sorry", "cannot reach db:9000, sorry"),
             ("a:1,admin:hun@ter2@db", "db"),
             ("password=hunter2 user=a", "password=? user=a"),
             ("(Password = hunter2) passwords: 2, PASSWORD=a", "(Password = ?) passwords: 2, PASSWORD=?"),
+            ("password=hunter;2secret, b", "password=?, b"),
+            ("password='hunter;2 sec''ret' user=a", "password=? user=a"),
+            ("password=hun:t@er2 password='hun:t@er 2'", "password=? password=?"),
             ("password = { env = \"A\" }", "password = { env = \"A\" }"),
             ("alice@example.com 10:30 S3('s3://b/k', 'x')", "alice@example.com 10:30 S3('s3://b/k', 'x')"),
         ] {
             assert_eq!(one_line(text), shown);
+        }
+    }
+
+    #[test]
+    fn sizes_are_short() {
+        for (bytes, text) in
+            [(0, "0 B"), (999, "999 B"), (1234, "1.2 kB"), (84_200_000, "84.2 MB"), (u64::MAX, "18446744.0 TB")]
+        {
+            assert_eq!(size(bytes), text);
         }
     }
 }

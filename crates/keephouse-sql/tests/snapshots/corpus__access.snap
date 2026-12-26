@@ -19,9 +19,9 @@ expression: "report(&common::script(name))"
   TE USER ann HOST ANY<< ON CLUSTER 'new'>>
 
 5:1 CREATE USER {name:Identifier}
-  Create(User) [{name}]
+  Other
   parameter name: Identifier
-  ER {name:Identifier}<< ON CLUSTER 'new'>>
+  no ON CLUSTER
 
 6:1 ALTER USER IF EXISTS ann RENAME TO bob
   Alter(User) [ann] if_exists
@@ -141,11 +141,11 @@ expression: "report(&common::script(name))"
 
 35:1 SET ROLE r
   Set
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 36:1 SET ROLE DEFAULT
   Set
-  cannot add ON CLUSTER: ClickHouse does not take it in this kind of statement; send the statement without it
+  no ON CLUSTER
 
 38:1 SET DEFAULT ROLE r TO ann
   SetDefaultRole

@@ -7,10 +7,9 @@ use std::cell::{Cell, RefCell};
 use std::pin::pin;
 
 use keephouse_app::consent::stop;
-use keephouse_app::output::problem;
 use keephouse_app::verbs::release;
 use keephouse_core::{Error, Refusal, Result};
-use keephouse_migrate::report::{Event, Plan};
+use keephouse_migrate::report::{Event, Plan, Problem};
 use keephouse_migrate::{Direction, Engine, Goal, Held, Request};
 
 use crate::cot_migrations::{Leg, Sql, applied};
@@ -182,7 +181,7 @@ impl Progress<'_> {
             Error::Halted { .. } | Error::Stopped { .. } | Error::Locked(_) => return error,
             Error::Refused(refusals) => refusals,
             other => {
-                let refusal = Refusal::from(problem(&other));
+                let refusal = Refusal::from(Problem::from(&other));
                 vec![refusal.with_fix("Run the same command again when that is over")]
             }
         };

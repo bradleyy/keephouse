@@ -7,11 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use keephouse_core::event::Event;
 use keephouse_core::plan::{Danger, OpCx, Plan, Step, StepState};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, size};
 use keephouse_core::{Error, OLDEST_SUPPORTED, Refusal, Result};
 use keephouse_server::system;
 
-use super::catalogue::{Backup, Catalogue, size};
+use super::catalogue::{Backup, Catalogue};
 use super::job::jobs_on;
 use super::machine::delete;
 use super::missing::version;
@@ -43,7 +43,7 @@ pub async fn prune(cx: &OpCx, place: &Place, keep: NonZeroU32) -> Result<Plan> {
         format!(
             "Delete the {keep} newest full backups that have all their objects, or the incremental ones that need them"
         ),
-        "Read what is in the objects. `kh backup verify` can".into(),
+        "Read what is in the objects".into(),
         "Notice when another cluster is restoring one of these backups now".into(),
         "Delete old versions of objects in a bucket with versioning. A lifecycle rule of the bucket does".into(),
     ];

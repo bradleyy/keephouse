@@ -8,7 +8,7 @@ use keephouse_bootstrap::{Layout, NodeFile};
 use keephouse_core::exec::Script;
 use keephouse_core::keeper::Member;
 use keephouse_core::plan::{Danger, OpCx, Step, StepState};
-use keephouse_core::{Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role};
+use keephouse_core::{Error, Node, NodeState, Phase, Refusal, Result, Role};
 use keephouse_server::system::{self, ClusterMember};
 use sha2::{Digest, Sha256};
 
@@ -26,13 +26,12 @@ type Shards = Vec<BTreeSet<String>>;
 /// passwords and certificates that keephouse does not know.
 pub struct UpdateClusterLists {
     also: Vec<Target>,
-    without: Vec<NodeId>,
 }
 
 impl UpdateClusterLists {
     #[must_use]
     pub fn new() -> Self {
-        Self { also: vec![], without: vec![] }
+        Self { also: vec![] }
     }
 
     /// List this server although it is still joining.
@@ -42,18 +41,10 @@ impl UpdateClusterLists {
         self
     }
 
-    /// Leave this server out although it is still in service.
-    #[must_use]
-    pub fn without(mut self, node: &NodeId) -> Self {
-        self.without.push(node.clone());
-        self
-    }
-
     async fn plan(&self, cx: &OpCx) -> Result<Lists> {
         let topology = cx.cloud.topology(&cx.cluster).await?;
         // A changed file opens the ports of a server that is being emptied, and it does not need it.
-        let stays =
-            |n: &&Node| n.state == NodeState::Running && n.phase != Phase::Retiring && !self.without.contains(&n.id);
+        let stays = |n: &&Node| n.state == NodeState::Running && n.phase != Phase::Retiring;
         let mut nodes: Vec<(&Node, Option<Shards>)> = Vec::new();
         for node in topology.live().filter(stays) {
             let uses = if node.has_role(Role::Server) {
@@ -78,7 +69,6 @@ impl UpdateClusterLists {
                 }
             }
         }
-        listed.retain(|n| !self.without.contains(&n.id));
         let members: Vec<Member> = ensemble(cx, &topology).await?.members;
         let layout = Layout::new(&cx.clickhouse_cluster, listed.iter().copied(), &members)?;
         Lists::new(cx, nodes, &layout).await

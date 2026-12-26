@@ -11,24 +11,22 @@ mod common;
 mod machines;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{Docker, MIDDLE, NEWEST, OLDEST};
+use common::{Docker, Idle, MIDDLE, NEWEST, OLDEST, on_versions};
 use keephouse_core::cloud::{Cloud, LaunchRequest, NameUpdate, Traffic};
 use keephouse_core::event::{Event, EventSink};
 use keephouse_core::exec::{NodeExec, Output, Script};
 use keephouse_core::guard::RemovalPermit;
 use keephouse_core::plan::{OpCx, Plan};
-use keephouse_core::sql::Sql;
 use keephouse_core::{ClusterName, Error, Node, NodeId, Refusal, Result, Topology};
-use keephouse_ops::begin::{MigrationLock, OperationId, begin};
+use keephouse_ops::begin::{OperationId, begin};
 use keephouse_ops::observe::Service;
 use keephouse_ops::roll::*;
+use keephouse_testkit::docker::{Cleanup, docker, docker_ok, put};
 use machines::Machines;
-use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
@@ -45,10 +43,10 @@ fn number(tag: &str) -> &str {
     tag.trim_end_matches("-ubuntu")
 }
 
-async fn docker(args: &[&str]) -> (bool, String) {
-    let done = Command::new("docker").args(args).stdin(Stdio::null()).kill_on_drop(true).output().await.unwrap();
-    let text = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
-    (done.status.success(), text.trim().to_owned())
+/// Whether it worked, and all that it printed.
+async fn attempt(args: &[&str]) -> (bool, String) {
+    let done = docker(args, "").await;
+    (done.success(), (done.stdout + &done.stderr).trim().to_owned())
 }
 
 fn prefix() -> String {
@@ -61,16 +59,14 @@ async fn start_helper(network: &str) -> String {
     let image = format!("{}-helper", prefix());
     let versions = format!("VERSIONS={EARLY} {} {} {}", number(OLDEST), number(MIDDLE), number(NEWEST));
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/roll");
-    let (built, told) = docker(&["build", "-q", "--build-arg", &versions, "-t", &image, folder]).await;
-    assert!(built, "{told}");
+    docker_ok(&["build", "-q", "--build-arg", &versions, "-t", &image, folder]).await;
 
     let helper = format!("{network}-helper");
     let label = format!("keephouse.test={network}");
     let mut run = vec!["run", "-d", "--name", &helper, "--label", &label, "--network", network];
     run.extend(["--network-alias", "repo", "--memory", "1500m", "--memory-swap", "1500m", "--cpus", "2"]);
     run.extend(["--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN", "--security-opt", "seccomp=unconfined", &image]);
-    let (started, told) = docker(&run).await;
-    assert!(started, "{told}");
+    docker_ok(&run).await;
     helper
 }
 
@@ -121,7 +117,7 @@ impl Bench {
     }
 
     async fn help(&self, script: &str) -> String {
-        let (done, told) = docker(&["exec", &self.helper, "bash", "-c", script]).await;
+        let (done, told) = attempt(&["exec", &self.helper, "bash", "-c", script]).await;
         assert!(done, "`{script}`: {told}");
         told
     }
@@ -130,8 +126,7 @@ impl Bench {
         self.help("mkdir -p /run/lb; touch /run/clients /run/acked /run/failed /run/standstills").await;
         for node in SERVERS {
             self.help(&format!("echo yes >/run/lb/{node}")).await;
-            let client = ["exec", "-d", &self.helper, "/client.sh", node];
-            assert!(docker(&client).await.0);
+            docker_ok(&["exec", "-d", &self.helper, "/client.sh", node]).await;
         }
     }
 
@@ -261,7 +256,7 @@ where
     P: AsyncFn(&OpCx, &OperationId) -> Result<Plan>,
 {
     let work = async {
-        let begun = begin(cx, kind, subject, "test", &NoMigration).await?;
+        let begun = begin(cx, kind, subject, "test", &Idle).await?;
         let plan = match plan(&begun.cx, &begun.operation).await {
             Ok(plan) => plan,
             Err(error) => {
@@ -349,16 +344,6 @@ impl EventSink for Watcher {
     }
 }
 
-struct NoMigration;
-
-#[async_trait]
-impl MigrationLock for NoMigration {
-    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
-        Ok(None)
-    }
-}
-
-/// Everything goes to the node, except for the trial of a configuration.
 /// What the clients have noted about errors. Each note begins with the time, and may have several lines.
 fn notes(failed: &str) -> Vec<&str> {
     let begins = |at: &usize| {
@@ -380,6 +365,7 @@ fn the_notes_of_the_clients_are_told_apart() {
     assert!(notes("").is_empty());
 }
 
+/// Everything goes to the node, except for the trial of a configuration.
 #[async_trait]
 impl NodeExec for Bench {
     async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
@@ -393,20 +379,13 @@ impl NodeExec for Bench {
             node.id, self.helper
         );
         assert!(Command::new("bash").args(["-c", &copy]).status().await.unwrap().success());
-        let trial = Command::new("docker").args(["exec", &self.helper, "bash", "-c", &script.body]).output();
-        let done = timeout(script.timeout, trial).await.unwrap().unwrap();
-        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
-        let output = Output {
-            status: done.status.code().unwrap(),
-            stdout: text(&done.stdout),
-            stderr: text(&done.stderr),
-            truncated: false,
-        };
+        let trial = ["exec", &self.helper, "bash", "-c", &script.body];
+        let output = timeout(script.timeout, docker(&trial, "")).await.unwrap();
         eprintln!("trial for {}: {} {}", node.name, output.stdout.trim(), output.stderr.trim());
         // The brackets keep each command from finding its own line.
         let left = "pgrep -af '[k]eephouse/trial'; ls -d /var/cache/keephouse/[t]rial.* 2>/dev/null; true";
-        let left = Command::new("docker").args(["exec", &self.helper, "bash", "-c", left]).output().await.unwrap();
-        assert_eq!(text(&left.stdout), "", "the trial has left something behind");
+        let left = docker_ok(&["exec", &self.helper, "bash", "-c", left]).await;
+        assert_eq!(left, "", "the trial has left something behind");
         Ok(output)
     }
 
@@ -441,7 +420,7 @@ impl Cloud for Bench {
     async fn attach_traffic(&self, id: &NodeId, patience: Duration) -> Result<()> {
         let name = self.name(id).await;
         let (healthy, told) =
-            docker(&["exec", &self.helper, "curl", "-sS", "-f", &format!("http://{name}:8123/ping")]).await;
+            attempt(&["exec", &self.helper, "curl", "-sS", "-f", &format!("http://{name}:8123/ping")]).await;
         if !healthy {
             return Err(Error::Cloud { operation: "attach".into(), message: told, retryable: true });
         }
@@ -491,6 +470,11 @@ fn rules(result: Result<Vec<String>>) -> BTreeSet<String> {
     }
 }
 
+on_versions! {
+    [OLDEST MIDDLE NEWEST]
+    restarts
+}
+
 /// A cluster loses rows when a server is killed, and the clients have to show it. Otherwise the tests
 /// below prove nothing.
 #[tokio::test]
@@ -506,11 +490,28 @@ async fn the_clients_notice_when_rows_get_lost() {
     assert_ne!(bench.help("cat /run/failed").await, "");
 }
 
-async fn restarts(what: &str, version: &str) {
-    let bench = Bench::start(what, version).await;
+async fn restarts(version: &str) {
+    let bench = Bench::start("again", version).await;
     bench.start_clients().await;
     let keepers = bench.processes(&KEEPERS, "clickhouse-keeper").await;
     let servers = bench.processes(&SERVERS, "clickhouse-server").await;
+    // A client that is in the middle of something.
+    let query = "SELECT sum(sleepEachRow(1)) FROM numbers(25) SETTINGS max_block_size = 1, \
+                 function_sleep_max_microseconds_per_block = 0";
+    let client = {
+        let (cluster, script) = (bench.cluster.clone(), format!("clickhouse-client -q '{query}' && echo finished"));
+        tokio::spawn(async move { cluster.shell("s1r1", &script).await })
+    };
+    let runs = "SELECT count() FROM system.processes WHERE query LIKE '%sleepEachRow(1)%' AND query NOT LIKE '%LIKE%'";
+    bench.cluster.eventually("s1r1", runs, "1").await;
+    // A second signal ends the server at once: queries are dropped, and it never gets to its last words.
+    let signals = "for line in 'Received termination signal (Terminated)' 'Stop SignalListener thread'; do
+        zcat -f /var/log/clickhouse-server/clickhouse-server.log* | grep -cF \"$line\"; done";
+    let counts = async || {
+        let told = bench.cluster.shell("s1r1", signals).await;
+        told.lines().map(|line| line.parse::<u32>().unwrap()).collect::<Vec<_>>()
+    };
+    let before = counts().await;
     let kills = [
         ("close-listeners:s1r1", 700),
         ("stop-clickhouse-server:s1r1", 300),
@@ -519,6 +520,8 @@ async fn restarts(what: &str, version: &str) {
     ];
     bench.restart(Service::Server, &kills).await.unwrap();
     bench.is_whole(version, version).await;
+    assert!(client.await.unwrap().ends_with("finished"), "the drain cut a query off");
+    assert_eq!(counts().await, before.iter().map(|n| n + 1).collect::<Vec<_>>(), "not one signal and one end");
     let after = bench.processes(&SERVERS, "clickhouse-server").await;
     assert!(servers.iter().zip(&after).all(|(before, after)| before != after), "{servers:?} {after:?}");
     assert_eq!(bench.processes(&KEEPERS, "clickhouse-keeper").await, keepers, "Keeper was restarted too");
@@ -529,24 +532,6 @@ async fn restarts(what: &str, version: &str) {
     let renewed = bench.processes(&KEEPERS, "clickhouse-keeper").await;
     assert!(keepers.iter().zip(&renewed).all(|(before, after)| before != after), "{keepers:?} {renewed:?}");
     bench.nothing_was_lost().await;
-}
-
-#[tokio::test]
-#[ignore = "needs Docker"]
-async fn restarts_lose_nothing_on_26_3() {
-    restarts("again263", OLDEST).await;
-}
-
-#[tokio::test]
-#[ignore = "needs Docker"]
-async fn restarts_lose_nothing_on_26_8() {
-    restarts("again268", MIDDLE).await;
-}
-
-#[tokio::test]
-#[ignore = "needs Docker"]
-async fn restarts_lose_nothing_on_26_12() {
-    restarts("again2612", NEWEST).await;
 }
 
 /// From one LTS line to the next with clients all the time: servers, Keeper, and then the second half.
@@ -1076,43 +1061,31 @@ async fn apt_goes_on_after_a_cut() {
 }
 
 /// The nodes of the other tests have apt. This is a machine with dnf and the official repository.
-struct AmazonLinux(String);
-
-impl Drop for AmazonLinux {
-    fn drop(&mut self) {
-        // It was started with `--rm`.
-        let _ = std::process::Command::new("docker").args(["kill", &self.0]).output();
-    }
+struct AmazonLinux {
+    name: String,
+    _cleanup: Cleanup,
 }
 
 impl AmazonLinux {
     async fn start() -> Self {
-        let machine = Self(format!("{}-amazon", prefix()));
-        let mut run = vec!["run", "-d", "--rm", "--init", "--name", &machine.0, "--memory", "1500m", "--cpus", "2"];
+        let name = format!("{}-amazon", prefix());
+        let machine = Self { _cleanup: Cleanup::of(&name), name };
+        let mut run = vec!["run", "-d", "--rm", "--init", "--name", &machine.name, "--memory", "1500m", "--cpus", "2"];
         for capability in ["SYS_ADMIN", "NET_ADMIN", "IPC_LOCK", "SYS_NICE"] {
             run.extend(["--cap-add", capability]);
         }
         run.extend(["--security-opt", "seccomp=unconfined", "amazonlinux:2023", "sleep", "3600"]);
-        let (started, told) = docker(&run).await;
-        assert!(started, "{told}");
+        docker_ok(&run).await;
         for (name, script) in
             [("packages", include_str!("../src/roll/packages.sh")), ("trial", include_str!("../src/roll/trial.sh"))]
         {
-            machine.write(&format!("/{name}.sh"), script).await;
+            put(&machine.name, &format!("/{name}.sh"), script).await;
         }
         machine
     }
 
-    async fn write(&self, path: &str, text: &str) {
-        let file = std::env::temp_dir().join(format!("{}-{}", self.0, std::process::id()));
-        std::fs::write(&file, text).unwrap();
-        let (copied, told) = docker(&["cp", "-q", file.to_str().unwrap(), &format!("{}:{path}", self.0)]).await;
-        std::fs::remove_file(&file).unwrap();
-        assert!(copied, "{told}");
-    }
-
     async fn try_shell(&self, script: &str) -> (bool, String) {
-        docker(&["exec", &self.0, "bash", "-c", script]).await
+        attempt(&["exec", &self.name, "bash", "-c", script]).await
     }
 
     async fn shell(&self, script: &str) -> String {
@@ -1141,7 +1114,8 @@ impl AmazonLinux {
         told.lines().next_back() == Some("done")
     }
 
-    /// Kill the installation as soon as rpm knows that many of the new packages.
+    /// Kill the installation as soon as rpm knows that many of the new packages. It is over within 50 ms of
+    /// the first one, so it has to stand still during each look.
     async fn cut_off_installation(&self, version: &str, registered: usize) {
         let script = format!(
             "{{ echo 'task=install version={version} verb=install unit=clickhouse-server'; cat /packages.sh; }} >/cut.sh
@@ -1149,7 +1123,9 @@ impl AmazonLinux {
              if [ {registered} = 0 ]; then
                until ls /usr/bin | grep -q '^clickhouse;'; do kill -0 $! || exit 1; done
              else
-               until [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -ge {registered} ]; do kill -0 $! || exit 1; done
+               while kill -STOP -- -$! || exit 1; [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -lt {registered} ]; do
+                 kill -CONT -- -$!; sleep 0.005
+               done
              fi
              kill -9 -- -$!"
         );
@@ -1206,6 +1182,10 @@ async fn dnf_goes_on_after_a_cut_and_the_trial_leaves_the_server_alone() {
     assert!(machine.is("is-held", old).await);
     machine.shell("dnf -y -q upgrade 'clickhouse*'").await;
     assert!(machine.is("is-installed", old).await, "an update went past the lock");
+    let mute = r#"mkdir /mute && printf '#!/bin/sh\n[ "$1" = -qa ] || exec /usr/bin/rpm "$@"\n' >/mute/rpm && chmod +x /mute/rpm"#;
+    machine.shell(mute).await;
+    let (done, told) = machine.try_shell("PATH=/mute:$PATH bash /task.sh").await;
+    assert!(!done && told.contains("does not say"), "an empty list counts: {told}");
     assert!(!machine.is("is-held", new).await, "a lock on another version counts");
 
     let (_, versions) = machine.packages("list", "", "install").await;
@@ -1229,7 +1209,8 @@ async fn dnf_goes_on_after_a_cut_and_the_trial_leaves_the_server_alone() {
 
     for registered in 0..=3 {
         machine.cut_off_installation(new, registered).await;
-        assert!(!machine.is("is-installed", new).await, "cut off with {registered} packages");
+        // With all three only the old ones have to go, which can be over before the kill.
+        assert!(registered == 3 || !machine.is("is-installed", new).await, "cut off with {registered} packages");
         machine.change("install", new, "install").await;
         assert!(machine.is("is-installed", new).await);
         let left = machine

@@ -9,8 +9,7 @@ use keephouse_core::config::{Access, ClusterConfig, Config, Provider};
 use keephouse_core::{ClusterName, Error, Result};
 use keephouse_docker::CLICKHOUSE_CLUSTER;
 
-use crate::backend::nodes::NewRoles;
-use crate::backend::{Change, Target};
+use crate::backend::{Change, NewRoles, Target};
 use crate::ops::one_role;
 
 const FILE: &str = "kh.toml";
@@ -386,50 +385,17 @@ mod tests {
 
     #[test]
     fn a_password_in_the_file_is_not_repeated() {
-        let places = [
-            "clusters = VALUE".into(),
-            "clusters.prod = VALUE".into(),
-            "[clusters]\npassword = VALUE\n[clusters.prod]\nprovider = \"aws\"\nclickhouse_cluster = \"main\"".into(),
-            "[[clusters.prod]]\npassword = VALUE".into(),
-            format!("password = VALUE\n{ONE}"),
-            format!("{ONE}pasword = VALUE"),
-            format!("{ONE}password = VALUE"),
-            format!("{ONE}password.env = VALUE"),
-            format!("{ONE}password = {{ env = VALUE }}"),
-            format!("{ONE}password = {{ pass = VALUE }}"),
-            format!("{ONE}password = {{ env = \"A\", ssm-parameter = VALUE }}"),
-            format!("{ONE}user = VALUE"),
-            format!("{ONE}region = VALUE"),
-            format!("{ONE}access = VALUE"),
-            ONE.replace("\"aws\"", "VALUE"),
-            ONE.replace("\"main\"", "VALUE"),
-        ];
-        let values = [
-            "\"hunter2\"",
-            "'hunter2'",
-            "\"hunter2, expected hunter2\"",
-            "[\"hunter2\"]",
-            "{ env = [\"hunter2\"] }",
-            "{ key = \"hunter2\" }",
-            "\"hunter2",
-            "\"\"\"hunter2",
-            "'hunter2' x",
-            "hunter2",
-            "82364823",
-            "82364823.5",
-            "0x4e8c9d7",
-            "82364823648236482364823648236482364823648236482364",
-            "1979-05-27",
-        ];
-        for place in &places {
-            for value in values {
-                let (_root, environment) = place_with(&place.replace("VALUE", value));
-                // Some of these are valid, such as a user called hunter2.
-                let Err(error) = environment.target(None, None) else { continue };
-                let text = error.to_string();
-                let leaks = ["hunter2", "82364823", "4e8c9d7", "1979"].into_iter().any(|secret| text.contains(secret));
-                assert!(!leaks, "{place} with {value}: {text}");
-            }
+        // Among them what is not even TOML, where the parser would show the line.
+        for text in [
+            "clusters.prod = \"hunter2\"".to_owned(),
+            format!("password = 'hunter2'\n{ONE}"),
+            format!("{ONE}pasword = hunter2"),
+            format!("{ONE}password = \"hunter2"),
+            format!("{ONE}password = {{ env = \"A\", ssm-parameter = [\"hunter2\"] }}"),
+            ONE.replace("\"aws\"", "'hunter2' x"),
+        ] {
+            let error = broken(&text);
+            assert!(!error.contains("hunter2"), "{text}: {error}");
         }
         assert!(broken(&format!("{ONE}password = \"x\"")).contains("write where to read the password"));
         assert!(broken("[clusters]\npassword = \"x\"").contains("`password` stands directly under [clusters]"));

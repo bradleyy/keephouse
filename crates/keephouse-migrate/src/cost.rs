@@ -7,8 +7,7 @@
 //!
 //! Rows, sizes and free space are what the servers say now. `bytes` and `needs_free` are estimates: they
 //! take the size that the data has today, and a new type may need more or less. ClickHouse also leaves
-//! out parts without a row to change, or that have the index already, and then writes less. `seconds`
-//! is an estimate from the speed of recent merges, so it is `None` on a server that merged little.
+//! out parts without a row to change, or that have the index already, and then writes less.
 
 mod convert;
 mod live;
@@ -19,9 +18,7 @@ use std::time::Duration;
 use keephouse_core::sql::{Query, Rows, ident, literal};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Refusal};
-use keephouse_sql::{
-    AlterCommand, AlterKind, Column, ColumnDefault, DefaultKind, Description, Kind, Name as Word, split,
-};
+use keephouse_sql::{AlterCommand, AlterKind, Column, ColumnDefault, DefaultKind, Description, Kind, split};
 
 pub(crate) use convert::Conversion;
 pub(crate) use live::Table;
@@ -54,11 +51,6 @@ pub(crate) struct Estimate {
     pub refusals: Vec<Refusal>,
     /// Some values become others for good, or nobody could look at all of them.
     pub loses_values: bool,
-}
-
-/// `None` when it cannot be known. Changes nothing.
-pub(crate) async fn estimate(cluster: &Cluster, step: &Step) -> Option<Cost> {
-    examine(cluster, step, false, |_| false).await.map(|estimate| estimate.cost)
 }
 
 /// `None` when the step works on no table with parts, or a host does not answer. With `search`, this
@@ -107,7 +99,7 @@ pub(crate) async fn examine(
         Work::Partition => partition(cluster, name, step).await,
         _ => work.bytes(&table),
     };
-    room(name, &table, &work, bytes, live::speed(cluster).await, &mut estimate);
+    room(name, &table, &work, bytes, &mut estimate);
     if rebuilds {
         let other = recomputed(cluster, name, step, &table).await;
         if !other.is_empty() {
@@ -234,7 +226,7 @@ fn work(action: &Action, step: &Step, table: &Table) -> Work {
 
 fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
     use AlterKind as A;
-    let named = &command.name.as_ref().and_then(word).unwrap_or_default();
+    let named = command.name.as_deref().unwrap_or_default();
     let read_by = |expression: Option<&String>| match expression {
         Some(text) => {
             let scan = Scan::new(text);
@@ -260,7 +252,6 @@ fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
         A::MaterializeProjection => read_by(table.projections.get(named)),
         A::Update => {
             let Some(set) = &command.updates else { return Work::Everything };
-            let set: Vec<String> = set.iter().filter_map(word).collect();
             // What is computed from these columns is written again with them.
             let more = table.indexes.values().chain(table.projections.values()).filter(|expression| {
                 let expression = Scan::new(expression);
@@ -269,7 +260,7 @@ fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
             more.map(|expression| read_by(Some(expression))).fold(Work::Columns(set.clone()), Work::with)
         }
         // To another table of the same server it only gets other names.
-        A::MovePartition if command.table.is_some() => Work::Nothing,
+        A::MovePartition if command.has_other_table => Work::Nothing,
         A::MovePartition if scan.has("TO SHARD") => Work::Unknown,
         A::MovePartition => Work::Partition,
         A::FetchPartition => Work::Unknown,
@@ -292,13 +283,6 @@ fn of_command(command: &AlterCommand, scan: &Scan<'_>, table: &Table) -> Work {
     }
 }
 
-fn word(name: &Word) -> Option<String> {
-    match name {
-        Word::Plain(name) => Some(name.clone()),
-        Word::Parameter(_) => None,
-    }
-}
-
 /// The columns that an ALTER modifies or a CREATE TABLE lists. `None` when keephouse cannot make them out.
 fn stated(step: &Step) -> Option<Vec<Column>> {
     let found = described(step)?;
@@ -316,8 +300,7 @@ fn stated_type(column: &Column) -> Option<String> {
 
 /// The column as the table has it now.
 fn live<'a>(table: &'a Table, stated: &Column) -> Option<&'a live::Column> {
-    let name = word(&stated.name)?;
-    table.columns.iter().find(|column| column.name == name)
+    table.columns.iter().find(|column| column.name == stated.name)
 }
 
 /// The columns that get another type.
@@ -586,14 +569,13 @@ async fn partition(cluster: &Cluster, name: &Name, step: &Step) -> Option<u64> {
     sights.iter().flatten().flat_map(|sight| sight.of("moved")).filter_map(|(_, bytes)| bytes.parse().ok()).max()
 }
 
-/// How much is written, the room for it and what it waits for. `speed` is in bytes per second.
-fn room(name: &Name, table: &Table, work: &Work, bytes: Option<u64>, speed: Option<u64>, estimate: &mut Estimate) {
+/// How much is written, the room for it and what it waits for.
+fn room(name: &Name, table: &Table, work: &Work, bytes: Option<u64>, estimate: &mut Estimate) {
     let cost = &mut estimate.cost;
     cost.bytes = bytes;
     cost.free = table.free;
     if *work == Work::Nothing || table.parts == 0 {
         cost.needs_free = Some(0);
-        cost.seconds = Some(0);
         return;
     }
     if matches!(work, Work::Partition | Work::Unknown) {
@@ -611,7 +593,6 @@ fn room(name: &Name, table: &Table, work: &Work, bytes: Option<u64>, speed: Opti
     let reserved = table.largest_part + table.largest_part / 10;
     let needs = bytes.unwrap_or(0).max(reserved);
     cost.needs_free = Some(needs);
-    cost.seconds = bytes.zip(speed).map(|(bytes, speed)| bytes / speed.max(1));
     if let Some(free) = table.free {
         if free < reserved {
             let reason = format!(

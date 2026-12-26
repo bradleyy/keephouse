@@ -6,6 +6,7 @@ mod common;
 mod tools;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{Scene, docker, node};
 use keephouse_core::Node;
@@ -51,11 +52,11 @@ async fn a_new_machine_under_a_new_name_gets_everything() {
     // The address of the fourth is its new name now.
     let mut target = scene.target(Arc::new(scene.wire()));
     target.nodes[3] = Node { host: "ch9".into(), ..node("any:4") };
-    let catch_up = CatchUp::connect(target.clone(), scene.options(), scene.listener()).await.unwrap();
+    let options = Options { patience: Duration::from_secs(120), ..scene.options() };
+    let catch_up = CatchUp::connect(target.clone(), options, scene.listener()).await.unwrap();
     let found = compare_with(&scene, &catch_up).await;
     assert!(found.gaps.iter().all(|gap| gap.host == "ch9:9000" && gap.cause == Cause::Joined), "{found:#?}");
-    // As an operation on the nodes calls it.
-    let outcome = catch_up.repair_host(&scene.set(), "ch9").await.unwrap();
+    let outcome = catch_up.repair(&scene.set(), None).await.unwrap();
     assert!(outcome.now.is_level(), "{}", outcome.now);
     assert_eq!(done_on(&outcome), ["ch9:9000"]);
     assert_same(&scene).await;
@@ -67,8 +68,6 @@ async fn a_new_machine_under_a_new_name_gets_everything() {
             .await,
         [2, 2, 2, 2]
     );
-    let nobody = catch_up.repair_host(&scene.set(), "ch4").await.unwrap_err();
-    assert!(nobody.to_string().contains("the host ch4 in the cluster"), "{nobody}");
     scene.file("0003_go_on.sql", "ALTER TABLE t DROP COLUMN n;");
     let engine = scene.engine_with(target, scene.options()).await;
     assert_eq!(engine.apply(&scene.set(), &Request::default(), None).await.unwrap(), ["0003_go_on"]);

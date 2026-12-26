@@ -8,6 +8,7 @@ use futures_util::future::try_join_all;
 use keephouse_bootstrap::{RENAMED_JOIN, Version};
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::Query;
+use keephouse_core::text::few;
 use keephouse_core::{Refusal, Result};
 use serde::Deserialize;
 
@@ -173,12 +174,9 @@ pub(super) async fn blockers(cx: &OpCx, surveys: &[Survey], old: (u32, u32), new
         let query = Query::new(blocker.sql);
         let answers = try_join_all(running.iter().map(|survey| cx.sql.query(&survey.node, &query))).await?;
         for (survey, rows) in running.iter().zip(answers) {
-            let mut found: Vec<_> = rows.decode::<Found>()?.into_iter().map(|found| found.blocker).collect();
+            let found: Vec<_> = rows.decode::<Found>()?.into_iter().map(|found| found.blocker).collect();
             if !found.is_empty() {
-                let more = found.len().saturating_sub(5);
-                found.truncate(5);
-                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                let reason = format!("{} has {} ({}{more})", survey.node.name, blocker.what, found.join(", "));
+                let reason = format!("{} has {} ({})", survey.node.name, blocker.what, few(&found));
                 refusals.push(Refusal::new("changelog-blocker", reason).with_fix(blocker.fix));
             }
         }

@@ -1,28 +1,26 @@
 //! The commands of an `ALTER TABLE` or `ALTER DATABASE`.
 
-use crate::column::{self, Column, TtlRule};
+use crate::column::{self, Column};
 use crate::cursor::Cursor;
-use crate::name::{Name, ObjectName};
-use crate::reads::{Scope, Until, Walker, is_query};
 
 /// Only the parts that belong to its kind are set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterCommand {
     pub kind: AlterKind,
     /// The column, index, projection or constraint. The parts of a nested column are joined by dots.
-    pub name: Option<Name>,
+    pub name: Option<String>,
     /// Only for [`AlterKind::RenameColumn`].
-    pub new_name: Option<Name>,
+    pub new_name: Option<String>,
     pub if_exists: bool,
     pub if_not_exists: bool,
     /// What ADD COLUMN and MODIFY COLUMN state. `None` for these two if keephouse cannot make it out.
     pub column: Option<Column>,
-    /// The rules of MODIFY TTL. `None` for it if keephouse cannot make them out.
-    pub ttl: Option<Vec<TtlRule>>,
+    /// MODIFY TTL with a rule that deletes rows, or with one that keephouse cannot make out.
+    pub ttl_deletes: bool,
     /// The columns that UPDATE sets. `None` for it if keephouse cannot make them out.
-    pub updates: Option<Vec<Name>>,
-    /// The other table: `u` in `REPLACE PARTITION 1 FROM u` and in `MOVE PARTITION 1 TO TABLE u`.
-    pub table: Option<ObjectName>,
+    pub updates: Option<Vec<String>>,
+    /// It names another table, as `REPLACE PARTITION 1 FROM u` and `MOVE PARTITION 1 TO TABLE u` do.
+    pub has_other_table: bool,
 }
 
 impl AlterCommand {
@@ -34,9 +32,9 @@ impl AlterCommand {
             if_exists: false,
             if_not_exists: false,
             column: None,
-            ttl: None,
+            ttl_deletes: false,
             updates: None,
-            table: None,
+            has_other_table: false,
         }
     }
 }
@@ -180,18 +178,18 @@ fn phrase(cursor: &mut Cursor<'_>) -> Option<(AlterKind, bool)> {
 }
 
 /// Reads the whole list. `None` if any part of it is not understood.
-pub(crate) fn commands(cursor: &mut Cursor<'_>, reads: &mut Walker) -> Option<Vec<AlterCommand>> {
+pub(crate) fn commands(cursor: &mut Cursor<'_>) -> Option<Vec<AlterCommand>> {
     let mut commands = Vec::new();
     loop {
         if cursor.at_sign("(") {
             let mut inside = cursor.group();
-            commands.push(command(&mut inside, reads)?);
+            commands.push(command(&mut inside)?);
             if inside.peek().is_some() {
                 return None;
             }
             cursor.skip();
         } else {
-            commands.push(command(cursor, reads)?);
+            commands.push(command(cursor)?);
         }
         if !cursor.sign(",") {
             return cursor.at_end_clauses().then_some(commands);
@@ -199,17 +197,17 @@ pub(crate) fn commands(cursor: &mut Cursor<'_>, reads: &mut Walker) -> Option<Ve
     }
 }
 
-fn command(cursor: &mut Cursor<'_>, reads: &mut Walker) -> Option<AlterCommand> {
+fn command(cursor: &mut Cursor<'_>) -> Option<AlterCommand> {
     let (kind, named) = phrase(cursor)?;
     let mut found = AlterCommand::new(kind);
     found.if_exists = cursor.keywords("IF EXISTS");
     found.if_not_exists = cursor.keywords("IF NOT EXISTS");
     let start = *cursor;
     if named {
-        found.name = Some(cursor.column_name()?);
+        found.name = Some(cursor.dotted_name()?);
     }
     if kind == A::RenameColumn && cursor.keywords("TO") {
-        found.new_name = Some(cursor.column_name()?);
+        found.new_name = Some(cursor.dotted_name()?);
     }
     let body = *cursor;
 
@@ -248,15 +246,11 @@ fn command(cursor: &mut Cursor<'_>, reads: &mut Walker) -> Option<AlterCommand> 
         let takes_table = (matches!(kind, A::AttachPartition | A::ReplacePartition) && cursor.keywords("FROM"))
             || (kind == A::MovePartition && cursor.keywords("TO TABLE"));
         if takes_table && cursor.string().is_none() {
-            let name = *cursor;
-            let table = cursor.object_name()?;
-            if kind != A::MovePartition {
-                reads.table(table.clone(), cursor.since(&name), &Scope::default(), true);
-            }
+            cursor.object_name()?;
             if kind == A::AttachPartition {
                 found.kind = A::AttachPartitionFrom;
             }
-            found.table = Some(table);
+            found.has_other_table = true;
         } else {
             cursor.skip();
         }
@@ -268,17 +262,9 @@ fn command(cursor: &mut Cursor<'_>, reads: &mut Walker) -> Option<AlterCommand> 
             let mut definition = start.up_to(cursor);
             found.column = column::column(&mut definition).filter(|_| definition.peek().is_none());
         }
-        A::ModifyTtl => {
-            let mut rules = body;
-            found.ttl = column::ttl(&mut rules).filter(|_| rules.peek().is_none());
-        }
-        A::Update => found.updates = column::assignments(&mut { body }),
+        A::ModifyTtl => found.ttl_deletes = column::ttl_deletes(body),
+        A::Update => found.updates = column::assignments(&mut body),
         _ => {}
-    }
-    if kind == A::ModifyQuery && is_query(&body) {
-        reads.query(body, &Scope::default());
-    } else {
-        reads.expressions(&mut body, &Scope::default(), Until::End);
     }
     Some(found)
 }

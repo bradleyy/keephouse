@@ -1,19 +1,16 @@
 //! What every implementation of the provider traits must do.
 //!
 //! Each function checks one promise and panics when it is broken. [`cloud::all`], [`exec::all`],
-//! [`sql::all`], [`keeper::all`] and [`keeper::membership`] run the whole suites. The simulator passes
-//! them in `tests/contract.rs`; real ClickHouse and Keeper containers in `tests/docker.rs` and
-//! `tests/keeper.rs`. They change only what they create themselves.
+//! [`sql::all`], [`keeper::all`] and [`keeper::membership`] run the whole suites. They change only what they
+//! create themselves.
 //!
 //! Some promises are about a situation that only the provider's own tests can arrange. The suites leave these out:
 //! [`cloud::a_half_registered_node_is_neither_in_nor_out`], [`cloud::a_node_whose_clients_stay_is_draining`] and
 //! [`keeper::a_member_without_a_leader_waits`]. A cluster without a load balancer has
 //! [`cloud::all_without_a_load_balancer`].
 //!
-//! [`Cloud`](keephouse_core::cloud::Cloud) can tell whether a node takes client traffic, but not whether
-//! clients really reach it, or what became of the user data. Nor can a suite see the logs of a provider, its process
-//! list or the command history that it keeps, where a secret could be left. An implementation needs tests of its own
-//! for all of these.
+//! A suite cannot see whether clients really reach a node, what became of the user data, or whether a secret was left
+//! in a log, a process list or a command history. An implementation needs tests of its own for these.
 
 #![allow(clippy::missing_panics_doc)]
 

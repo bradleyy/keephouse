@@ -1,7 +1,6 @@
 //! Commands through SSM.
 
 use std::io::Write as _;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,6 +8,8 @@ use aws_smithy_http_client::test_util::{NeverClient, StaticReplayClient};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use keephouse_core::exec::{NodeExec as _, Output, Script};
 use keephouse_core::{Error, Result};
+use keephouse_testkit::docker::Cleanup;
+use keephouse_testkit::docker::blocking::{docker, docker_ok};
 
 use crate::Aws;
 use crate::fake::{Fake, Shell, unwrap};
@@ -35,6 +36,7 @@ pub async fn on_every_image(test: impl AsyncFn(&str)) {
 pub struct Container {
     pub name: String,
     image: String,
+    _cleanup: Cleanup,
 }
 
 impl Container {
@@ -46,12 +48,15 @@ impl Container {
         let name = format!("kh-test-aws-{}", uuid::Uuid::new_v4().simple());
         let image = format!("clickhouse/clickhouse-server:{image}");
         let run = ["run", "-d", "--rm", "--name", &name, "--memory=1500m", "--cpus=2", "--entrypoint", "sleep"];
-        docker(&[&run, options, &[&image, "600"]].concat());
-        Self { name, image }
+        let _cleanup = Cleanup::of(&name);
+        docker_ok(&[&run, options, &[&image, "600"]].concat());
+        Self { name, image, _cleanup }
     }
 
     fn sh(&self, script: &str) -> String {
-        docker(&["exec", "-u", "0", &self.name, "bash", "-c", script])
+        let done = docker(&["exec", "-u", "0", &self.name, "bash", "-c", script], "");
+        assert!(done.success(), "{script}: {done:?}");
+        done.stdout
     }
 }
 
@@ -60,14 +65,7 @@ impl Drop for Container {
         if std::thread::panicking() {
             let _ = writeln!(std::io::stderr(), "this happened with {}", self.image);
         }
-        let _ = Command::new("docker").args(["rm", "-f", "-v", &self.name]).output();
     }
-}
-
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker").args(args).output().expect("the docker command");
-    assert!(output.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).expect("text")
 }
 
 async fn run(fake: &Fake, script: &Script) -> Result<Output> {

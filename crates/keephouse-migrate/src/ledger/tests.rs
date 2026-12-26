@@ -15,10 +15,11 @@ fn rows(columns: &[&str], rows: Vec<Vec<Value>>) -> Rows {
     Rows { columns: columns.iter().map(ToString::to_string).collect(), rows }
 }
 
-/// One server that keeps the ledger as ClickHouse does: a second insert with the same token is dropped.
-struct Server {
+/// One server that keeps the ledger as ClickHouse does: a second insert with the same token is dropped. It refuses to make
+/// the table `refused`, and no other statement reaches it. Only its database `shop` has a table.
+pub(crate) struct Server {
     /// With the time, in milliseconds since 1970.
-    rows: std::sync::Mutex<Vec<(i64, Value)>>,
+    pub rows: std::sync::Mutex<Vec<(i64, Value)>>,
     start: Instant,
     /// What becomes of the next beats: `true` stores the row and never answers.
     hangs: std::sync::Mutex<VecDeque<bool>>,
@@ -57,6 +58,9 @@ impl Sql for Server {
         let entry = |row: &Value, value: String| vec![json!("entry"), row["run"].clone(), json!(value)];
         if sql.contains("'table', engine") {
             out.push(vec![json!("table"), json!("MergeTree"), json!("")]);
+        } else if sql.contains("'tables'") {
+            let is_there = u8::from(query.params["database"] == "shop");
+            out.push(vec![json!("tables"), json!(""), json!(is_there.to_string())]);
         } else if sql.contains("'last'") {
             for (at, row) in all.iter().filter(|(_, row)| row["event"] != "beat") {
                 out.push(entry(row, json!([row["seq"], row["epoch"], at, row["detail"]]).to_string()));
@@ -64,8 +68,8 @@ impl Sql for Server {
             let seq = all.iter().map(|(_, row)| row["seq"].as_u64().unwrap()).max().unwrap_or(0);
             let at = all.iter().map(|(at, _)| *at).max().unwrap_or(0);
             out.push(vec![json!("last"), json!(""), json!(json!([seq, self.now() - at]).to_string())]);
-        } else {
-            let seq: u64 = query.params["seq"].parse().unwrap();
+        } else if let Some(seq) = query.params.get("seq") {
+            let seq: u64 = seq.parse().unwrap();
             for (at, row) in all.iter().filter(|(_, row)| row["seq"] == seq) {
                 out.push(entry(row, json!([at, row["detail"]]).to_string()));
             }
@@ -73,9 +77,18 @@ impl Sql for Server {
         Ok(rows(&["kind", "name", "value"], out))
     }
 
-    async fn execute(&self, _: &Node, query: &Query) -> Result<()> {
+    async fn execute(&self, node: &Node, query: &Query) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let row: Value = serde_json::from_str(query.sql.split_once("FORMAT JSONEachRow ").unwrap().1).unwrap();
+        let Some((_, row)) = query.sql.split_once("FORMAT JSONEachRow ") else {
+            let (node, message) = (node.name.clone(), "no".to_owned());
+            let refuses = query.sql.contains("refused");
+            return Err(if refuses {
+                Error::Sql { node, code: Some(1), message }
+            } else {
+                Error::NotSent { node, message }
+            });
+        };
+        let row: Value = serde_json::from_str(row).unwrap();
         let is_beat = row["event"] == "beat";
         let stopped = if is_beat { self.stops.lock().unwrap().take() } else { None };
         if let Some(time) = stopped {
@@ -94,81 +107,12 @@ impl Sql for Server {
     }
 }
 
-async fn server() -> (Arc<Server>, Arc<Cluster>) {
+pub(crate) async fn server() -> (Arc<Server>, Arc<Cluster>) {
     let (rows, hangs, stops, nodes) = Default::default();
     let server = Arc::new(Server { rows, start: Instant::now(), hangs, stops, nodes });
     let nodes = vec![SimCluster::shape(1, 1).build().node("s1r1")];
     let cluster = Cluster::connect(Target { sql: server.clone(), nodes, cluster: None }, &[]).await.unwrap();
     (server, Arc::new(cluster))
-}
-
-/// Two servers that work on several ON CLUSTER statements at a time. The second one takes this long for each.
-struct Pair {
-    slow: Duration,
-    /// When the database and the table were asked for, and whether the second server lost the table.
-    database: std::sync::Mutex<Option<Instant>>,
-    table: std::sync::Mutex<Option<(Instant, bool)>>,
-}
-
-#[async_trait]
-impl Sql for Pair {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        let (sql, is_second) = (&query.sql, node.name == "s1r2");
-        let (name, replica) = if is_second { ("b", 2) } else { ("a", 1) };
-        let is_done = |since: Instant| !is_second || since.elapsed() >= self.slow;
-        if sql.starts_with("SELECT hostName() AS host") {
-            let columns = ["host", "port", "database", "engine"];
-            return Ok(rows(&columns, vec![vec![json!(name), json!(9000), json!("shop"), json!("Atomic")]]));
-        }
-        if sql.contains("system.zookeeper") {
-            return Ok(rows(&["count()"], vec![vec![json!(1)]]));
-        }
-        if sql.starts_with("SELECT host_name") {
-            let host = |name: &str, replica: u32| vec![json!(name), json!(9000), json!(1), json!(replica)];
-            return Ok(rows(&["host_name", "port", "shard_num", "replica_num"], vec![host("a", 1), host("b", 2)]));
-        }
-        if sql.starts_with("SELECT shard_num") {
-            return Ok(rows(&["shard_num", "replica_num"], vec![vec![json!(1), json!(replica)]]));
-        }
-        assert!(sql.starts_with("SELECT 'here'"), "{sql}");
-        let mut out = vec![vec![json!("here"), json!(name), json!("26.12.1.1")]];
-        let (database, table) = (*self.database.lock().unwrap(), *self.table.lock().unwrap());
-        if sql.contains("'self'") {
-            out.push(vec![json!("self"), json!(""), json!(format!("1/{replica}"))]);
-        }
-        if sql.contains("'database'") && database.is_some_and(is_done) {
-            out.push(vec![json!("database"), json!("keephouse"), json!("")]);
-        }
-        if sql.contains("'table'") && table.is_some_and(|(since, lost)| is_done(since) && !(lost && is_second)) {
-            out.push(vec![json!("table"), json!("ReplicatedMergeTree"), json!("")]);
-            out.push(vec![json!("path"), json!("/keephouse/main/migrations"), json!("")]);
-        }
-        Ok(rows(&["kind", "name", "value"], out))
-    }
-
-    async fn execute(&self, _: &Node, query: &Query) -> Result<()> {
-        let database = *self.database.lock().unwrap();
-        if query.sql.starts_with("CREATE DATABASE") {
-            self.database.lock().unwrap().get_or_insert_with(Instant::now);
-        } else {
-            assert!(query.sql.starts_with("CREATE TABLE"), "{}", query.sql);
-            let lost = database.is_none_or(|since| since.elapsed() < self.slow);
-            *self.table.lock().unwrap() = Some((Instant::now(), lost));
-        }
-        Ok(())
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_table_does_not_overtake_its_database() {
-    let sql = Arc::new(Pair { slow: Duration::from_secs(3), database: None.into(), table: None.into() });
-    let sim = SimCluster::shape(1, 2).build();
-    let nodes = ["s1r1", "s1r2"].map(|name| sim.node(name)).to_vec();
-    let target = Target { sql: sql.clone(), nodes, cluster: Some("main".into()) };
-    let cluster = Arc::new(Cluster::connect(target, &[]).await.unwrap());
-    let start = Instant::now();
-    Ledger::new(cluster).create().await.unwrap();
-    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
 }
 
 async fn session(cluster: &Arc<Cluster>, place: &str) -> Session {

@@ -5,7 +5,7 @@ use std::process::Command;
 
 use keephouse_bootstrap::{Disk, NodeSpec, Progress, ServerSpec};
 
-use crate::common::docker::{Container, docker, server_image, wait};
+use crate::common::docker::{Container, docker_ok, server_image, wait};
 use crate::machine::{BOOT, KEEPER_SERVES, Lab};
 use crate::node;
 
@@ -106,7 +106,7 @@ pub fn disk_moves_in(distro: &str, version: &str) {
     old.sh("clickhouse-client -q 'INSERT INTO default.t SELECT number FROM numbers(100000)'");
     let old_id = old.sh("stat -c %u /var/lib/clickhouse/metadata");
     assert_ne!(old_id, "9000");
-    docker(["stop", "-t", "60", &old.name]);
+    docker_ok(&["stop", "-t", "60", &old.name]);
     let data = tempfile::NamedTempFile::new().unwrap();
     let mut copy = Command::new("docker");
     copy.args(["cp", &format!("{}:/var/lib/clickhouse/.", old.name), "-"]).stdout(data.reopen().unwrap());

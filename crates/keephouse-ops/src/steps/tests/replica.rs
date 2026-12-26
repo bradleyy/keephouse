@@ -275,20 +275,25 @@ fn list(sim: &SimCluster, node: &str) -> String {
     sim.with(|state| String::from_utf8(state.machine(node).files[LISTS].contents.clone()).unwrap())
 }
 
+fn leaves(sim: &SimCluster, node: &str) {
+    sim.with(|state| state.machine_mut(node).tags.insert(tags::OP_PHASE.into(), "retiring".into()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn lists_change_everywhere_but_where_somebody_else_keeps_them() {
     let sim = cluster();
-    let update = || UpdateClusterLists::new().without(&sim.node("s2r2").id);
     assert_eq!(state(&sim, &UpdateClusterLists::new()).await, StepState::Done);
-    run(&sim, vec![Box::new(update())]).await.unwrap();
+    leaves(&sim, "s2r2");
+    run(&sim, vec![Box::new(UpdateClusterLists::new())]).await.unwrap();
     for node in ["s1r1", "s1r2", "s2r1"] {
         assert!(!list(&sim, node).contains("s2r2"), "{node}");
     }
     assert!(list(&sim, "s2r2").contains("s2r2"), "a changed file would open the ports of a node that leaves");
 
     let sim = cluster();
+    leaves(&sim, "s2r2");
     sim.with(|state| state.machine_mut("s2r1").files.remove(LISTS));
-    assert_eq!(blocked(&sim, &UpdateClusterLists::new().without(&sim.node("s2r2").id)).await, ["unmanaged-lists"]);
+    assert_eq!(blocked(&sim, &UpdateClusterLists::new()).await, ["unmanaged-lists"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -335,10 +340,14 @@ async fn a_machine_that_took_the_place_of_another_stays_in_the_lists() {
 
 #[tokio::test(start_paused = true)]
 async fn the_shard_numbers_stay() {
-    let sim = teach(SimCluster::shape(3, 1).table("app.events", 2));
-    let without = |name: &str| UpdateClusterLists::new().without(&sim.node(name).id);
-    assert_eq!(blocked(&sim, &without("s2r1")).await, ["shard-numbers"], "shard 3 would become number 2");
-    assert_eq!(state(&sim, &without("s3r1")).await, StepState::Ready);
+    let without = |name| {
+        let sim = teach(SimCluster::shape(3, 1).table("app.events", 2));
+        leaves(&sim, name);
+        sim
+    };
+    let lists = UpdateClusterLists::new();
+    assert_eq!(blocked(&without("s2r1"), &lists).await, ["shard-numbers"], "shard 3 would become number 2");
+    assert_eq!(state(&without("s3r1"), &lists).await, StepState::Ready);
 }
 
 #[tokio::test(start_paused = true)]
@@ -356,7 +365,6 @@ async fn a_list_that_a_server_does_not_load_is_not_done() {
                 ("shard_num", json!(shard)),
                 ("replica_num", json!(replica)),
                 ("host_name", json!(host)),
-                ("host_address", json!("")),
                 ("port", json!(9000)),
                 ("is_local", json!(own)),
                 ("internal_replication", json!(true)),
@@ -365,7 +373,8 @@ async fn a_list_that_a_server_does_not_load_is_not_done() {
         };
         Ok(crate::testing::rows([(1, 1), (1, 2), (2, 1), (2, 2)].map(row).to_vec()))
     });
-    let result = run(&sim, vec![Box::new(UpdateClusterLists::new().without(&sim.node("s2r2").id))]).await;
+    leaves(&sim, "s2r2");
+    let result = run(&sim, vec![Box::new(UpdateClusterLists::new())]).await;
     assert!(matches!(&result, Err(Error::Timeout { .. })), "{result:?}");
 }
 
@@ -534,7 +543,7 @@ async fn a_machine_that_hangs_is_for_the_operator_to_switch_off() {
 async fn looking_at_a_server_that_hangs_does_not_take_longer_than_the_answers_are_good() {
     let sim = cluster_with_keepers();
     let node = sim.node("s1r1");
-    sim.inject(On::next(Kind::Query).matching("s1r1").always(), Fault::Hangs);
+    sim.inject(On::next(Kind::Query).matching("s1r1 query").always(), Fault::Hangs);
     assert_eq!(state(&sim, &CheckRemovable::new(target(&sim), &op(), given_up())).await, StepState::Done);
     let careful = CheckRemovable::new(target(&sim), &op(), RemovalPolicy::default());
     assert_eq!(blocked(&sim, &careful).await, ["unknown-parts"]);

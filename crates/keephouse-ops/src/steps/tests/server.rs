@@ -1,8 +1,10 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use keephouse_core::exec::Output;
 use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::plan::{Step, StepState};
+use keephouse_core::sql::Rows;
 use keephouse_core::{Error, Result};
 use keephouse_testkit::{Fault, Kind, On, SimCluster};
 
@@ -322,6 +324,26 @@ async fn the_last_parts_go_to_a_peer_before_the_stop() {
     sim.journal().assert_order(&["s1r2 execute SYSTEM SYNC REPLICA `app`.`events` LIGHTWEIGHT FROM 's1r1'"]);
     let parts = |node| sim.with(|state| state.machine(node).table("app.events").unwrap().parts.len());
     assert_eq!((parts("s1r1"), parts("s1r2")), (6, 6));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_loses_its_keeper_for_a_moment_fetches_all_the_same() {
+    let sim = cluster();
+    sim.with(|state| {
+        state.lag("s1r2", Duration::from_secs(30), Some(Duration::from_secs(40)));
+        state.insert("s1r1", "app.events", 10);
+    });
+    let asked = AtomicU32::new(0);
+    sim.on_sql("SYSTEM SYNC REPLICA ... LIGHTWEIGHT FROM ...", move |ask, _| {
+        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(ask.sql_error(236, "Shutdown is called for table"));
+        }
+        ask.takes = Duration::from_secs(60);
+        Ok(Rows::default())
+    });
+    let hand_over = HandOver::before_removal(target(&sim), &op(), RemovalPolicy::default());
+    run(&sim, vec![Box::new(hand_over)]).await.unwrap();
+    assert_eq!(sim.journal().count("s1r2 execute SYSTEM SYNC REPLICA"), 2);
 }
 
 #[tokio::test(start_paused = true)]

@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use common::{DockerExec, IMAGES, PASSWORD, Server, docker, login, ops, soon};
+use common::{History, IMAGES, PASSWORD, Server, login, ops, soon};
 use keephouse_core::Error;
 use keephouse_core::sql::{Query, Sql};
 use keephouse_server::{Credentials, DirectSql, ExecSql, system};
+use keephouse_testkit::docker::{DockerExec, docker};
 
 struct Lab {
     server: Server,
@@ -65,9 +66,10 @@ async fn node_basics(lab: &Lab) {
     assert_eq!(main.len(), 1);
     assert_eq!((main[0].shard_num, main[0].replica_num, main[0].port), (1, 1, 9000));
     assert!(main[0].host_name == "localhost" && main[0].is_local && main[0].internal_replication);
-    assert!(main[0].host_address.parse::<IpAddr>().unwrap().is_loopback() && !main[0].of_database, "{main:?}");
-    let nowhere = clusters.iter().find(|c| c.cluster == "nowhere").unwrap();
-    assert_eq!((nowhere.host_name.as_str(), nowhere.host_address.as_str()), ("nowhere.invalid", ""));
+    assert!(!main[0].of_database, "{main:?}");
+    assert!(system::address_of(sql, node, "localhost").await.unwrap().parse::<IpAddr>().unwrap().is_loopback());
+    assert!(clusters.iter().any(|c| c.cluster == "nowhere" && c.host_name == "nowhere.invalid"));
+    assert_eq!(system::address_of(sql, node, "nowhere.invalid").await.unwrap(), "");
     // ClickHouse makes a cluster for such a database.
     lab.run(&["CREATE DATABASE shared ENGINE = Replicated('/db/shared', '{shard}', '{replica}')"]).await;
     let clusters = system::clusters(sql, node).await.unwrap();
@@ -159,11 +161,6 @@ async fn tables_and_parts(lab: &Lab) {
     let sent = system::tables(sql, node).await.unwrap();
     assert!(!sent.iter().any(|t| t.name == "distributed" && t.may_hold_unreplicated_rows()), "{sent:?}");
     lab.run(&["ALTER TABLE eng.merge_tree DROP PARTITION 7"]).await;
-
-    let parts = system::parts(sql, node).await.unwrap();
-    let parts = parts.iter().find(|p| p.table == "merge_tree").unwrap();
-    assert_eq!((parts.partitions, parts.parts, parts.max_parts_in_partition, parts.rows), (2, 3, 2, 3));
-    assert!(parts.bytes_on_disk > 0);
 }
 
 async fn replication(lab: &Lab) {
@@ -342,20 +339,6 @@ async fn things_that_went_wrong(lab: &Lab) {
     assert_eq!((task.cluster.as_str(), task.host.as_str(), task.exception_code), ("main", "localhost", 493));
     assert!(task.statement.starts_with("CREATE USER ops") && !format!("{task:?}").contains("hunter2"), "{task:?}");
 
-    lab.fail("SELECT * FROM eng.nowhere").await;
-    let errors = system::errors(sql, node).await.unwrap();
-    let error = errors.iter().find(|e| e.name == "UNKNOWN_TABLE").unwrap();
-    assert!(error.code == 60 && error.count > 0 && error.last_secs_ago < 60 && !error.is_remote, "{error:?}");
-    // ClickHouse has the words of the failed statement there, whether it was a secret or not.
-    let said = Query::new("SELECT count() FROM system.errors WHERE last_error_message LIKE '%eng.nowhere%'");
-    assert_eq!(sql.query(node, &said).await.unwrap().rows, [[serde_json::json!(1)]]);
-    assert!(!format!("{errors:?}").contains("nowhere"), "{errors:?}");
-    let remote = "SELECT * FROM remote('localhost', view(SELECT throwIf(number = 0) FROM numbers(1)))";
-    let remote = Query::new(remote).setting("prefer_localhost_replica", 0);
-    assert!(sql.query(node, &remote).await.is_err());
-    let errors = system::errors(sql, node).await.unwrap();
-    assert!(errors.iter().any(|e| e.code == 395 && e.is_remote), "{errors:?}");
-
     // ClickHouse counts memory in steps of 4 MB.
     let slow = "SELECT sum(sleepEachRow(0.1)), length(groupArray(repeat('hunter2', 100000))) FROM numbers(50)
         SETTINGS max_block_size = 1";
@@ -392,7 +375,6 @@ async fn users_and_what_they_see(lab: &Lab) {
     let blind = lab.connect("blind");
     assert_eq!(system::tables(&blind, node).await.unwrap(), []);
     assert_eq!(system::replicas(&blind, node).await.unwrap(), []);
-    assert!(system::parts(&blind, node).await.unwrap().iter().all(|p| p.database == "system"));
     assert_eq!(system::tables(&lab.connect("partial"), node).await.unwrap(), []);
     assert!(!system::tables(&lab.connect("by_role"), node).await.unwrap().is_empty());
 
@@ -437,7 +419,6 @@ async fn users_and_what_they_see(lab: &Lab) {
         ("system.replicas", "database != 'eng'", "tenant", false),
         ("system.disks", "name = 'x'", "filtered", false),
         ("system.server_settings", "0", "tenant", false),
-        ("system.kafka_consumers", "0", "filtered", false),
         ("system.*", "database = 'acme'", "ALL EXCEPT ops", false),
         ("system.tables", "0", "by_role", true),
         ("system.tables", "0", "ALL EXCEPT filtered", true),
@@ -476,49 +457,21 @@ async fn users_and_what_they_see(lab: &Lab) {
     lab.run(&["CREATE TABLE eng.newer (a UInt8) ENGINE = Memory"]).await;
     assert_eq!(system::tables(&odd, node).await.unwrap().len(), before.len() + 1);
     lab.run(&["DROP TABLE eng.newer SYNC", "DROP USER odd"]).await;
-
-    let digests = system::access_digests(sql, node).await.unwrap();
-    let of = |kind, name: &str| digests.iter().filter(|d| d.kind == kind && d.name == name).count();
-    for (kind, name) in [
-        (system::AccessKind::User, "by_role"),
-        (system::AccessKind::UserGrants, "by_role"),
-        (system::AccessKind::Role, "reader"),
-        (system::AccessKind::RoleGrants, "reader"),
-    ] {
-        assert_eq!(of(kind, name), 1, "{kind:?} {name}: {digests:?}");
-    }
-    // The same user made again, as on another node, looks the same although its id is new.
-    lab.run(&["DROP USER by_role", "DROP ROLE reader", "CREATE ROLE reader", "GRANT SELECT ON *.* TO reader"]).await;
-    lab.run(&["CREATE USER by_role", "GRANT reader TO by_role"]).await;
-    assert_eq!(system::access_digests(sql, node).await.unwrap(), digests);
-    for (change, kind) in [
-        ("GRANT INSERT ON eng.* TO by_role", system::AccessKind::UserGrants),
-        ("ALTER USER by_role HOST LOCAL", system::AccessKind::User),
-        ("GRANT INSERT ON eng.* TO reader", system::AccessKind::RoleGrants),
-    ] {
-        let before = system::access_digests(sql, node).await.unwrap();
-        lab.run(&[change]).await;
-        let after = system::access_digests(sql, node).await.unwrap();
-        let changed: Vec<_> = after.iter().filter(|d| !before.contains(d)).map(|d| d.kind).collect();
-        assert_eq!(changed, [kind], "{change}");
-    }
 }
 
 /// The same answers must come through the node.
 async fn through_the_node(lab: &Lab) {
     let node = &lab.server.node;
-    let exec = ExecSql::new(Arc::new(DockerExec::default()), ops());
+    let exec = ExecSql::new(Arc::new(DockerExec), ops());
     assert_eq!(system::tables(&exec, node).await.unwrap(), system::tables(&lab.sql, node).await.unwrap());
     assert_eq!(system::clusters(&exec, node).await.unwrap(), system::clusters(&lab.sql, node).await.unwrap());
-    let digests = system::access_digests(&lab.sql, node).await.unwrap();
-    assert_eq!(system::access_digests(&exec, node).await.unwrap(), digests);
     assert_eq!(system::replicas(&exec, node).await.unwrap().len(), 2);
     assert!(system::sees_every_table(&exec, node).await.unwrap());
 }
 
 async fn the_node_shows_no_secret(server: &Server) {
     let node = &server.node;
-    let exec = Arc::new(DockerExec::default());
+    let exec = Arc::new(History::default());
     let sql = ExecSql::new(exec.clone(), ops());
     let slow = "SELECT sum(sleepEachRow(0.1)), {secret:String} FROM numbers(20) SETTINGS max_block_size = 1";
     let slow = Query::new(slow).param("secret", "in-the-parameter").setting("SQL_x", "in-the-setting");
@@ -564,7 +517,7 @@ async fn runs_with_different_users_do_not_disturb_each_other(server: &Server) {
     server.default_user().execute(node, &Query::new("CREATE USER guest IDENTIFIED BY 'other'")).await.unwrap();
     let guest = Credentials::new("guest", Some("other".into())).unwrap();
     let asks = async |credentials| {
-        let sql = ExecSql::new(Arc::new(DockerExec::default()), credentials);
+        let sql = ExecSql::new(Arc::new(DockerExec), credentials);
         for _ in 0..8 {
             sql.query(node, &Query::new("SELECT 1")).await.unwrap();
         }
@@ -576,7 +529,7 @@ async fn runs_with_different_users_do_not_disturb_each_other(server: &Server) {
 /// Whoever may read the provider's history of commands and outputs, or the node's process list, learns nothing.
 async fn a_secret_statement_stays_out_of_sight(server: &Server) {
     let node = &server.node;
-    let exec = Arc::new(DockerExec::default());
+    let exec = Arc::new(History::default());
     let through_node = ExecSql::new(exec.clone(), ops());
     let over_http = DirectSql::plain(server.http_port, ops()).unwrap();
     let words = ["kohlrabi", "swordfish", "xyzzy"];
@@ -652,7 +605,7 @@ async fn a_secret_statement_stays_out_of_sight(server: &Server) {
 /// clients are kept away.
 async fn the_nodes_own_account_is_used(server: &Server) {
     let node = &server.node;
-    let through_node = |credentials| ExecSql::new(Arc::new(DockerExec::default()), credentials);
+    let through_node = |credentials| ExecSql::new(Arc::new(DockerExec), credentials);
     let who = Query::new("SELECT currentUser()");
     let own = through_node(Credentials::new("default", None).unwrap());
     assert_eq!(own.query(node, &who).await.unwrap().rows, [["default"]]);
@@ -686,14 +639,14 @@ async fn the_nodes_own_account_is_used(server: &Server) {
 /// Clients of the node's own users stay as they are, and the given password still counts.
 async fn the_node_client_decides_where_to_connect(server: &Server) {
     let node = &server.node;
-    let sql = ExecSql::new(Arc::new(DockerExec::default()), Credentials::new("default", None).unwrap());
+    let sql = ExecSql::new(Arc::new(DockerExec), Credentials::new("default", None).unwrap());
     sql.query(node, &Query::new("SELECT 1")).await.unwrap();
     let configure = async |config: &str| {
         let write = "mkdir -p ~/.clickhouse-client && cat > ~/.clickhouse-client/config.xml";
         server.shell(&format!("echo '<config>{config}</config>' | ({write})")).await;
     };
     configure("<user>default</user><password>local</password>").await;
-    let with_password = ExecSql::new(Arc::new(DockerExec::default()), ops());
+    let with_password = ExecSql::new(Arc::new(DockerExec), ops());
     with_password.query(node, &Query::new("SELECT 1")).await.unwrap();
     configure("<port>9999</port>").await;
     let error = sql.query(node, &Query::new("SELECT 1")).await.unwrap_err();

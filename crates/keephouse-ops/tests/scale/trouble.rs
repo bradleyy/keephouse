@@ -1,30 +1,13 @@
 //! What goes wrong around an operation: machines that are destroyed by hand, statements in the queue, and
 //! what somebody made on one server only.
 
-use std::process::Command;
+use keephouse_testkit::docker::blocking;
 
 use super::*;
 use crate::common::in_node;
 
-/// Every test here on each supported version.
-macro_rules! on_each_version {
-    ($($test:ident)*) => {
-        on_each_version!(@oldest OLDEST $($test)*);
-        on_each_version!(@middle MIDDLE $($test)*);
-        on_each_version!(@newest NEWEST $($test)*);
-    };
-    (@$name:ident $version:ident $($test:ident)*) => {
-        mod $name {
-            $(#[tokio::test]
-            #[ignore = "needs Docker"]
-            async fn $test() {
-                super::$test(super::$version).await;
-            })*
-        }
-    };
-}
-
-on_each_version! {
+on_versions! {
+    [OLDEST MIDDLE NEWEST]
     a_view_into_a_replicated_table_keeps_nobody
     rows_that_come_at_the_very_end_are_not_destroyed
     what_was_made_on_one_server_only_is_named
@@ -51,12 +34,13 @@ fn at_step(cluster: &Docker, step: &'static str, then: impl Future<Output = ()> 
     let (tell, mut starts) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(started) = starts.recv().await {
-            if started == step {
+            if matches!(started, Event::StepStarted { step: at, .. } if at == step) {
                 return then.await;
             }
         }
     });
-    OpCx { events: Arc::new(Watch(tell)), ..cluster.op_cx() }
+    let cx = cluster.op_cx();
+    OpCx { events: Arc::new(Watch(cx.events.clone(), tell)), ..cx }
 }
 
 /// The view names the folders of its target as its own, and the server fetches parts until it stops.
@@ -239,7 +223,7 @@ async fn keeper_nodes_in_a_list_of_the_operator_are_checked(version: &str) {
 async fn remove_patiently(cluster: &Docker, node: &str, policy: RemovalPolicy) -> Result<()> {
     for _ in 0..5 {
         match remove(cluster, node, policy).await {
-            Err(error) if is_passing(&error) => eprintln!("---- {error} ----"),
+            Err(error) if is_crowded(&error) => eprintln!("---- {error} ----"),
             ended => return ended,
         }
         sleep(Duration::from_secs(5)).await;
@@ -388,8 +372,8 @@ impl EventSink for StartsAgain {
             ask() { curl -sS --fail-with-body http://127.0.0.1:8124/ --data-binary \"$1\"; }
             until ask 'SYSTEM STOP REPLICATED SENDS app.events' && ask \"INSERT INTO app.events VALUES (100, 'late')\"
             do sleep 0.3; done; echo written";
-        let done = Command::new("docker").args(in_node(self.0.as_str(), &["bash", "-c", script])).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&done.stdout).lines().last(), Some("written"), "{done:?}");
+        let done = blocking::docker(&in_node(self.0.as_str(), &["bash", "-c", script]), "");
+        assert_eq!(done.stdout.lines().last(), Some("written"), "{done:?}");
     }
 }
 

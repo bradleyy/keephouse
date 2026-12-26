@@ -7,12 +7,21 @@
 //!
 //! What it cannot show: a container cannot get another volume, so attaching a disk copies it, and the
 //! machines boot without `keephouse-bootstrap`.
-#![allow(dead_code, clippy::unwrap_used, clippy::print_stderr, reason = "shared by several test binaries")]
+#![allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    clippy::unwrap_used,
+    clippy::print_stderr,
+    reason = "shared by several test binaries"
+)]
+
+pub mod clients;
+pub mod killer;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -27,14 +36,14 @@ use keephouse_core::guard::RemovalPermit;
 use keephouse_core::keeper::{Keeper as _, Member};
 use keephouse_core::lease::NoLease;
 use keephouse_core::plan::{OpCx, Plan, Step, StopFlag};
+use keephouse_core::sql::Sql;
 use keephouse_core::{
     ClusterName, DataDisk, DiskKind, Error, Node, NodeId, NodeState, Phase, Refusal, Result, Role, Topology, tags,
 };
 use keephouse_keeper::KeeperClient;
+use keephouse_ops::begin::MigrationLock;
 use keephouse_server::{Credentials, ExecSql};
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
-use tokio::sync::mpsc;
+use keephouse_testkit::docker::{blocking, docker, docker_ok, own_cgroups};
 use tokio::time::{Instant, sleep, timeout};
 
 pub const OLDEST: &str = "26.3.84.3";
@@ -49,6 +58,15 @@ const NAME: &str = "sim";
 /// What keephouse-aws fetches from a node.
 const LONGEST_OUTPUT: usize = 1024 * 1024;
 
+/// What a machine hears about a name that nobody has, such as that of a dead machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// What this computer says.
+    AsHere,
+    /// Nothing. It waits ten seconds each time, as on some of GitHub's machines and in networks with a wrong resolver.
+    NoAnswer,
+}
+
 static ONE_AT_A_TIME: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
 
 #[derive(Clone)]
@@ -60,6 +78,7 @@ struct Inner {
     image: String,
     /// What a container needs so that systemd in it can write to its own cgroups.
     cgroups: &'static [&'static str],
+    names: Names,
     machines: Mutex<Vec<Machine>>,
     /// Disks between two machines.
     loose: Mutex<Vec<(String, Timestamp)>>,
@@ -80,42 +99,6 @@ struct Machine {
     token: String,
 }
 
-async fn docker(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    let feed = async {
-        // A command that does not read its input closes the pipe early.
-        let _ = pipe.write_all(stdin).await;
-        drop(pipe);
-    };
-    let done = tokio::join!(feed, child.wait_with_output()).1.unwrap();
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    (done.status.code().unwrap_or(-1), text(done.stdout), text(done.stderr))
-}
-
-/// What it prints on stdout. Warnings of the engine are not part of that.
-pub async fn docker_ok(args: &[&str]) -> String {
-    let (status, stdout, stderr) = docker(args, b"").await;
-    assert_eq!(status, 0, "docker {args:?}: {stderr}");
-    stdout.trim().to_owned()
-}
-
-/// As keephouse-docker has it. Kiri takes the option that makes them writable and does nothing about it. There the boot
-/// script mounts them, and gives the right to do so up before systemd starts.
-pub async fn own_cgroups() -> &'static [&'static str] {
-    if docker_ok(&["info", "--format", "{{.OperatingSystem}}"]).await == "Kiri" {
-        return &["--cgroupns", "private", "--cap-add", "SYS_ADMIN"];
-    }
-    &["--cgroupns", "private", "--security-opt", "writable-cgroups=true"]
-}
-
 /// What starts a command in a node. On Kiri a node may mount, `docker exec` passes that on, and one wrong mount reaches
 /// every container of the computer. So nothing that runs in a node gets this right, as in keephouse-docker.
 pub fn in_node<'a>(id: &'a str, command: &[&'a str]) -> Vec<&'a str> {
@@ -131,6 +114,10 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = T> + Send + 's
 impl Docker {
     /// `shards` x `replicas` servers called `s1r1` and so on. The first three also run Keeper.
     pub async fn start(what: &str, version: &str, shards: u32, replicas: u32) -> Self {
+        Self::start_with(Names::AsHere, what, version, shards, replicas).await
+    }
+
+    pub async fn start_with(names: Names, what: &str, version: &str, shards: u32, replicas: u32) -> Self {
         let turn = ONE_AT_A_TIME.clone().lock_owned().await;
         let start = std::env::var("KH_TEST_PREFIX").unwrap_or_else(|_| "c-ops".into());
         let image = format!("{start}-node:{version}");
@@ -142,6 +129,7 @@ impl Docker {
             prefix,
             image,
             cgroups: own_cgroups().await,
+            names,
             machines: Mutex::default(),
             loose: Mutex::default(),
             launching: tokio::sync::Mutex::default(),
@@ -206,6 +194,10 @@ impl Docker {
         let mut args = vec!["create", "--name", &name, "--hostname", &machine, "--label", &label];
         args.extend(["--network", &self.0.prefix, "--memory", "1500m", "--memory-swap", "1500m", "--cpus", "2"]);
         args.extend(self.0.cgroups);
+        if self.0.names == Names::NoAnswer {
+            // Nobody has this address.
+            args.extend(["--dns", "192.0.2.1"]);
+        }
         args.extend(["--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp", "-v", &mount]);
         // The name of a machine that is launched later is for the operation to set.
         if token.is_empty() {
@@ -331,8 +323,8 @@ impl Docker {
     pub async fn try_sql(&self, node: &Node, sql: &str) -> std::result::Result<String, String> {
         let url = "http://127.0.0.1:8124/?wait_end_of_query=1";
         let ask = in_node(node.id.as_str(), &["curl", "-sS", "--fail-with-body", url, "--data-binary", "@-"]);
-        let (status, stdout, stderr) = docker(&ask, sql.as_bytes()).await;
-        if status == 0 { Ok(stdout.trim().to_owned()) } else { Err(format!("{stdout}{stderr}")) }
+        let done = docker(&ask, sql).await;
+        if done.success() { Ok(done.stdout.trim().to_owned()) } else { Err(done.stdout + &done.stderr) }
     }
 
     pub async fn sql(&self, node: &str, sql: &str) -> String {
@@ -355,7 +347,7 @@ impl Docker {
 
     pub async fn shell(&self, node: &str, script: &str) -> String {
         let node = self.node(node).await;
-        docker(&in_node(node.id.as_str(), &["bash", "-c", script]), b"").await.1.trim().to_owned()
+        docker(&in_node(node.id.as_str(), &["bash", "-c", script]), "").await.stdout.trim().to_owned()
     }
 
     /// Somebody destroys the machine and what is on it. The provider lists it as terminated.
@@ -381,7 +373,7 @@ impl Docker {
         let format = "{{.Id}} {{.State.Status}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}";
         // One that is removed at this moment makes the command fail and is left out.
         let ids: Vec<_> = ["inspect", "-f", format].into_iter().chain(ids.lines()).collect();
-        let list = docker(&ids, b"").await.1;
+        let list = docker(&ids, "").await.stdout;
         let states: BTreeMap<_, _> = list.lines().filter_map(|line| line.split_once(' ')).collect();
         let machines = self.0.machines.lock().unwrap();
         let state = |m: &Machine| match states.get(m.id.as_str()) {
@@ -444,7 +436,7 @@ impl Docker {
             keeper: Arc::new(KeeperClient::new(exec.clone())),
             exec,
             lease: Arc::new(NoLease),
-            events: Arc::new(Loud(Instant::now(), None)),
+            events: Arc::new(Loud),
             stop: StopFlag::default(),
         }
     }
@@ -452,58 +444,57 @@ impl Docker {
     pub async fn run(&self, steps: Vec<Box<dyn Step>>) -> Result<()> {
         Plan { operation: "test".into(), steps, will_not: vec![] }.execute(&self.op_cx()).await
     }
-
-    /// Kill the operation once inside every step that it runs, each time a little later, and run it again
-    /// until it ends by itself.
-    pub async fn run_with_crashes(&self, steps: impl Fn() -> Vec<Box<dyn Step>>) -> Result<()> {
-        let mut killed = BTreeSet::new();
-        let mut too_slow = 0;
-        loop {
-            let (started, mut starts) = mpsc::unbounded_channel();
-            let cx = OpCx { events: Arc::new(Loud(Instant::now(), Some(started))), ..self.op_cx() };
-            let plan = Plan { operation: "test".into(), steps: steps(), will_not: vec![] };
-            let crash = async {
-                while let Some(step) = starts.recv().await {
-                    if killed.insert(step.clone()) {
-                        sleep(Duration::from_millis([100, 700, 1500, 3000][killed.len() % 4])).await;
-                        return step;
-                    }
-                }
-                std::future::pending().await
-            };
-            let ended = tokio::select! {
-                step = crash => {
-                    eprintln!("---- killed in {step} ----");
-                    continue;
-                }
-                ended = plan.execute(&cx) => ended,
-            };
-            match ended {
-                // On a crowded Docker host a look can take longer than its facts may be old. The operator
-                // is told to run the command again.
-                Err(Error::Refused(refusals) | Error::Halted { refusals, .. })
-                    if too_slow < 4 && refusals.iter().all(|r| r.rule == "stale-observation") =>
-                {
-                    eprintln!("---- {refusals:?} ----");
-                    too_slow += 1;
-                }
-                ended => return ended,
-            }
-        }
-    }
 }
 
-/// Prints the events, and passes on which step has started.
-struct Loud(Instant, Option<mpsc::UnboundedSender<String>>);
+/// Prints the events with the clock that the clients write down too.
+struct Loud;
 
 impl EventSink for Loud {
     fn emit(&self, event: Event) {
-        eprintln!("{:>6.1}s {event:?}", self.0.elapsed().as_secs_f32());
-        if let (Some(started), Event::StepStarted { step, .. }) = (&self.1, event) {
-            let _ = started.send(step);
-        }
+        eprintln!("{} {event:?}", Timestamp::now().as_second());
     }
 }
+
+/// No migration is running.
+pub struct Idle;
+
+#[async_trait]
+impl MigrationLock for Idle {
+    async fn holder(&self, _: &dyn Sql, _: &[Node]) -> Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+/// The rules of a refusal, one for all servers that say the same.
+pub fn rules(result: Result<()>) -> Vec<String> {
+    match result {
+        Err(Error::Refused(refusals) | Error::Halted { refusals, .. }) => {
+            eprintln!("refused: {refusals:#?}");
+            let mut rules: Vec<_> = refusals.into_iter().map(|r| r.rule).collect();
+            rules.dedup();
+            rules
+        }
+        other => panic!("it should have been refused, and gave {other:?}"),
+    }
+}
+
+/// Each of these scenarios on each of these versions, for example `a_disk_moves::OLDEST`.
+macro_rules! on_versions {
+    (@ [$($version:ident)+] $scenario:ident) => {
+        #[allow(non_snake_case)]
+        mod $scenario {
+            $(#[tokio::test(flavor = "multi_thread")]
+            #[ignore = "needs Docker"]
+            async fn $version() {
+                super::$scenario(crate::common::$version).await;
+            })+
+        }
+    };
+    ($versions:tt $($scenario:ident)+) => {
+        $(on_versions!(@ $versions $scenario);)+
+    };
+}
+pub(crate) use on_versions;
 
 fn node(id: NodeId, tags: &BTreeMap<String, String>, state: NodeState) -> Node {
     let tag = |key: &str| tags.get(key).cloned();
@@ -541,10 +532,8 @@ fn node(id: NodeId, tags: &BTreeMap<String, String>, state: NodeState) -> Node {
 impl Inner {
     fn remove(&self) {
         let label = format!("label={LABEL}={}", self.prefix);
-        let docker = |args: &[&str]| {
-            let done = std::process::Command::new("docker").args(args).output().unwrap();
-            String::from_utf8_lossy(&done.stdout).lines().map(ToOwned::to_owned).collect::<Vec<_>>()
-        };
+        let docker =
+            |args: &[&str]| blocking::docker(args, "").stdout.lines().map(ToOwned::to_owned).collect::<Vec<_>>();
         for (list, remove) in [
             (["ps", "-aq", "--filter", &label].as_slice(), ["rm", "-f", "-v"].as_slice()),
             (&["volume", "ls", "-q", "--filter", &label], &["volume", "rm", "-f"]),
@@ -578,24 +567,25 @@ fn refused(operation: &str, message: String) -> Error {
 impl NodeExec for Docker {
     async fn run(&self, node: &Node, script: &Script) -> Result<Output> {
         let args = in_node(node.id.as_str(), &["bash", "-c", &script.body]);
-        let (status, stdout, stderr) = timeout(script.timeout, docker(&args, b"")).await.map_err(|_| {
-            Error::Timeout { what: format!("{} on {}", script.label, node.name), after: script.timeout }
+        let output = timeout(script.timeout, docker(&args, "")).await.map_err(|_| Error::Timeout {
+            what: format!("{} on {}", script.label, node.name),
+            after: script.timeout,
         })?;
-        if stderr.starts_with("Error response from daemon") {
-            return Err(Error::NotSent { node: node.name.clone(), message: stderr });
+        if output.stderr.starts_with("Error response from daemon") {
+            return Err(Error::NotSent { node: node.name.clone(), message: output.stderr });
         }
-        Ok(Output { status, truncated: stdout.len() + stderr.len() > LONGEST_OUTPUT, stdout, stderr })
+        Ok(Output { truncated: output.stdout.len() + output.stderr.len() > LONGEST_OUTPUT, ..output })
     }
 
     async fn put_file(&self, node: &Node, path: &str, contents: &[u8], mode: u32, owner: &str) -> Result<()> {
         let body = r#"set -e; mkdir -p "$(dirname "$1")"; umask 077; cat >"$1.new"; chmod "$2" "$1.new"; chown "$3" "$1.new"; mv "$1.new" "$1""#;
         let mode = format!("{mode:o}");
         let args = in_node(node.id.as_str(), &["bash", "-c", body, "_", path, &mode, owner]);
-        let (status, _, stderr) = docker(&args, contents).await;
-        if status == 0 {
+        let done = docker(&args, contents).await;
+        if done.success() {
             return Ok(());
         }
-        Err(Error::Exec { node: node.name.clone(), status: status.to_string(), stderr })
+        Err(Error::Exec { node: node.name.clone(), status: done.status.to_string(), stderr: done.stderr })
     }
 }
 
@@ -617,7 +607,7 @@ impl Cloud for Docker {
 
     async fn wait_ready(&self, id: &NodeId, _: Duration) -> Result<Node> {
         for _ in 0..240 {
-            let (_, state, _) = docker(&in_node(id.as_str(), &["systemctl", "is-system-running"]), b"").await;
+            let state = docker(&in_node(id.as_str(), &["systemctl", "is-system-running"]), "").await.stdout;
             if ["running", "degraded", "starting"].contains(&state.trim()) {
                 return Ok(self.nodes().await.into_iter().find(|n| n.id == *id).unwrap());
             }
@@ -644,6 +634,14 @@ impl Cloud for Docker {
 
     async fn point_name(&self, host: &str, id: &NodeId) -> Result<NameUpdate> {
         let (network, host, id) = (self.0.prefix.clone(), host.to_owned(), id.clone());
+        // A run that goes on sets the name again. The machine gets another address each time that it is put back into the
+        // network, and ClickHouse then does not know itself for a while.
+        let networks = docker_ok(&["inspect", "-f", "{{json .NetworkSettings.Networks}}", id.as_str()]).await;
+        let networks: serde_json::Value = serde_json::from_str(&networks).unwrap();
+        let names = networks[&network]["Aliases"].as_array();
+        if names.is_some_and(|names| names.iter().any(|name| *name == host)) {
+            return Ok(NameUpdate::Updated);
+        }
         to_the_end(async move {
             docker_ok(&["network", "disconnect", &network, id.as_str()]).await;
             docker_ok(&["network", "connect", "--alias", &host, &network, id.as_str()]).await;

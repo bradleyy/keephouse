@@ -337,8 +337,8 @@ async fn an_error_from_the_server_is_an_answer() {
     let reads_code = check("a/code", |cx| {
         Box::pin(async {
             let node = cx.topology.find("s1r1").unwrap();
-            match cx.sql.query(node, &Query::new("SELECT * FROM nowhere.at_all")).await {
-                Err(Error::Sql { code: Some(81), .. }) => Ok(Looked::default()),
+            match cx.sql.query(node, &Query::new("SELECT {unset:String}")).await {
+                Err(Error::Sql { code: Some(456), .. }) => Ok(Looked::default()),
                 other => panic!("{other:?}"),
             }
         })

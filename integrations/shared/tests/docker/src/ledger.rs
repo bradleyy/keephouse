@@ -44,29 +44,13 @@ impl ClickHouse {
     }
 }
 
-/// Whether a README names the rights that the documentation of the engine names, each below its own title.
+/// The statements below this title of docs/migrations.md, for this user. What it may do in its own database is not there.
 #[track_caller]
-pub fn documented_rights(readme: &str) {
-    let engine = include_str!("../../../../../docs/migrations.md");
-    for (here, there) in [
-        ("### Rights", "### Rights"),
-        ("A rebuild needs", "#### For a rebuild"),
-        ("`make` needs", "#### For make"),
-        ("`repair` needs", "#### For repair and a full check"),
-    ] {
-        let mut ours = rights(readme, here, "shop", "migrator");
-        // What the migrations themselves need. The engine leaves that to its reader.
-        ours.retain(|statement| statement != "GRANT ALL ON shop.* TO migrator");
-        assert_eq!(ours, rights(engine, there, "shop", "migrator"), "{here}");
-    }
-}
-
-/// The first statements below this title of a document, for this database and this user.
-#[track_caller]
-pub fn rights(document: &str, title: &str, database: &str, user: &str) -> Vec<String> {
+pub fn rights(title: &str, user: &str) -> Vec<String> {
+    let document = include_str!("../../../../../docs/migrations.md");
     let text = document.split_once(title).unwrap_or_else(|| panic!("no {title}")).1;
     let text = text.split_once("```sql\n").unwrap().1.split_once("```").unwrap().0;
     assert!(text.contains(" ON ") && text.contains("TO migrator"), "{text}");
-    let text = text.replace("shop.*", &format!("{database}.*")).replace("migrator", user);
+    let text = text.replace("migrator", user);
     text.split(';').map(|statement| statement.trim().to_owned()).filter(|statement| !statement.is_empty()).collect()
 }

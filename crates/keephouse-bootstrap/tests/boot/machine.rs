@@ -4,10 +4,9 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use keephouse_bootstrap::{DISK_REPORT, Layout, NodeSpec, Progress, format_permit, progress_script, resume_script};
-use keephouse_core::exec::Output;
 use keephouse_core::{DataDisk, DiskKind, NodeId};
 
-use crate::common::docker::{Container, Network, PREFIX, docker, keep, machine_image, wait};
+use crate::common::docker::{Container, Network, PREFIX, docker, docker_ok, keep, machine_image, wait};
 use crate::common::{member, new_nodes, server};
 
 pub const INSTANCE: &str = "i-0123456789abcdef0";
@@ -31,8 +30,8 @@ impl Drop for Machine {
         }
         // Loop devices belong to the host and would stay.
         self.container.run("systemctl stop keephouse-node-install clickhouse-server keephouse-data-volume; umount /var/lib/clickhouse; for d in /dev/nvme*; do losetup -d \"$(readlink \"$d\")\"; done", "");
-        let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", &self.container.name]).output();
-        let _ = std::process::Command::new("docker").args(["volume", "rm", &self.volume]).output();
+        docker(&["rm", "-f", "-v", &self.container.name], "");
+        docker(&["volume", "rm", &self.volume], "");
     }
 }
 
@@ -40,7 +39,7 @@ impl Machine {
     /// Launch a machine with a new disk. As in EC2, it is a blank system with an instance id.
     pub fn launch(name: &str, distro: &str, network: &Network, host: &str) -> Self {
         let volume = format!("{PREFIX}{name}");
-        docker(["volume", "create", &volume]);
+        docker_ok(&["volume", "create", &volume]);
         let images = format!("{volume}:/images");
         let container = Container::create(
             name,
@@ -76,7 +75,7 @@ impl Machine {
         let write = format!(
             "mkdir -p /var/lib/cloud/data && echo {INSTANCE} >/var/lib/cloud/data/instance-id && cat >/test/parameters.json"
         );
-        assert!(machine.container.run(&write, &parameters).status.success());
+        assert!(machine.container.run(&write, &parameters).success());
         machine
     }
 
@@ -84,7 +83,7 @@ impl Machine {
     pub fn in_background(&self, script: &str) {
         let put =
             "cat >/root/job; systemd-run -q --collect bash -c 'bash /root/job >>/var/log/cloud-init-output.log 2>&1'";
-        assert!(self.container.run(put, script).status.success());
+        assert!(self.container.run(put, script).success());
     }
 
     pub fn resume(&self) {
@@ -121,7 +120,8 @@ impl Machine {
             let (name, serial) = disk.split_once(' ').unwrap();
             table += &format!("/dev/{name}|disk||Amazon Elastic Block Store|{serial}|21474836480|\n");
         }
-        assert!(self.container.run("cat >/test/disks", &table).status.success());
+        // In one step: the machine looks at this file all the time.
+        assert!(self.container.run("cat >/test/disks.new && mv /test/disks.new /test/disks", &table).success());
     }
 
     /// It takes commands. The boot itself may go on: it does until the data disk is there.
@@ -132,19 +132,12 @@ impl Machine {
     }
 
     pub fn reboot(&self) {
-        docker(["restart", "-t", "150", &self.container.name]);
+        docker_ok(&["restart", "-t", "150", &self.container.name]);
         self.is_up();
     }
 
     pub fn progress(&self) -> Progress {
-        let answer = self.container.run(&progress_script().body, "");
-        Progress::parse(&Output {
-            status: answer.status.code().unwrap(),
-            stdout: String::from_utf8(answer.stdout).unwrap(),
-            stderr: String::new(),
-            truncated: false,
-        })
-        .unwrap()
+        Progress::parse(&self.container.run(&progress_script().body, "")).unwrap()
     }
 
     pub fn log(&self) -> String {
@@ -220,9 +213,7 @@ impl Lab {
         let machine = Machine::launch(name, distro, &network, &spec.host);
         assert_eq!(machine.progress(), Progress::NotRunning);
         let user_data = spec.user_data().unwrap();
-        assert!(
-            machine.container.run("cat >/root/user-data && chmod 700 /root/user-data", &user_data).status.success()
-        );
+        assert!(machine.container.run("cat >/root/user-data && chmod 700 /root/user-data", &user_data).success());
         Self { machine, k1, _network: network }
     }
 

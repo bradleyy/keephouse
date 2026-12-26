@@ -1,5 +1,4 @@
-//! What the crate says about columns, defaults, TTL rules and the origin of a table, compared with
-//! real servers.
+//! What the crate says about columns, defaults and TTL rules, compared with real servers.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
@@ -10,23 +9,15 @@ use std::fmt::Write;
 
 use common::script;
 use common::server::{Server, VERSIONS, evaluate, parses};
-use keephouse_sql::{
-    Column, ConditionError, CreateAs, DefaultKind, Description, Kind, Name, Object, ObjectName, TtlKind, TtlRule, split,
-};
+use keephouse_sql::{Column, ConditionError, DefaultKind, Description, Kind, Object, ObjectName, split};
 use serde_json::{Value, json};
 
-fn plain(name: &Name) -> &str {
-    match name {
-        Name::Plain(text) | Name::Parameter(text) => text,
-    }
-}
-
 fn dotted(name: &ObjectName) -> String {
-    name.database.iter().chain([&name.name]).map(plain).collect::<Vec<_>>().join(".")
+    name.database.iter().map(|database| format!("{database}.")).collect::<String>() + &name.name
 }
 
 fn short_column(column: &Column) -> String {
-    let mut out = plain(&column.name).to_owned();
+    let mut out = column.name.clone();
     out += &column.type_name.as_ref().map(|name| format!(" <{name}>")).unwrap_or_default();
     out += column.null.map_or("", |null| if null { " null" } else { " not null" });
     if let Some(default) = &column.default {
@@ -36,36 +27,28 @@ fn short_column(column: &Column) -> String {
     out
 }
 
-fn short_rules(rules: &[TtlRule]) -> String {
-    rules.iter().map(|rule| format!("{:?} <{}>", rule.kind, rule.expression)).collect::<Vec<_>>().join(", ")
-}
-
 #[test]
 fn states() {
     let mut out = String::new();
     for statement in split(&script("states")).unwrap() {
         let d = statement.describe();
         writeln!(out, "{}", statement.text).unwrap();
-        for (flag, word) in [(d.populate, "populate"), (d.refresh, "refresh"), (d.deduplicate, "deduplicate")] {
+        for (flag, word) in
+            [(d.is_filled, "filled"), (d.populate, "populate"), (d.refresh, "refresh"), (d.deduplicate, "deduplicate")]
+        {
             out += &if flag { format!("    {word}\n") } else { String::new() };
         }
-        out += &d.create_as.map(|from| format!("    as {from:?}\n")).unwrap_or_default();
         out += &d.to.map(|to| format!("    to {}\n", dotted(&to))).unwrap_or_default();
         match d.columns {
             Some(columns) => columns.iter().for_each(|c| out += &format!("    column {}\n", short_column(c))),
             None => out += "    columns unclear\n",
         }
-        match d.ttl.as_deref() {
-            Some([]) => {}
-            Some(rules) => out += &format!("    ttl {}\n", short_rules(rules)),
-            None => out += "    ttl unclear\n",
-        }
         for command in &d.commands {
             out += &format!("    {:?}", command.kind);
             out += &command.column.as_ref().map(|c| format!(" column {}", short_column(c))).unwrap_or_default();
-            out += &command.ttl.as_ref().map(|rules| format!(" ttl {}", short_rules(rules))).unwrap_or_default();
+            out += if command.ttl_deletes { " deletes" } else { "" };
             out += &command.updates.as_ref().map(|names| format!(" updates {names:?}")).unwrap_or_default();
-            out += &command.table.as_ref().map(|table| format!(" table {}\n", dotted(table))).unwrap_or("\n".into());
+            out += if command.has_other_table { " with another table\n" } else { "\n" };
         }
     }
     insta::assert_snapshot!(out);
@@ -124,8 +107,7 @@ fn columns(d: &Description) -> impl Iterator<Item = &Column> {
 
 /// What the server has to parse to compare with `d`.
 fn wanted(d: &Description) -> Vec<String> {
-    let rules = d.ttl.iter().chain(d.commands.iter().filter_map(|command| command.ttl.as_ref())).flatten();
-    let mut out: Vec<String> = rules.map(|rule| expression(&rule.expression)).collect();
+    let mut out = Vec::new();
     for column in columns(d) {
         let default = column.default.as_ref().and_then(|default| default.expression.as_ref());
         out.extend(default.into_iter().chain(&column.ttl).map(|text| expression(text)));
@@ -146,28 +128,12 @@ fn compare_column(ours: &Column, tree: &Value, trees: &Trees) -> bool {
     let stated = |key: &str| Some(&tree[key]).filter(|value| !value.is_null());
     // The server makes up a value for `EPHEMERAL` alone.
     let printed_default = stated("default_expression").filter(|_| tree["ephemeral_default"] != true);
-    tree["name"] == plain(&ours.name)
+    tree["name"] == *ours.name
         && tree["default_specifier"].as_str().filter(|kind| !kind.is_empty()) == kind
         && printed_default == default.map(|text| trees.expression(text))
         && stated("data_type") == ours.type_name.as_deref().map(|text| trees.type_name(text))
         && stated("ttl") == ours.ttl.as_deref().map(|text| trees.expression(text))
         && stated("null_modifier").and_then(Value::as_bool) == ours.null
-}
-
-fn compare_rules(ours: &[TtlRule], tree: &Value, trees: &Trees) -> bool {
-    let printed = tree["children"].as_array().map(Vec::as_slice).unwrap_or_default();
-    printed.len() == ours.len()
-        && printed.iter().zip(ours).all(|(tree, ours)| {
-            let kind = match (tree["mode"].as_str().unwrap(), tree["destination_type"].as_str().unwrap()) {
-                ("MOVE", "DISK") => TtlKind::ToDisk,
-                ("MOVE", "VOLUME") => TtlKind::ToVolume,
-                ("DELETE", _) => TtlKind::Delete,
-                ("GROUP_BY", _) => TtlKind::GroupBy,
-                ("RECOMPRESS", _) => TtlKind::Recompress,
-                other => panic!("{other:?}"),
-            };
-            ours.kind == kind && tree["ttl_expr"] == *trees.expression(&ours.expression)
-        })
 }
 
 fn names(tree: &Value) -> Vec<&str> {
@@ -202,14 +168,12 @@ fn syntax_trees_state_the_same() {
             // The server cannot print the arguments of this type.
             .filter(|(sql, _)| !sql.contains("JSON("))
             .filter(|(_, d)| match d.kind {
-                Kind::Create(o) | Kind::Attach(o) => {
-                    ["Table", "View", "MaterializedView"].contains(&format!("{o:?}").as_str())
-                }
+                Kind::Create(o) => ["Table", "View", "MaterializedView"].contains(&format!("{o:?}").as_str()),
                 Kind::Alter(_) | Kind::Update | Kind::Optimize => true,
                 _ => false,
             })
             .collect();
-        assert!(described.len() > 170, "{}", described.len());
+        assert!(described.len() > 150, "{}", described.len());
         let trees = Trees::new(version, described.iter().flat_map(|(_, d)| wanted(d)));
         let texts: Vec<String> = described.iter().map(|(sql, _)| sql.clone()).collect();
         let mut wrong = Vec::new();
@@ -234,23 +198,8 @@ fn differences(d: &Description, tree: &Value, trees: &Trees) -> Vec<&'static str
         let same = columns.len() == ours.len()
             && ours.iter().zip(columns).all(|(ours, column)| compare_column(ours, column, trees));
         check(d.columns.is_some() && same, "columns");
-        // A materialized view has them with its inner table.
-        let storage = tree.get("storage").unwrap_or(&tree["targets"]["targets"][0]["inner_engine"]);
-        let rules = d.ttl.as_deref().is_some_and(|ttl| compare_rules(ttl, &storage["ttl_table"], trees));
-        check(rules, "ttl");
-        let from = match &d.create_as {
-            Some(CreateAs::Table(table)) => (Some(dotted(table)), false, false, false),
-            Some(CreateAs::Clone(table)) => (Some(dotted(table)), true, false, false),
-            Some(CreateAs::Function) => (None, false, true, false),
-            Some(CreateAs::EmptyQuery) => (None, false, false, true),
-            Some(CreateAs::Query) | None => (None, false, false, false),
-        };
-        let has_function = !tree["as_table_function"].is_null();
-        let printed =
-            (from_tree(tree, "as_database", "as_table"), is("is_clone_as"), has_function, is("is_create_empty"));
-        check(printed == from, "where the table comes from");
-        let has_query = matches!(d.create_as, Some(CreateAs::Query | CreateAs::EmptyQuery));
-        check(tree["select"].is_null() != has_query, "query");
+        let is_filled = is("is_clone_as") || !tree["select"].is_null() && !is("is_create_empty");
+        check(d.kind != Kind::Create(Object::Table) || is_filled == d.is_filled, "filled");
         check(is("is_populate") == d.populate, "populate");
         check(tree["refresh_strategy"].is_null() != d.refresh, "refresh");
         let target = tree["targets"]["targets"].as_array().into_iter().flatten().find(|target| target["kind"] == "To");
@@ -271,13 +220,13 @@ fn differences(d: &Description, tree: &Value, trees: &Trees) -> Vec<&'static str
             (Some(ours), tree) if !tree.is_null() => check(compare_column(ours, tree, trees), "column"),
             (ours, tree) => check(ours.is_none() && tree.is_null(), "a column"),
         }
-        let rules =
-            ours.ttl.as_ref().map_or(command["ttl"].is_null(), |ttl| compare_rules(ttl, &command["ttl"], trees));
-        check(rules, "ttl of a command");
-        let updates: Vec<_> = ours.updates.iter().flatten().map(plain).collect();
+        let deletes = |rule: &Value| rule["mode"] == "DELETE" || rule["mode"] == "GROUP_BY";
+        let rules = command["ttl"]["children"].as_array().into_iter().flatten().any(deletes);
+        check(rules == ours.ttl_deletes, "ttl of a command");
+        let updates: Vec<_> = ours.updates.iter().flatten().collect();
         check(names(&command["update_assignments"]) == updates, "updates");
         let table = from_tree(command, "from_database", "from_table").or(from_tree(command, "to_database", "to_table"));
-        check(table == ours.table.as_ref().map(dotted), "table of a command");
+        check(table.is_some() == ours.has_other_table, "table of a command");
     }
     out
 }
@@ -299,11 +248,11 @@ fn compare_with_tables(version: &str) {
         allow_suspicious_codecs = 1;";
     let server = Server::start(version);
     let ask = |sql: String| server.run(&format!("{SETTINGS} {sql}"));
-    let (mut wrong, mut columns, mut rules, mut refused) = (Vec::new(), 0, 0, Vec::new());
+    let (mut wrong, mut columns, mut refused) = (Vec::new(), 0, Vec::new());
     for statement in split(&script("states")).unwrap() {
         let d = statement.describe();
         let is_table = d.kind == Kind::Create(Object::Table);
-        if !is_table && !d.commands.iter().any(|c| c.column.is_some() || c.ttl.is_some()) || d.on_cluster.is_some() {
+        if !is_table && !d.commands.iter().any(|c| c.column.is_some()) || d.on_cluster.is_some() {
             continue;
         }
         server.run("DROP DATABASE IF EXISTS shop SYNC; CREATE DATABASE shop;").unwrap();
@@ -317,7 +266,7 @@ fn compare_with_tables(version: &str) {
             ));
             continue;
         }
-        let table = if is_table { plain(&d.targets[0].name) } else { "t" };
+        let table = if is_table { &d.targets[0].name } else { "t" };
         let rows = ask(format!(
             "SELECT name, type, default_kind, formatQuerySingleLine('SELECT ' || if(default_expression = '', '1', default_expression)) AS expression
              FROM system.columns WHERE database = 'shop' AND table = '{table}' FORMAT JSONEachRow"
@@ -328,9 +277,9 @@ fn compare_with_tables(version: &str) {
             if column.type_name.as_ref().is_some_and(|name| name.starts_with("Nested")) {
                 continue;
             }
-            let row = rows.iter().find(|row| row["name"] == plain(&column.name));
+            let row = rows.iter().find(|row| row["name"] == *column.name);
             let Some(row) = row else {
-                wrong.push(format!("no column {}: {}", plain(&column.name), statement.text));
+                wrong.push(format!("no column {}: {}", column.name, statement.text));
                 continue;
             };
             columns += 1;
@@ -362,23 +311,11 @@ fn compare_with_tables(version: &str) {
                 }
             }
         }
-        let ttl: Vec<TtlKind> =
-            d.ttl.iter().chain(d.commands.iter().filter_map(|c| c.ttl.as_ref())).flatten().map(|r| r.kind).collect();
-        if !ttl.is_empty() {
-            let query = format!(
-                "SELECT create_table_query FROM system.tables WHERE database = 'shop' AND name = '{table}' FORMAT TSVRaw"
-            );
-            let stored = split(&ask(query).unwrap()).unwrap()[0].describe().ttl.unwrap();
-            rules += ttl.len();
-            if stored.iter().map(|rule| rule.kind).collect::<Vec<_>>() != ttl {
-                wrong.push(format!("stored {stored:?}: {}", statement.text));
-            }
-        }
     }
     // One needs another server, one has no type, and 26.3 does not take `NULL` in an ALTER.
     assert!(refused.len() <= 3, "ClickHouse {version}: {refused:?}");
     assert!(wrong.is_empty(), "ClickHouse {version}: {}\n{}", wrong.len(), wrong.join("\n"));
-    assert!(columns > 90 && rules > 15, "ClickHouse {version}: {columns} columns, {rules} rules");
+    assert!(columns > 90, "ClickHouse {version}: {columns} columns");
 }
 
 fn with_condition(sql: &str, condition: &str) -> Result<String, ConditionError> {

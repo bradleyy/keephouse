@@ -5,16 +5,15 @@ mod common;
 mod rebuild_meddler;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_trait::async_trait;
 use common::docs::documented_grants;
-use common::{Scene, When, Wire, node};
-use keephouse_core::sql::{Query, Rows, Sql};
-use keephouse_core::{Error, Node, Result};
+use common::{Scene, Verdict, When, is_one_of, node, tap};
+use keephouse_core::Error;
+use keephouse_core::sql::{Query, Sql};
 use keephouse_migrate::report::Event;
 use keephouse_migrate::{Goal, Request, Ruling};
-use rebuild_meddler::{COPIED, LIMITED, SWAPPING, meddle, rule, said, table_like};
+use rebuild_meddler::{COPIED, LIMITED, SWAPPING, apply, meddle, rule, said, table_like};
 use serde_json::Value;
 
 const OLD: &str = "CREATE TABLE t (id UInt64, sku String, day Date, note String) ENGINE = ReplicatedMergeTree \
@@ -189,49 +188,31 @@ async fn a_change_right_after_the_exchange_is_not_forgotten() {
     }
 }
 
-/// Servers that have no memory left for so many copies, before and after the exchange. Right before it,
-/// somebody inserts rows.
-struct Short {
-    wire: Wire,
-    left: AtomicUsize,
-    afterwards: usize,
-    swaps: AtomicBool,
-}
-
-#[async_trait]
-impl Sql for Short {
-    async fn query(&self, node: &Node, query: &Query) -> Result<Rows> {
-        self.wire.query(node, query).await
-    }
-
-    async fn execute(&self, to: &Node, query: &Query) -> Result<()> {
-        if query.sql.starts_with("EXCHANGE") && !self.swaps.swap(true, Ordering::SeqCst) {
-            let more = "INSERT INTO t SELECT number, 'late', toDate('2026-02-01'), 'late' FROM numbers(5000, 100)";
-            self.wire.execute(&node("ch1"), &Query::new(more)).await?;
-            self.left.store(self.afterwards, Ordering::SeqCst);
-        }
-        let less = |left: usize| left.checked_sub(1);
-        if query.sql.starts_with("INSERT INTO keephouse.`rebuild")
-            && self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok()
-        {
-            let message = "memory limit exceeded".to_owned();
-            return Err(Error::Sql { node: to.name.clone(), code: Some(241), message });
-        }
-        self.wire.execute(to, query).await
-    }
-}
-
 /// It is not the rows that are at fault, so nobody has to do anything about them.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn a_server_that_is_short_of_memory_is_asked_again() {
     let scene = old_table("rebuild_memory").await;
-    let run = async |left, afterwards| {
-        let mut target = scene.target(Arc::new(scene.wire()));
-        let left = AtomicUsize::new(left);
-        target.sql = Arc::new(Short { wire: scene.wire(), left, afterwards, swaps: AtomicBool::new(false) });
-        let engine = scene.engine_with(target, scene.options()).await;
-        engine.apply(&scene.set(), &Request::default(), None).await
+    // The servers have no memory left for so many copies, before and after the exchange. Right before it, somebody
+    // inserts rows.
+    let run = async |before, afterwards| {
+        let (left, swaps, wire) = (AtomicUsize::new(before), AtomicUsize::new(1), Arc::new(scene.wire()));
+        let short = tap(wire.clone(), move |to, query| {
+            if is_one_of(query, "EXCHANGE TABLES", &swaps) {
+                left.store(afterwards, Ordering::SeqCst);
+                let more = "INSERT INTO t SELECT number, 'late', toDate('2026-02-01'), 'late' FROM numbers(5000, 100)";
+                let wire = wire.clone();
+                return Verdict::Waits(Box::pin(async move {
+                    wire.execute(&node("ch1"), &Query::new(more)).await.unwrap();
+                }));
+            }
+            if is_one_of(query, "INSERT INTO keephouse.`rebuild", &left) {
+                let message = "memory limit exceeded".to_owned();
+                return Verdict::FailsBefore(Error::Sql { node: to.name.clone(), code: Some(241), message });
+            }
+            Verdict::Passes
+        });
+        apply(&scene, short).await
     };
     let count = "SELECT toUInt32(count()) FROM t";
     run(2, 2).await.unwrap();

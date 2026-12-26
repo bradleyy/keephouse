@@ -10,13 +10,16 @@ use keephouse_core::exec::Script;
 use keephouse_core::guard::{RemovalPolicy, permit_data_loss_of};
 use keephouse_core::plan::{Danger, OpCx, Step, StepState};
 use keephouse_core::sql::{Query, ident, literal};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Error, Node, NodeState, Refusal, Result, Topology};
 use keephouse_server::system;
 use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 
-use super::{Leaving, MINUTE, SECOND, Target, blocked_by, done_when, halt, leaving, patiently, refusals_of, until};
+use super::{
+    Leaving, MINUTE, SECOND, Target, blocked_by, despite_keeper_loss, done_when, halt, leaving, patiently, refusals_of,
+    until,
+};
 use crate::begin::OperationId;
 use crate::observe::{Listeners, PATIENCE, listeners, observe_removal, or_late, shard_peers};
 use crate::scale::is_half_made;
@@ -309,7 +312,7 @@ impl WaitQuiet {
             self.patience.as_secs() / 60,
             busy.len(),
             node.name,
-            busy.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            few(busy)
         );
         let refusal = Refusal::new("still-busy", reason);
         Err(halt(&self.id, refusal.with_fix("Wait for these queries or cancel them, then run the command again")))
@@ -452,7 +455,7 @@ pub(crate) const FLUSH_ERRORS: &str = "SELECT DISTINCT concat(database, '.', tab
      extract(exception, '\\\\(([A-Z_]+)\\\\)'), ')') AS why FROM system.asynchronous_insert_log \
      WHERE status = 'FlushError' AND flush_time >= now() - {secs:UInt64} ORDER BY why LIMIT 10";
 
-async fn lost_inserts(cx: &OpCx, node: &Node) -> Result<u64> {
+pub(crate) async fn lost_inserts(cx: &OpCx, node: &Node) -> Result<u64> {
     #[derive(Deserialize)]
     struct Lost {
         n: u64,
@@ -673,7 +676,7 @@ impl HandOver {
             let node = self.target.find(&topology)?.ok_or_else(|| self.target.missing())?;
             self.check(cx, &topology, node).await
         };
-        match patiently(look, blocked_by).await? {
+        match patiently(cx, &self.id, look, blocked_by).await? {
             StepState::Blocked(refusals) => Err(Error::Refused(refusals)),
             _ => cx.exec.put_file(node, HANDED_OVER, self.operation.as_str().as_bytes(), 0o644, "root:root").await,
         }
@@ -708,7 +711,7 @@ impl Step for HandOver {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        patiently(|| self.look(cx), blocked_by).await
+        patiently(cx, &self.id, || self.look(cx), blocked_by).await
     }
 
     async fn run(&self, cx: &OpCx) -> Result<()> {
@@ -762,5 +765,5 @@ async fn fetch_all(cx: &OpCx, peer: &Node, tables: &[system::Replica]) -> Result
 async fn sync(cx: &OpCx, on: &Node, table: &system::Replica, from: &str) -> Result<()> {
     let name = format!("{}.{}", ident(&table.database), ident(&table.table));
     let sync = Query::new(format!("SYSTEM SYNC REPLICA {name} LIGHTWEIGHT{from}")).with_timeout(10 * MINUTE);
-    cx.sql.execute(on, &sync).await
+    despite_keeper_loss(|| cx.sql.execute(on, &sync)).await
 }

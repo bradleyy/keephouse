@@ -108,7 +108,6 @@ expression: "report(&common::script(name))"
 26:1 ALTER TABLE v MODIFY QUERY SELECT a, ';' AS b FROM t
   Alter(Table) [v]
     ModifyQuery
-    reads [t]
   ALTER TABLE v<< ON CLUSTER 'new'>> MODIFY QUERY SELECT
 
 27:1 ALTER TABLE v MODIFY REFRESH EVERY 1 DAY
@@ -153,18 +152,17 @@ expression: "report(&common::script(name))"
     ReplacePartition
     MovePartition
     MovePartition
-    reads [u] [shop].[u]
   ALTER TABLE t<< ON CLUSTER 'new'>> ATTACH PARTITION ID
 
 34:1 ALTER TABLE t ATTACH PARTITION 1
   Alter(Table) [t]
     AttachPartition
-  cannot add ON CLUSTER: attaching on more than one replica can duplicate rows; run it on one replica of each shard
+  no ON CLUSTER
 
 35:1 ALTER TABLE t FETCH PARTITION tuple() FROM '/p;q'
   Alter(Table) [t]
     FetchPartition
-  cannot add ON CLUSTER: FETCH only downloads the parts to the node it runs on; run it on the one replica that will attach them
+  no ON CLUSTER
 
 36:1 ALTER TABLE t FREEZE WITH NAME 'x', UNFREEZE PARTITION 1 WITH NAME 'x'
   Alter(Table) [t]
@@ -178,11 +176,10 @@ expression: "report(&common::script(name))"
   ALTER TABLE t<< ON CLUSTER 'new'>> APPLY DELETED MASK 
 
 39:1 ALTER TABLE {db:Identifier}.t DROP COLUMN {c:Identifier}
-  Alter(Table) [{db}].[t]
-    DropColumn [{c}]
+  Other
   parameter db: Identifier
   parameter c: Identifier
-  LE {db:Identifier}.t<< ON CLUSTER 'new'>> DROP COLUMN {c:Iden
+  no ON CLUSTER
 
 41:1 ALTER TABLE t UPDATE update = 1, delete = 2 WHERE 1
   Alter(Table) [t]
@@ -190,9 +187,8 @@ expression: "report(&common::script(name))"
   ALTER TABLE t<< ON CLUSTER 'new'>> UPDATE update = 1, 
 
 42:1 ALTER TEMPORARY TABLE t ADD COLUMN a Int8
-  Alter(Table) [t] temporary
-    AddColumn [a]
-  cannot add ON CLUSTER: temporary tables and views exist in one session only
+  Temporary
+  no ON CLUSTER
 
 43:1 ALTER DATABASE shop MODIFY SETTING max_broken_tables_ratio = 1
   Alter(Database) [shop]

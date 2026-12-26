@@ -1,5 +1,4 @@
-//! Runs `kh node replace` again and again, and kills it once in every step. The tests of keephouse-docker do that on
-//! its machines.
+//! Runs a command again and again, and kills it once in every step. keephouse-docker uses this file too.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -7,16 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keephouse_core::event::{Event, EventSink};
-use keephouse_core::guard::RemovalPolicy;
 use keephouse_core::plan::OpCx;
 use keephouse_core::{Error, Refusal, Result};
-use keephouse_ops::begin::{Begun, OperationId};
-use keephouse_ops::replace::{self, Setup};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
-/// Also passes on which step starts and ends.
-struct Watch(Arc<dyn EventSink>, mpsc::UnboundedSender<Event>);
+/// Passes all events on to a test as well.
+pub struct Watch(pub Arc<dyn EventSink>, pub mpsc::UnboundedSender<Event>);
 
 impl EventSink for Watch {
     fn emit(&self, event: Event) {
@@ -27,23 +23,20 @@ impl EventSink for Watch {
 
 type Then = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Runs one replacement again and again, and kills it once in every step that it starts, after another delay
-/// each time. A step that is over before that is killed right at its end.
+/// Kills a command once in every step that it starts, after another delay each time. A step that is over before
+/// that is killed right at its end.
 pub struct Killer<'a> {
-    cx: Box<dyn Fn() -> OpCx + Send + Sync + 'a>,
-    setup: Setup<'a>,
-    operation: OperationId,
-    pub policy: RemovalPolicy,
+    cx: Box<dyn Fn() -> OpCx + 'a>,
     /// The steps that were killed, and whether they were still at work.
     pub killed: BTreeMap<String, bool>,
+    /// Never kill the last step. This is for a command that would begin anew after its end.
+    pub spares_the_end: bool,
     after: Vec<(&'static str, Then)>,
 }
 
 impl<'a> Killer<'a> {
-    pub fn new(cx: impl Fn() -> OpCx + Send + Sync + 'a, setup: Setup<'a>, node: &str) -> Self {
-        let operation = OperationId::new(replace::KIND, node).unwrap();
-        let (policy, killed) = (RemovalPolicy::default(), BTreeMap::new());
-        Self { cx: Box::new(cx), setup, operation, policy, killed, after: vec![] }
+    pub fn new(cx: impl Fn() -> OpCx + 'a) -> Self {
+        Self { cx: Box::new(cx), killed: BTreeMap::new(), spares_the_end: false, after: vec![] }
     }
 
     /// What happens in the cluster once a run was killed in this step, before the next one begins. It can end what held
@@ -53,37 +46,38 @@ impl<'a> Killer<'a> {
         self.after.push((step, Box::pin(then)));
     }
 
-    /// Without the lock, for which the next run would wait a minute each time.
-    pub async fn once(&self, events: mpsc::UnboundedSender<Event>) -> Result<()> {
-        let cx = (self.cx)();
-        let cx = OpCx { events: Arc::new(Watch(cx.events.clone(), events)), ..cx };
-        let topology = cx.cloud.topology(&cx.cluster).await?;
-        let begun = Begun { cx, operation: self.operation.clone(), topology, resumed: true };
-        let ready = replace::plan(&begun, self.policy, &self.setup).await?;
-        begun.execute(&ready.plan).await
-    }
-
-    /// Again as long as only the crowded host is in its way.
-    pub async fn patiently(&self, events: mpsc::UnboundedSender<Event>) -> Result<()> {
+    /// Once, and again as long as only the crowded host is in its way.
+    pub async fn patiently(
+        &self,
+        command: impl AsyncFn(OpCx) -> Result<()>,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Result<()> {
+        let once = async || {
+            let cx = (self.cx)();
+            command(OpCx { events: Arc::new(Watch(cx.events.clone(), events.clone())), ..cx }).await
+        };
         for _ in 0..12 {
-            match self.once(events.clone()).await {
+            match once().await {
                 Err(error) if is_crowded(&error) => eprintln!("---- {error} ----"),
                 ended => return ended,
             }
             sleep(Duration::from_secs(5)).await;
         }
-        self.once(events).await
+        once().await
     }
 
-    pub async fn run(&mut self) -> Result<()> {
+    pub async fn run(&mut self, command: impl AsyncFn(OpCx) -> Result<()>) -> Result<()> {
         let began = Instant::now();
         loop {
             let (sender, mut events) = mpsc::unbounded_channel();
             let (killed, held) = (&self.killed, self.after.iter().map(|(step, _)| *step).collect::<Vec<_>>());
+            let is_spared = |step: &str| self.spares_the_end && step.starts_with("mark-finished");
             let crash = async {
                 loop {
                     let step = match events.recv().await {
-                        Some(Event::StepStarted { step, .. }) if !killed.contains_key(&step) => step,
+                        Some(Event::StepStarted { step, .. }) if !killed.contains_key(&step) && !is_spared(&step) => {
+                            step
+                        }
                         Some(_) => continue,
                         None => std::future::pending().await,
                     };
@@ -124,7 +118,7 @@ impl<'a> Killer<'a> {
                     }
                     self.killed.insert(step, is_inside);
                 }
-                ended = self.patiently(sender) => return ended,
+                ended = self.patiently(&command, sender) => return ended,
             }
         }
     }
@@ -147,19 +141,19 @@ impl<'a> Killer<'a> {
     }
 }
 
-/// These servers are small and the Docker host is crowded. A query may not get its memory or no answer in time, and a look
-/// at the cluster can take too long to be relied on, or Keeper is without a leader for a moment. An operator who
-/// reads that runs the command again.
-fn is_crowded(error: &Error) -> bool {
+/// An operator who reads such an error waits a moment and runs the command again: the servers are small and the
+/// Docker host is crowded, so a query gets no memory or no answer in time, a look at the cluster takes too long to be
+/// relied on, or Keeper has no leader for a moment. And the tables of a test have only just been made.
+pub fn is_crowded(error: &Error) -> bool {
     match error {
         Error::Sql { code, .. } => *code == Some(241),
         // Of one question. A step that runs out of its own time is no such thing.
         Error::Timeout { what, .. } => what.starts_with("query "),
         Error::Refused(refusals) | Error::Halted { refusals, .. } => {
+            let rules = ["stale-observation", "keeper-quorum", "keeper-member-down", "ddl-running"];
+            let is_slow = |why: &str| why.contains("no answer within") || why.contains("waiting for Keeper");
             let no_memory = |r: &Refusal| r.rule == "not-emptied" && r.reason.contains("MEMORY_LIMIT_EXCEEDED");
-            let no_answer = |r: &Refusal| r.reason.contains("no answer within");
-            let rules = ["stale-observation", "keeper-quorum", "keeper-member-down"];
-            refusals.iter().all(|r| rules.contains(&r.rule.as_str()) || no_memory(r) || no_answer(r))
+            refusals.iter().all(|r| rules.contains(&r.rule.as_str()) || is_slow(&r.reason) || no_memory(r))
         }
         _ => false,
     }

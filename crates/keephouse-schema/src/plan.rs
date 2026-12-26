@@ -1,11 +1,9 @@
 //! Decides which statements bring the schema of one node up to that of another.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 
 use keephouse_core::sql::ident;
 use keephouse_core::{Error, Refusal, Result};
-use serde::{Deserialize, Serialize};
 
 use crate::definition::{self, Right};
 use crate::diff::hidden_value_differs;
@@ -41,41 +39,30 @@ fn why_not_replaced(engine: &str) -> &'static str {
 ///
 /// A table that reads from a queue, such as RabbitMQ or NATS, is created where it is missing. One that
 /// is there and differs is not replaced: it is in `left`, with the reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    pub source: String,
-    pub target: String,
     pub steps: Vec<Step>,
-    /// What no statement can put right without risk.
+    /// What no statement can put right without risk, and what only the target has if it acts by itself or lets
+    /// somebody in, such as a user or a materialized view.
     pub left: Vec<Left>,
-    /// What the target has and the source does not, and what does nothing by itself, such as a table.
-    pub extra: Vec<Left>,
     /// Tables a Replicated database still has to bring. Only the database can create them.
-    #[serde(skip)]
     pub(crate) awaited: BTreeSet<Key>,
-    /// `None` for everything.
-    #[serde(skip)]
-    chosen: Option<BTreeSet<Key>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
-    #[serde(flatten)]
     pub key: Key,
     pub statements: Vec<String>,
     /// The definition is read again just before it is sent, this time with its secrets.
     pub sends_secret: bool,
-    #[serde(skip)]
     pub(crate) how: How,
     /// The user or role this gives a right to, or takes one from.
-    #[serde(skip)]
     pub(crate) grantee: Option<Key>,
 }
 
 /// Something in which the target still differs from the source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Left {
-    #[serde(flatten)]
     pub key: Key,
     pub reason: String,
     pub fix: Option<String>,
@@ -239,41 +226,17 @@ impl Plan {
     /// Every reason not to copy at all: the nodes are not replicas of one shard, a version is too
     /// old, or a definition has a secret that cannot be sent.
     pub fn new(source: &Inventory, target: &Inventory, secrets: Secrets) -> Result<Self> {
-        Self::make(source, target, secrets, None)
-    }
-
-    /// The plan for `chosen` objects alone. Whatever else differs is not mentioned.
-    ///
-    /// A user or role brings its grants, and a grant stands for its user or role. A view brings its inner
-    /// table. Nothing else brings what it needs: without its database, a table is
-    /// [left](crate::Report::left).
-    ///
-    /// # Errors
-    /// As for [`Plan::new`], though only the secrets of chosen objects count.
-    pub fn only(source: &Inventory, target: &Inventory, secrets: Secrets, chosen: &BTreeSet<Key>) -> Result<Self> {
-        Self::make(source, target, secrets, Some(chosen))
-    }
-
-    pub(crate) fn make(
-        source: &Inventory,
-        target: &Inventory,
-        secrets: Secrets,
-        chosen: Option<&BTreeSet<Key>>,
-    ) -> Result<Self> {
         let mut refusals = mismatches(source, target);
-        let grantee = |key: &Key| source.get(key).or_else(|| target.get(key))?.grantee.clone();
         let mut planner = Planner {
             source,
             target,
-            chosen: chosen.map(|keys| keys.iter().map(|key| grantee(key).unwrap_or_else(|| key.clone())).collect()),
             steps: Vec::new(),
             left: Vec::new(),
-            extra: Vec::new(),
             awaited: BTreeSet::new(),
             moving: BTreeSet::new(),
         };
         planner.run();
-        let Planner { mut steps, mut left, extra, awaited, chosen, .. } = planner;
+        let Planner { mut steps, mut left, awaited, .. } = planner;
         steps.sort_by_key(|(rank, _)| *rank);
         left.sort_by(|a, b| a.key.cmp(&b.key));
         let steps: Vec<Step> = steps.into_iter().map(|(_, step)| step).collect();
@@ -281,23 +244,8 @@ impl Plan {
         if !refusals.is_empty() {
             return Err(Error::Refused(refusals));
         }
-        Ok(Self { source: source.node.clone(), target: target.node.clone(), steps, left, extra, awaited, chosen })
+        Ok(Self { steps, left, awaited })
     }
-
-    pub(crate) fn wants(&self, key: &Key) -> bool {
-        is_chosen(self.chosen.as_ref(), key)
-    }
-}
-
-/// What an earlier run set aside belongs to its table, and an inner table to its view.
-fn is_chosen(chosen: Option<&BTreeSet<Key>>, key: &Key) -> bool {
-    let Some(chosen) = chosen else { return true };
-    let whole = Key {
-        kind: if key.kind == Kind::InnerTable { Kind::MaterializedView } else { key.kind },
-        name: key.name.strip_suffix(SET_ASIDE).unwrap_or(&key.name).to_owned(),
-        ..key.clone()
-    };
-    chosen.contains(key) || chosen.contains(&whole)
 }
 
 fn mismatches(source: &Inventory, target: &Inventory) -> Vec<Refusal> {
@@ -360,11 +308,8 @@ fn unsendable(steps: &[Step], source: &Inventory, secrets: Secrets) -> Option<Re
 struct Planner<'a> {
     source: &'a Inventory,
     target: &'a Inventory,
-    /// `None` for everything.
-    chosen: Option<BTreeSet<Key>>,
     steps: Vec<(Rank, Step)>,
     left: Vec<Left>,
-    extra: Vec<Left>,
     awaited: BTreeSet<Key>,
     /// Names that get another object in this pass. The next one compares what is there then.
     moving: BTreeSet<Key>,
@@ -379,11 +324,7 @@ impl<'a> Planner<'a> {
                 && object.key.database.as_ref().is_some_and(|d| source.is_replicated_database(d));
             // Handled together: a Replicated database brings its own tables, and the lines of one
             // grantee depend on each other.
-            if is_from_database
-                || object.key.kind == Kind::Grant
-                || is_set_aside(object)
-                || self.is_moving(&object.key)
-                || !self.wants(&object.key)
+            if is_from_database || object.key.kind == Kind::Grant || is_set_aside(object) || self.is_moving(&object.key)
             {
                 continue;
             }
@@ -396,22 +337,6 @@ impl<'a> Planner<'a> {
         self.grants();
         self.set_aside();
         self.extras();
-        self.unknown();
-    }
-
-    fn wants(&self, key: &Key) -> bool {
-        is_chosen(self.chosen.as_ref(), key)
-    }
-
-    /// Chosen objects that the source does not have, unless the target has them and that is reported.
-    fn unknown(&mut self) {
-        let is_known = |key: &&Key| {
-            self.source.get(key).is_some() || self.left.iter().chain(&self.extra).any(|left| left.key == **key)
-        };
-        let unknown: Vec<Key> = self.chosen.iter().flatten().filter(|key| !is_known(key)).cloned().collect();
-        for key in unknown {
-            self.leave(&key, format!("{} does not have it", self.source.node), "Choose something that is there");
-        }
     }
 
     fn step(&mut self, rank: Rank, object: &Object, how: How) {
@@ -447,7 +372,6 @@ impl<'a> Planner<'a> {
                 || new.kind == Kind::InnerTable
                 || old.name.ends_with(SET_ASIDE)
                 || in_replicated
-                || !(self.wants(new) || self.wants(old))
                 || self.is_moving(new)
                 || self.is_moving(old)
             {
@@ -690,14 +614,11 @@ impl<'a> Planner<'a> {
     fn set_aside(&mut self) {
         let target = self.target;
         for object in target.objects.iter().filter(|object| is_set_aside(object)) {
-            if !self.is_moving(&object.key) && self.wants(&object.key) {
+            if !self.is_moving(&object.key) {
                 self.step(Rank::Proxy, object, How::DropAside);
             }
         }
         for key in target.detached.iter().filter(|key| key.name.ends_with(SET_ASIDE)) {
-            if !self.wants(key) {
-                continue;
-            }
             let name = table_name(key.database.as_deref().unwrap_or_default(), &key.name);
             self.as_shown(Rank::Proxy, key, vec![format!("ATTACH TABLE {name}")]);
         }
@@ -727,9 +648,7 @@ impl<'a> Planner<'a> {
                 |object: &&Object| target.get(&object.key).is_none_or(|other| other.normalized != object.normalized);
             let missing = source.objects.iter().filter(is_inside).filter(differs);
             let dropped = target.objects.iter().filter(is_inside).filter(|object| source.get(&object.key).is_none());
-            let awaited = missing.chain(dropped).map(|object| &object.key);
-            let awaited: Vec<Key> =
-                awaited.filter(|key| self.wants(&database.key) || self.wants(key)).cloned().collect();
+            let awaited: Vec<Key> = missing.chain(dropped).map(|object| object.key.clone()).collect();
             // If the target has something else under this name, that is reported and must go first.
             let can_join = target.get(&database.key).is_none_or(|other| other.normalized == database.normalized);
             if can_join && !awaited.is_empty() {
@@ -750,9 +669,6 @@ impl<'a> Planner<'a> {
         let everybody: BTreeSet<&Key> = everybody.filter_map(|object| object.grantee.as_ref()).collect();
         // A user or role that only the target has is reported as such.
         for who in everybody.into_iter().filter(|who| self.source.get(who).is_some()) {
-            if !self.wants(who) {
-                continue;
-            }
             self.rights_of(who, &lines(self.source, who), &lines(self.target, who));
         }
     }
@@ -894,19 +810,22 @@ impl<'a> Planner<'a> {
         std::iter::successors(Some(privilege), |name| parent(name)).take(10).any(|name| name == group)
     }
 
-    /// What only the target has. What acts by itself or lets somebody in must not go unnoticed;
-    /// tables, functions and the like just stay.
+    /// What only the target has, if it acts by itself or lets somebody in. Tables, functions and the like just
+    /// stay.
     fn extras(&mut self) {
+        const ACTS: [Kind; 7] = [
+            Kind::Role,
+            Kind::SettingsProfile,
+            Kind::User,
+            Kind::RowPolicy,
+            Kind::Quota,
+            Kind::MaterializedView,
+            Kind::Handler,
+        ];
         let (source, target) = (self.source, self.target);
-        for object in &target.objects {
+        for object in target.objects.iter().filter(|object| ACTS.contains(&object.key.kind)) {
             let key = &object.key;
-            let is_named_already = key.kind == Kind::Grant
-                || key.kind == Kind::InnerTable
-                || source.get(key).is_some()
-                || is_set_aside(object)
-                || self.is_moving(key)
-                || self.awaited.contains(key)
-                || !self.wants(key);
+            let is_named_already = source.get(key).is_some() || self.is_moving(key) || self.awaited.contains(key);
             // Its database is reported, or the object of the source that has its name.
             let is_part = key.kind >= Kind::Table
                 && key.database.as_ref().is_some_and(|d| {
@@ -920,23 +839,11 @@ impl<'a> Planner<'a> {
             if is_named_already || is_part {
                 continue;
             }
-            let rows = object.table.as_ref().filter(|table| table.has_own_data).and_then(|table| table.rows);
-            let rows = rows.filter(|rows| *rows > 0).map_or(String::new(), |rows| format!(", and it has {rows} rows"));
-            let extra = Left {
-                key: key.clone(),
-                reason: format!("{} does not have it{rows}", source.node),
-                fix: Some(format!("If it is not needed, run {} on {}", removal(object), target.node)),
-            };
-            let acts = [
-                Kind::Role,
-                Kind::SettingsProfile,
-                Kind::User,
-                Kind::RowPolicy,
-                Kind::Quota,
-                Kind::MaterializedView,
-                Kind::Handler,
-            ];
-            if acts.contains(&key.kind) { self.left.push(extra) } else { self.extra.push(extra) }
+            self.leave(
+                key,
+                format!("{} does not have it", source.node),
+                format!("If it is not needed, run {} on {}", removal(object), target.node),
+            );
         }
     }
 }
@@ -974,29 +881,6 @@ fn removal(object: &Object) -> String {
     }
 }
 
-impl fmt::Display for Plan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.steps.is_empty() && self.left.is_empty() {
-            writeln!(f, "Nothing is left to copy from {} to {}.", self.source, self.target)?;
-        }
-        for (i, statement) in self.steps.iter().flat_map(|step| &step.statements).enumerate() {
-            writeln!(f, "{:3}. {statement}", i + 1)?;
-        }
-        write_left(f, "Left", &self.left)?;
-        write_left(f, "Extra", &self.extra)
-    }
-}
-
-pub(crate) fn write_left(f: &mut fmt::Formatter<'_>, what: &str, left: &[Left]) -> fmt::Result {
-    left.iter().try_for_each(|left| {
-        write!(f, "{what}: {}: {}", left.key, left.reason)?;
-        match &left.fix {
-            Some(fix) => writeln!(f, ". {fix}"),
-            None => writeln!(f),
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,14 +888,21 @@ mod tests {
 
     fn statements(source: Vec<Object>, target: Vec<Object>) -> Vec<String> {
         let plan = Plan::new(&node("a", source), &node("b", target), Secrets::Send).unwrap();
-        assert_eq!(plan.left, [], "{plan}");
+        assert_eq!(plan.left, []);
         plan.steps.into_iter().flat_map(|step| step.statements).collect()
     }
 
     fn left(source: Object, target: Object) -> String {
         let plan = Plan::new(&node("a", vec![source]), &node("b", vec![target]), Secrets::Send).unwrap();
-        assert!(plan.steps.is_empty(), "{plan}");
-        plan.to_string()
+        assert_eq!(plan.steps, []);
+        told(&plan)
+    }
+
+    /// What is left, as an operator reads it.
+    fn told(plan: &Plan) -> String {
+        let line =
+            |left: &Left| format!("{}: {}. {}\n", left.key, left.reason, left.fix.as_deref().unwrap_or_default());
+        plan.left.iter().map(line).collect()
     }
 
     fn named(kind: Kind, text: &str) -> Object {
@@ -1150,89 +1041,14 @@ mod tests {
         }
     }
 
-    /// The other things that differ are neither touched nor mentioned.
-    #[test]
-    fn only_what_was_chosen_is_copied() {
-        let distributed =
-            |name: &str, ty: &str| table(name, &format!("(`a` {ty}) ENGINE = Distributed(main, db, x)"), None);
-        let null = |name: &str| table(name, "(`a` UInt8) ENGINE = Null", None);
-        let local = |ty: &str| table("local", &format!("(`a` {ty}) ENGINE = MergeTree ORDER BY a"), None);
-        let user = |name: &str| object(Key::new(Kind::User, name), &format!("CREATE USER {name}"));
-        let with_id = |object: Object| Object { uuid: Some("id".into()), ..object };
-        let inner = |ty: &str| object(Key::within(Kind::InnerTable, "db", "v"), &format!("CREATE TABLE x (a {ty})"));
-        let secret = "CREATE NAMED COLLECTION nc AS a = '[HIDDEN]'";
-        let source = node(
-            "a",
-            vec![
-                null("t"),
-                null("u"),
-                local("UInt8"),
-                distributed("d", "UInt8"),
-                with_id(null("new_name")),
-                object(Key::new(Kind::NamedCollection, "nc"), secret),
-                user("one"),
-                user("two"),
-                grant(Kind::User, "GRANT SELECT ON *.* TO one"),
-                grant(Kind::User, "GRANT SELECT ON *.* TO two"),
-                inner("UInt8"),
-            ],
-        );
-        let mut target = node(
-            "b",
-            vec![
-                local("UInt16"),
-                distributed("d.keephouse", "UInt16"),
-                with_id(null("old_name")),
-                null("extra"),
-                user("three"),
-                inner("UInt16"),
-            ],
-        );
-        target.detached.push(Key::within(Kind::Table, "db", "other.keephouse"));
-        // Without a choice, the password would refuse all of it.
-        assert!(Plan::new(&source, &target, Secrets::Avoid).is_err());
-        let table = |name: &str| Key::within(Kind::Table, "db", name);
-        let grant = Key::new(Kind::Grant, "GRANT SELECT ON *.* TO one");
-        for (chosen, statements, mentioned) in [
-            (vec![], vec![], vec![]),
-            (vec![table("t")], vec!["CREATE TABLE db.t (`a` UInt8) ENGINE = Null"], vec![]),
-            (
-                vec![Key::new(Kind::User, "one")],
-                vec!["CREATE USER one IN `local_directory`", "GRANT SELECT ON *.* TO one"],
-                vec![],
-            ),
-            (vec![grant], vec!["CREATE USER one IN `local_directory`", "GRANT SELECT ON *.* TO one"], vec![]),
-            (vec![table("new_name")], vec!["RENAME TABLE `db`.`old_name` TO `db`.`new_name`"], vec![]),
-            (vec![table("old_name")], vec!["RENAME TABLE `db`.`old_name` TO `db`.`new_name`"], vec!["old_name"]),
-            (vec![table("local")], vec![], vec!["local"]),
-            (vec![table("extra")], vec![], vec!["extra"]),
-            (vec![Key::new(Kind::User, "three")], vec![], vec!["three"]),
-            (vec![Key::within(Kind::MaterializedView, "db", "v")], vec![], vec!["v", "v"]),
-            // Neither node has it, and that must not look like success.
-            (vec![table("typo")], vec![], vec!["typo"]),
-        ] {
-            let plan = Plan::only(&source, &target, Secrets::Avoid, &chosen.iter().cloned().collect()).unwrap();
-            let found: Vec<&String> = plan.steps.iter().flat_map(|step| &step.statements).collect();
-            assert_eq!(found, statements, "{chosen:?}");
-            let found: Vec<&str> = plan.left.iter().chain(&plan.extra).map(|left| left.key.name.as_str()).collect();
-            assert_eq!(found, mentioned, "{chosen:?}: {plan}");
-        }
-        // What an earlier run left of a table belongs to it.
-        let plan = Plan::only(&source, &target, Secrets::Avoid, &[table("d")].into()).unwrap();
-        let keys: Vec<&str> = plan.steps.iter().map(|step| step.key.name.as_str()).collect();
-        assert_eq!(keys, ["d", "d.keephouse"], "{plan}");
-        let refused = Plan::only(&source, &target, Secrets::Avoid, &[Key::new(Kind::NamedCollection, "nc")].into());
-        assert!(refused.unwrap_err().to_string().contains("named collection nc"));
-    }
-
     #[test]
     fn a_missing_table_may_only_be_detached() {
         let mut target = node("b", vec![]);
         target.detached.push(Key::within(Kind::Table, "db", "t"));
         let source = node("a", vec![table("t", "(`a` UInt8) ENGINE = Null", None)]);
         let plan = Plan::new(&source, &target, Secrets::Avoid).unwrap();
-        assert!(plan.steps.is_empty(), "{plan}");
-        assert!(plan.to_string().contains("ATTACH TABLE `db`.`t`"), "{plan}");
+        assert!(plan.steps.is_empty(), "{plan:?}");
+        assert!(told(&plan).contains("ATTACH TABLE `db`.`t`"), "{plan:?}");
     }
 
     /// A run may be killed after any statement. The next one goes on from there.
@@ -1264,14 +1080,14 @@ mod tests {
         target.detached.push(Key::within(Kind::Table, "db", "t.keephouse"));
         let plan = Plan::new(&node("a", vec![new("t")]), &target, Secrets::Avoid).unwrap();
         assert_eq!(plan.steps[0].statements, ["ATTACH TABLE `db`.`t.keephouse`"]);
-        assert_eq!((plan.steps.len(), plan.left.len()), (1, 0), "{plan}");
+        assert_eq!((plan.steps.len(), plan.left.len()), (1, 0), "{plan:?}");
 
         // Not one of ours.
         let null = |name| table(name, "(`a` UInt8) ENGINE = Null", None);
         let plan =
             Plan::new(&node("a", vec![new("t")]), &node("b", vec![old("t"), null("t.keephouse")]), Secrets::Avoid);
         let plan = plan.unwrap();
-        assert!(plan.steps.is_empty() && plan.to_string().contains("the name db.t.keephouse is taken"), "{plan}");
+        assert!(plan.steps.is_empty() && told(&plan).contains("the name db.t.keephouse is taken"), "{plan:?}");
     }
 
     fn access(kind: Kind, name: &str) -> Object {
@@ -1400,22 +1216,19 @@ mod tests {
             all.map(|text| text.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect()
         };
         let empty = plan(source(), vec![]);
-        assert_eq!(words(&empty), ["CREATE ROLE", "GRANT SELECT", "CREATE USER", "GRANT INSERT"], "{empty}");
-        assert!(empty.left.is_empty(), "{empty}");
+        assert_eq!(words(&empty), ["CREATE ROLE", "GRANT SELECT", "CREATE USER", "GRANT INSERT"], "{empty:?}");
+        assert!(empty.left.is_empty(), "{empty:?}");
         // The role is there already, and the user is not.
         let role = plan(source(), vec![access(Kind::Role, "admin")]);
-        assert_eq!(words(&role), ["GRANT SELECT", "CREATE USER", "GRANT INSERT"], "{role}");
+        assert_eq!(words(&role), ["GRANT SELECT", "CREATE USER", "GRANT INSERT"], "{role:?}");
         // Both are there. Nothing can reach the role.
         let both = plan(source(), vec![access(Kind::User, "admin"), access(Kind::Role, "admin"), of_user.clone()]);
-        assert!(both.steps.is_empty(), "{both}");
-        assert_eq!(both.left.len(), 1, "{both}");
-        assert!(
-            both.to_string().contains("role admin: its rights differ, and b has a user of the same name"),
-            "{both}"
-        );
-        assert!(both.to_string().contains("ALTER ROLE `admin` RENAME TO"), "{both}");
+        assert!(both.steps.is_empty(), "{both:?}");
+        assert_eq!(both.left.len(), 1, "{both:?}");
+        assert!(told(&both).contains("role admin: its rights differ, and b has a user of the same name"), "{both:?}");
+        assert!(told(&both).contains("ALTER ROLE `admin` RENAME TO"), "{both:?}");
         let same = plan(source(), source());
-        assert!(same.steps.is_empty() && same.left.is_empty(), "{same}");
+        assert!(same.steps.is_empty() && same.left.is_empty(), "{same:?}");
 
         let mut with_policy = source();
         with_policy.push(object(
@@ -1423,8 +1236,8 @@ mod tests {
             "CREATE ROW POLICY p ON db.t FOR SELECT USING 1 TO admin",
         ));
         let unclear = plan(with_policy, source());
-        assert!(unclear.steps.is_empty(), "{unclear}");
-        assert!(unclear.to_string().contains("a user and a role of that name"), "{unclear}");
+        assert!(unclear.steps.is_empty(), "{unclear:?}");
+        assert!(told(&unclear).contains("a user and a role of that name"), "{unclear:?}");
     }
 
     #[test]
@@ -1442,14 +1255,11 @@ mod tests {
             object(Key::within(Kind::View, "old", "v"), "CREATE VIEW old.v AS SELECT 1"),
         ];
         let plan = plan(vec![], target);
-        assert!(plan.steps.is_empty(), "{plan}");
-        insta::assert_snapshot!(plan, @r"
-        Left: user gone: a does not have it. If it is not needed, run DROP USER `gone` on b
-        Left: row policy db.p ON a b: a does not have it. If it is not needed, run DROP ROW POLICY `p` ON `db`.`a b` on b
-        Left: materialized view db.mv: a does not have it. If it is not needed, run DROP VIEW `db`.`mv` SYNC on b
-        Extra: function f: a does not have it. If it is not needed, run DROP FUNCTION `f` on b
-        Extra: database old: a does not have it. If it is not needed, run DROP DATABASE `old` SYNC on b
-        Extra: table db.t: a does not have it, and it has 3 rows. If it is not needed, run DROP TABLE `db`.`t` SYNC on b
+        assert!(plan.steps.is_empty(), "{plan:?}");
+        insta::assert_snapshot!(told(&plan), @r"
+        user gone: a does not have it. If it is not needed, run DROP USER `gone` on b
+        row policy db.p ON a b: a does not have it. If it is not needed, run DROP ROW POLICY `p` ON `db`.`a b` on b
+        materialized view db.mv: a does not have it. If it is not needed, run DROP VIEW `db`.`mv` SYNC on b
         ");
     }
 
@@ -1496,10 +1306,10 @@ mod tests {
     fn a_name_that_something_else_has_is_reported() {
         let source = vec![view(Kind::View, "x", "CREATE VIEW db.x AS SELECT 1")];
         let plan = plan(source, vec![table("x", "(`a` UInt8) ENGINE = MergeTree ORDER BY a", None)]);
-        assert!(plan.steps.is_empty() && plan.extra.is_empty(), "{plan}");
+        assert!(plan.steps.is_empty(), "{plan:?}");
         assert_eq!(
-            plan.to_string(),
-            "Left: view db.x: b has a table with this name. If that one is not needed, run DROP TABLE `db`.`x` SYNC there, \
+            told(&plan),
+            "view db.x: b has a table with this name. If that one is not needed, run DROP TABLE `db`.`x` SYNC there, \
              and then this command again\n"
         );
     }
@@ -1511,10 +1321,10 @@ mod tests {
         let source = || node("a", vec![view(Kind::MaterializedView, "v", text), inner.clone()]);
         let target = node("b", vec![view(Kind::MaterializedView, "v", text)]);
         let plan = Plan::new(&source(), &target, Secrets::Avoid).unwrap();
-        assert!(plan.steps.is_empty() && plan.to_string().contains("its view exists without it"), "{plan}");
+        assert!(plan.steps.is_empty() && told(&plan).contains("its view exists without it"), "{plan:?}");
         // On an empty node the view creates it.
         let plan = Plan::new(&source(), &node("b", vec![]), Secrets::Avoid).unwrap();
-        assert!(plan.steps.len() == 1 && plan.left.is_empty(), "{plan}");
+        assert!(plan.steps.len() == 1 && plan.left.is_empty(), "{plan:?}");
     }
 
     #[test]
@@ -1531,11 +1341,6 @@ mod tests {
         // A CREATE would go to every replica of the database, not only to this one.
         let statements: Vec<&String> = plan.steps.iter().flat_map(|step| &step.statements).collect();
         assert_eq!(statements, ["SYSTEM SYNC DATABASE REPLICA `db`"]);
-        for (name, steps) in [("t", 1), ("other", 0)] {
-            let chosen = [Key::within(Kind::Table, "db", name)].into();
-            let plan = Plan::only(&source, &target, Secrets::Avoid, &chosen).unwrap();
-            assert_eq!(plan.steps.len(), steps, "{plan}");
-        }
         let left = crate::copy::left_over(&plan.steps[0], None, &plan.awaited, &target, false);
         assert!(left.reason.ends_with("the nodes still differ in table db.t"), "{}", left.reason);
 
@@ -1543,7 +1348,7 @@ mod tests {
         let mut target = with("b", vec![]);
         target.objects[0] = object(Key::new(Kind::Database, "db"), "CREATE DATABASE db ENGINE = Memory");
         let plan = Plan::new(&source, &target, Secrets::Avoid).unwrap();
-        assert!(plan.steps.is_empty(), "{plan}");
+        assert!(plan.steps.is_empty(), "{plan:?}");
         assert_eq!(plan.left.iter().map(|left| &left.key).collect::<Vec<_>>(), [&Key::new(Kind::Database, "db")]);
     }
 
@@ -1567,21 +1372,5 @@ mod tests {
         assert_eq!(refused(hidden, b(), Secrets::Send), ["secret-hidden"]);
         // One that is there already is no reason to stop.
         assert!(Plan::new(&a(), &node("b", vec![user.clone()]), Secrets::Avoid).unwrap().steps.is_empty());
-    }
-
-    #[test]
-    fn a_plan_reads_well() {
-        let source = vec![
-            table("t", "(`a` UInt8) ENGINE = Null", None),
-            table("u", "(`a` UInt8) ENGINE = MergeTree ORDER BY a", None),
-        ];
-        let target = vec![table("u", "(`b` UInt8) ENGINE = MergeTree ORDER BY b", None)];
-        let plan = Plan::new(&node("a", source), &node("b", target), Secrets::Avoid).unwrap();
-        insta::assert_snapshot!(plan, @r"
-          1. CREATE TABLE db.t (`a` UInt8) ENGINE = Null
-        Left: table db.u: its definition differs, and replacing it could lose rows. Change it on b by hand
-        ");
-        let nothing = Plan::new(&node("a", vec![]), &node("b", vec![]), Secrets::Avoid).unwrap();
-        assert_eq!(nothing.to_string(), "Nothing is left to copy from a to b.\n");
     }
 }

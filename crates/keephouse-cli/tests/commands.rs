@@ -14,18 +14,13 @@ use std::time::Duration;
 use common::{Does, FakeBackend, gap, node, planned, plans};
 use harness::{Kh, NobodyThere, SCREEN, Silent, Stream, keyboard};
 use keephouse_cli::backend::migrate::{Remedy, Undo};
-use keephouse_cli::backend::{Backend, Details, Made};
+use keephouse_cli::backend::{Details, Made, local};
 use keephouse_cli::terminal::Look;
 use keephouse_core::lease::lock_path;
 use keephouse_core::plan::Danger;
 use keephouse_core::{ExitCode, NodeId, Refusal};
 use keephouse_testkit::SimCluster;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-
-/// A version of kh with nothing behind it.
-struct NothingBuilt;
-
-impl Backend for NothingBuilt {}
 
 // Plans and consent
 
@@ -63,7 +58,7 @@ async fn colour_adds_nothing_that_words_do_not_say() {
     assert_eq!(console::strip_ansi_codes(&coloured), plain);
     assert!(plain.contains("CANNOT BE UNDONE"));
     for (flag, coloured) in [("", true), ("--no-color", false)] {
-        let ran = Kh { look, ..Kh::new(&NothingBuilt) }.run(&format!("status {flag}")).await;
+        let ran = Kh { look, ..Kh::new(&FakeBackend::default()) }.run(&format!("status {flag}")).await;
         assert_eq!(ran.err.contains('\u{1b}'), coloured, "{:?}", ran.err);
     }
 }
@@ -172,7 +167,7 @@ async fn without_a_terminal_or_flags_kh_refuses_and_says_which_flags() {
 }
 
 /// Every command that changes something.
-const CHANGES: [&str; 17] = [
+const CHANGES: [&str; 15] = [
     "node replace a",
     "node add --shard 1",
     "node remove a",
@@ -188,8 +183,6 @@ const CHANGES: [&str; 17] = [
     "migrate apply",
     "migrate down a",
     "migrate repair",
-    "local up",
-    "local down",
 ];
 
 #[tokio::test]
@@ -200,7 +193,6 @@ async fn no_command_destroys_anything_without_the_right_name() {
                 _ if on_a_node => "ch-1-2",
                 // The provider has forgotten its machine, so only the operator knows the name.
                 "node remove a" => "a",
-                "local up" | "local down" => "local",
                 _ => "prod",
             };
             for (flags, code) in [
@@ -535,7 +527,8 @@ async fn ctrl_c_as_the_first_step_is_looked_at_changes_nothing() {
 
 #[tokio::test]
 async fn ctrl_c_while_a_migration_file_is_written_does_not_claim_that_nothing_changed() {
-    for command in ["migrate new x", "migrate make --schema /dev/null"] {
+    let dir = tempfile::tempdir().unwrap();
+    for command in [format!("migrate new x --dir {}", dir.path().display()), "migrate make --schema /dev/null".into()] {
         // While the backend writes the file, and while its name is printed.
         for hangs in [true, false] {
             let (sender, signals) = keyboard();
@@ -546,9 +539,8 @@ async fn ctrl_c_while_a_migration_file_is_written_does_not_claim_that_nothing_ch
                 out.ctrl_c_at = Some(("Wrote", sender))
             }
             let made = Made { draft: common::draft(), file: Some("0003_x.sql".into()) };
-            let new_file = Some("0003_x.sql".into());
-            let backend = FakeBackend { hangs, new_file, made: Some(made), ..FakeBackend::default() };
-            let ran = Kh { out, signals, ..Kh::new(&backend) }.run(command).await;
+            let backend = FakeBackend { hangs, made: Some(made), ..FakeBackend::default() };
+            let ran = Kh { out, signals, ..Kh::new(&backend) }.run(&command).await;
             assert_eq!(ran.code, ExitCode::Failure);
             assert!(ran.err.contains("file may have been written"), "{command}: {}", ran.err);
         }
@@ -774,7 +766,8 @@ async fn a_lock_that_stays_behind_is_said() {
 
 #[tokio::test]
 async fn each_command_reaches_the_backend_with_its_values() {
-    let backend = FakeBackend { comparison: Some(common::comparison(vec![])), ..FakeBackend::default() };
+    let backend =
+        FakeBackend { comparison: Some(common::comparison(vec![])), local: Some(vec![]), ..FakeBackend::default() };
     for line in [
         "node replace a --accept-unknown-parts",
         "node remove a --accept-unreplicated-loss",
@@ -801,14 +794,14 @@ async fn each_command_reaches_the_backend_with_its_values() {
         "migrate repair --plan",
         "local up",
         "local up --shards 2 --replicas 3 --keepers 3 --version 26.3",
-        "local down --cluster prod",
+        "local down --cluster prod --yes",
         "migrate settle 0002_x --step 3 --done",
         "migrate settle 0002_x --not-run --database shop",
     ] {
         let ran = Kh::new(&backend).run(line).await;
         assert_eq!(ran.code, ExitCode::Ok, "{line}: {}", ran.err);
     }
-    // These only read, and nobody prepared an answer.
+    // These only read, and nobody prepared an answer that is good news.
     for line in [
         "status",
         "doctor",
@@ -816,8 +809,6 @@ async fn each_command_reaches_the_backend_with_its_values() {
         "backup list --location s3://b/x",
         "backup list --location s3://b/x --from-cluster old",
         "backup verify old --location s3://b/x",
-        "backup verify old --location s3://b/x --contents",
-        "migrate new x --dir ch",
         "migrate make --schema /dev/null",
         "migrate make x --schema /dev/null --renamed a=b --renamed c.d=e --dropped f --check",
         "migrate plan",
@@ -835,14 +826,13 @@ async fn each_command_reaches_the_backend_with_its_values() {
 
 #[tokio::test]
 async fn migration_files() {
-    let backend = FakeBackend {
-        new_file: Some("migrations/0003_x.sql".into()),
-        made: Some(Made { draft: common::draft(), file: Some("migrations/0003_x.sql".into()) }),
-        ..FakeBackend::default()
-    };
-    assert_eq!(Kh::new(&backend).run("migrate new x").await.out, "Wrote migrations/0003_x.sql\n");
-    let json = Kh::new(&backend).run("migrate new x --json").await.out;
-    assert_eq!(json, "{\"format\":1,\"file\":\"migrations/0003_x.sql\"}\n");
+    let made = Made { draft: common::draft(), file: Some("migrations/0003_x.sql".into()) };
+    let backend = FakeBackend { made: Some(made), ..FakeBackend::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().display();
+    let new = async |line: &str| Kh::new(&backend).run(&format!("migrate new {line} --dir {dir}")).await.out;
+    assert_eq!(new("a").await, format!("Wrote {dir}/0001_a.sql\n"));
+    assert_eq!(new("b --json").await, format!("{{\"format\":1,\"file\":\"{dir}/0002_b.sql\"}}\n"));
 
     let ran = Kh { look: SCREEN, ..Kh::new(&backend) }.run("migrate make --schema /dev/null").await;
     insta::assert_snapshot!(ran.out);
@@ -974,41 +964,39 @@ async fn the_database_of_migrations_comes_from_the_config() {
 
 #[tokio::test]
 async fn local_up_says_how_to_use_the_cluster() {
-    let backend = FakeBackend::default().step("up", "Start 3 containers", Danger::Reversible, Does::Works);
-    let ran = Kh { look: SCREEN, ..Kh::new(&backend) }.run("local up --yes").await;
+    let backend = FakeBackend::default();
+    let ran = Kh { look: SCREEN, ..Kh::new(&backend) }.run("local up").await;
     assert_eq!(ran.code, ExitCode::Ok);
     insta::assert_snapshot!(ran.out);
-    let ran = Kh::new(&backend).run("local up --plan").await;
-    assert!(!ran.out.contains("[clusters.local]"), "there is no such cluster yet: {}", ran.out);
-    let ran = Kh::new(&backend).run("local up --plan --shards 2 --version 26.3").await;
-    assert!(ran.out.starts_with("Plan for cluster local: start it in Docker with --shards 2 --version 26.3\n"));
 }
 
 #[tokio::test]
-async fn what_is_not_built_yet_never_looks_like_success() {
-    let reading = [
-        "status",
-        "doctor",
-        "doctor --list",
-        "node replace a --plan",
-        "node remove a --yes --confirm a",
-        "backup list --location x",
-        "backup verify a --location x",
-        "migrate new a",
-        "migrate make --schema /dev/null",
-        "migrate plan",
-        "migrate status",
-        "migrate check",
-        "migrate repair --plan",
-        "migrate settle a --done",
-        "local status",
-    ];
-    for line in reading.into_iter().chain(CHANGES) {
-        let run = async |flags: &str| Kh::new(&NothingBuilt).run(&format!("{line} {flags}")).await;
-        let ran = run("").await;
-        assert_eq!((ran.code, ran.out.as_str()), (ExitCode::Failure, ""), "{line}");
-        assert!(ran.err.contains("cannot do that yet"), "{line}: {}", ran.err);
-        let json = run("--json").await;
-        assert!(json.out.contains(r#""exit_code":1"#), "{line}: {}", json.out);
+async fn a_local_cluster_goes_only_after_a_yes() {
+    let local = |name| local::LocalNode {
+        node: node(name, "1"),
+        health: local::Health::Healthy,
+        http_port: None,
+        native_port: None,
+    };
+    let destroyed = r#"{"destroyed":["ch-1-1","ch-1-2"]}"#;
+    for (flags, typed, code, words) in [
+        ("", None, ExitCode::Refused, "then pass --yes"),
+        ("--json", None, ExitCode::Refused, "then pass --yes"),
+        ("", Some("no\n"), ExitCode::Refused, "you did not say yes"),
+        ("--yes --plan", None, ExitCode::Refused, "`kh local down` has no plan to show"),
+        ("", Some("yes\n"), ExitCode::Ok, "with all its data: ch-1-1, ch-1-2."),
+        ("--yes", None, ExitCode::Ok, "with all its data: ch-1-1, ch-1-2."),
+        ("--yes --json", None, ExitCode::Ok, destroyed),
+    ] {
+        let backend = FakeBackend { local: Some(vec![local("ch-1-1"), local("ch-1-2")]), ..FakeBackend::default() };
+        let kh = Kh::new(&backend);
+        let ran = if let Some(typed) = typed { kh.typing(typed) } else { kh }.run(&format!("local down {flags}")).await;
+        assert_eq!(ran.code, code, "{flags} {typed:?}: {}", ran.err);
+        let said = (ran.out + &ran.err).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(words), "{flags} {typed:?}: {said}");
+        let gone = backend.asked.lock().unwrap().iter().any(|asked| asked.contains("local down"));
+        assert_eq!(gone, code == ExitCode::Ok, "{flags} {typed:?}");
     }
+    let ran = Kh::new(&FakeBackend::default()).run("local up --plan").await;
+    assert_eq!(ran.code, ExitCode::Refused);
 }

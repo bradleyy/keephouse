@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::route::label;
 
-const UNKNOWN_TABLE: i32 = 60;
+pub(crate) const UNKNOWN_TABLE: i32 = 60;
+pub(crate) const UNKNOWN_DATABASE: i32 = 81;
 pub(crate) const NOT_ENOUGH_PRIVILEGES: i32 = 497;
 
 /// The oldest server that a migration may change.
@@ -432,11 +433,9 @@ impl Cluster {
         Err(last)
     }
 
-    /// Ask one server. After its time a question is not cancelled, because a server that hangs takes as long again to
-    /// answer that. It ends by itself a few seconds later.
-    ///
-    /// A program that was stopped for a while, or whose computer slept, finds that its question has expired. That says
-    /// nothing about the server, so it asks once more.
+    /// Ask one server. A question that takes too long is not cancelled, because a server that hangs would not answer
+    /// that either. After this program itself was stopped for a while, an expired question says nothing about the
+    /// server, so it asks once more.
     async fn look(&self, node: &Node, query: &Query) -> Result<Rows> {
         let ask = async || {
             tokio::time::timeout(query.timeout, self.sql.query(node, query)).await.unwrap_or_else(|_| {
@@ -479,10 +478,7 @@ impl Cluster {
         matches!(self.ask(&query).await, Err(Error::Sql { code: Some(REFUSED), .. }))
     }
 
-    /// Give a statement to one host.
-    ///
-    /// # Errors
-    /// Also when there is no connection to that host.
+    /// Give a statement to one host, if there is a connection to it.
     pub(crate) async fn tell_host(&self, host: usize, query: &Query) -> Result<()> {
         match self.hosts[host].node {
             Some(node) => self.sql.execute(&self.nodes[node], query).await,
@@ -595,9 +591,6 @@ impl Cluster {
     }
 
     /// What stops a change on these hosts, whatever the change is.
-    ///
-    /// # Errors
-    /// When the hosts cannot be asked at all.
     pub(crate) async fn obstacles(&self) -> Result<Vec<Refusal>> {
         let mut look = Look::default().select(
             "SELECT 'shared', '', toString(count()) FROM system.replicas WHERE total_replicas > 1 \

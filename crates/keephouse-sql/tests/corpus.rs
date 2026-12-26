@@ -6,19 +6,12 @@ mod common;
 
 use std::fmt::Write;
 
-use keephouse_sql::{Description, Kind, LexError, Lexer, Name, ObjectName, Statement, Token, TokenKind, split};
-
-fn name(name: &Name) -> String {
-    match name {
-        Name::Plain(text) => text.clone(),
-        Name::Parameter(text) => format!("{{{text}}}"),
-    }
-}
+use keephouse_sql::{Description, Kind, LexError, Lexer, ObjectName, Statement, Token, TokenKind, split};
 
 fn object(object: &ObjectName) -> String {
     match &object.database {
-        Some(database) => format!("[{}].[{}]", name(database), name(&object.name)),
-        None => format!("[{}]", name(&object.name)),
+        Some(database) => format!("[{database}].[{}]", object.name),
+        None => format!("[{}]", object.name),
     }
 }
 
@@ -29,37 +22,24 @@ fn describe(d: &Description) -> String {
         out += " ->";
         d.new_names.iter().for_each(|t| out += &format!(" {}", object(t)));
     }
-    for (flag, word) in [
-        (d.or_replace, "or_replace"),
-        (d.temporary, "temporary"),
-        (d.if_exists, "if_exists"),
-        (d.if_not_exists, "if_not_exists"),
-    ] {
+    for (flag, word) in [(d.or_replace, "or_replace"), (d.if_exists, "if_exists"), (d.if_not_exists, "if_not_exists")] {
         out += &if flag { format!(" {word}") } else { String::new() };
     }
     out += &d.engine.as_ref().map(|e| format!(" engine={e}")).unwrap_or_default();
     out += &d.on_cluster.as_ref().map(|c| format!(" cluster={c}")).unwrap_or_default();
     for c in &d.commands {
         out += &format!("\n    {:?}", c.kind);
-        out += &c.name.as_ref().map(|n| format!(" [{}]", name(n))).unwrap_or_default();
-        out += &c.new_name.as_ref().map(|n| format!(" -> [{}]", name(n))).unwrap_or_default();
+        out += &c.name.as_ref().map(|n| format!(" [{n}]")).unwrap_or_default();
+        out += &c.new_name.as_ref().map(|n| format!(" -> [{n}]")).unwrap_or_default();
         out += if c.if_exists { " if_exists" } else { "" };
         out += if c.if_not_exists { " if_not_exists" } else { "" };
-    }
-    if !d.reads.sources.is_empty() || !d.reads.unclear.is_empty() {
-        out += "\n    reads";
-        d.reads.sources.iter().for_each(|s| out += &format!(" {}", object(&s.name)));
-        out += if d.reads.unclear.is_empty() { "" } else { " and what is unclear" };
     }
     out
 }
 
 /// The changed part of the text in `<<` and `>>`, with a little of what is around it.
 fn rewrite(statement: &Statement<'_>) -> String {
-    let new = match statement.with_on_cluster("new") {
-        Ok(new) => new,
-        Err(error) => return error.to_string(),
-    };
+    let Ok(new) = statement.with_on_cluster("new") else { return "no ON CLUSTER".to_owned() };
     let old = statement.text;
     let start = new.find("ON CLUSTER 'new'").map_or_else(|| new.find("'new'").unwrap(), |n| n - 1);
     let start = if old.starts_with(&new[..start]) { start } else { new.find("'new'").unwrap() };
@@ -88,7 +68,8 @@ fn report(script: &str) -> String {
 
 #[test]
 fn corpus() {
-    for name in common::SCRIPTS {
+    // The servers check the places in `system`.
+    for name in common::SCRIPTS.into_iter().filter(|name| *name != "system") {
         insta::assert_snapshot!(name, report(&common::script(name)));
     }
 }
@@ -216,24 +197,47 @@ fn rows_end_at_a_blank_line() {
     assert_eq!(rows("INSERT INTO shop.format VALUES (1); INSERT INTO format VALUES (2)"), [None, None]);
 }
 
-/// An operator who does what these say must not end up with rows that are stored twice.
+/// On more than one node, these would store rows twice or fail half way.
 #[test]
-fn refusals_give_safe_advice() {
-    let refusal = |sql: &str| split(sql).unwrap()[0].with_on_cluster("c").unwrap_err().to_string();
-    for sql in ["ALTER TABLE t ATTACH PARTITION 1", "ALTER TABLE t ON CLUSTER d ATTACH PART 'x'"] {
-        assert!(refusal(sql).ends_with("run it on one replica of each shard"), "{}", refusal(sql));
+fn the_clause_is_refused() {
+    for sql in [
+        "ALTER TABLE t ATTACH PARTITION 1",
+        "ALTER TABLE t ON CLUSTER d ATTACH PART 'x'",
+        "ALTER TABLE t FETCH PARTITION 1 FROM '/x', DROP COLUMN a",
+        "CREATE TABLE a CLONE AS b",
+        "INSERT INTO t SELECT 1",
+        "WITH 1 AS q INSERT INTO t SELECT q",
+        "SELECT 1",
+        "CREATE TEMPORARY TABLE x (a Int8)",
+        "CREATE OR REPLACE TEMPORARY TABLE x (a Int8)",
+        "KILL MUTATION WHERE 1",
+        "SYSTEM RELOAD",
+        "SYSTEM REFRESH VIEW v",
+        "SYSTEM STOP REPLICATED VIEW v",
+        "SYSTEM SHUTDOWN",
+        "SYSTEM FUTURE COMMAND",
+    ] {
+        assert!(split(sql).unwrap()[0].with_on_cluster("c").is_err(), "{sql}");
     }
-    let sql = "ALTER TABLE t FETCH PARTITION 1 FROM '/x', ATTACH PARTITION 1";
-    assert!(refusal(sql).ends_with("run it on one replica of each shard"));
-    let sql = "ALTER TABLE t FETCH PARTITION 1 FROM '/x'";
-    assert!(refusal(sql).ends_with("run it on the one replica that will attach them"));
-    let sql = "CREATE TABLE a CLONE AS b";
-    assert!(refusal(sql).ends_with("then copy the rows on one replica of each shard"));
-    for sql in ["INSERT INTO t SELECT 1", "WITH 1 AS q INSERT INTO t SELECT q"] {
-        assert!(refusal(sql).ends_with("run the INSERT on one replica and not on each node"));
-    }
-    for sql in ["SELECT 1", "SET a = 1", "USE d", "SYSTEM STOP VIEWS"] {
-        assert!(!refusal(sql).contains("each node"), "{}", refusal(sql));
+}
+
+#[test]
+fn system_commands_take_the_clause_after_their_words() {
+    for sql in [
+        "SYSTEM FLUSH LOGS|",
+        "SYSTEM SYNC REPLICA| shop.replica LIGHTWEIGHT",
+        "SYSTEM DROP REPLICA| 'r1' FROM TABLE t",
+        "SYSTEM STOP MERGES| ON VOLUME policy.volume",
+        "SYSTEM RELOAD DICTIONARY| `dictionary`",
+        "SYSTEM STOP MERGES| logs",
+        "SYSTEM FLUSH DISTRIBUTED| logs.events",
+        "SYSTEM DROP FORMAT SCHEMA CACHE FOR Protobuf",
+        "SYSTEM DROP QUERY CACHE TAG 'x'|",
+        "SYSTEM DROP FILESYSTEM CACHE 'x'|",
+        "SYSTEM DROP DISTRIBUTED CACHE CONNECTIONS|",
+    ] {
+        let expected = sql.contains('|').then(|| sql.replace('|', " ON CLUSTER 'c'"));
+        assert_eq!(split(&sql.replace('|', "")).unwrap()[0].with_on_cluster("c").ok(), expected, "{sql}");
     }
 }
 
@@ -282,16 +286,15 @@ fn unknown_syntax_is_other() {
         "DROP TABLE 't'",
         "DROP TABLE a ON CLUSTER c ON CLUSTER d",
         "DROP TABLE a ON CLUSTER {c:Identifier}",
+        "DROP TABLE {t:Identifier}",
         "CREATE SOMETHING t",
         "CREATE TABLE",
         "CREATE TABLE ``",
         r"CREATE TABLE `\xff`",
         "CREATE WINDOW VIEW v AS SELECT 1",
-        "CREATE TEMPORARY DATABASE d",
         "REPLACE VIEW v AS SELECT 1",
         "CREATE TABLE a (x Int8) ENGINE = Null PARALLEL WITH CREATE TABLE b (x Int8) ENGINE = Null",
         "TRUNCATE TABLE a, b",
-        "DETACH TABLE a, b",
         "CREATE DEFINER = u TABLE t (a Int8) ENGINE = Null",
         "ALTER TABLE t",
         "ALTER TABLE t FUTURE COLUMN a",
@@ -302,10 +305,7 @@ fn unknown_syntax_is_other() {
         "ALTER TABLE t (DROP COLUMN a, DROP COLUMN b)",
         "ALTER DATABASE d ADD COLUMN a Int8",
         "ALTER VIEW v DROP COLUMN a",
-        "SYSTEM FUTURE COMMAND ON CLUSTER c",
         "RENAME TABLE a TO b, c",
-        "KILL SOMETHING WHERE 1",
-        "BACKUP TABLE to TO Disk('a', 'b')",
         "EXECUTE AS ann DROP TABLE t",
         "`DROP` TABLE t",
         "DROP `TABLE` t",
@@ -314,7 +314,6 @@ fn unknown_syntax_is_other() {
         "EXCHANGE TABLES a AND b FUTURE",
         "DROP USER u FUTURE",
         "UNDROP TABLE t FUTURE",
-        "USE a b",
         "GRANT ON CLUSTER c SELECT ON t TO u ON CLUSTER d",
         "SET DEFAULT ROLE ON CLUSTER c r TO ann ON CLUSTER d",
         "1",

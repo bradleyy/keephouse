@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::{Query, ident};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, few};
 use keephouse_core::{Node, NodeState, Result};
-use keephouse_schema::{Difference, Inventory, Key, Kind, Secrets, diff};
+use keephouse_schema::{Inventory, Key, Kind, Secrets};
 use keephouse_server::system;
 use serde::Deserialize;
 
 use super::catalogue::Backup;
 use super::create::databases;
-use super::store::{Item, Start, Store};
+use super::store::{Item, Store};
 use crate::observe::keeps_rows_alone;
 
 /// Rows for other shards that a server could not pass on.
@@ -26,16 +26,16 @@ pub(super) const DETACHED_PARTS: &str = "SELECT DISTINCT database, table FROM sy
         'mutate-not-byte-identical', 'attaching', 'deleting', 'delete_tmp', 'tmp-fetch') ORDER BY database, table";
 
 /// The newest version of ClickHouse in the cluster, and what is not in the backup, one sentence each.
-/// `starts` has for each shard what was known when its backup began.
+/// `makers` are the servers that made it, by shard, and `notes` is what was known before.
 pub(super) async fn missing(
     cx: &OpCx,
     store: &Store<'_>,
     backup: &Backup,
-    starts: &BTreeMap<String, Start>,
+    makers: &BTreeMap<String, String>,
+    mut notes: Vec<String>,
 ) -> Result<(String, Vec<String>)> {
     let begun = backup.covers().unwrap_or(backup.finished);
     let since_begin = u64::try_from(backup.finished.duration_since(begun).as_secs()).unwrap_or_default();
-    let mut notes = Vec::new();
     let mut versions = BTreeSet::new();
     let topology = cx.cloud.topology(&cx.cluster).await?;
     for (shard, nodes) in topology.shards() {
@@ -59,18 +59,10 @@ pub(super) async fn missing(
         for (_, seen) in &asked {
             versions.insert((version(&seen.server.version), seen.server.version.clone()));
         }
-        let start = starts.get(shard);
-        match start {
-            Some(start) => notes.extend(start.notes.iter().cloned()),
-            None => notes.push(format!(
-                "nothing says how the backup of shard {shard} began, so rows that waited on a server may not be in it"
-            )),
-        }
         // Of two servers with rows in the same local table, at least one is not in the backup.
-        let maker = start.map(|start| start.server.as_str());
+        let maker = makers.get(shard).map(String::as_str);
         notes.extend(asked.iter().flat_map(|(node, seen)| seen.notes(&node.name, maker, since_begin)));
         notes.extend(unsaved(&asked, &items));
-        notes.extend(differences(asked.into_iter().map(|(_, seen)| seen.inventory).collect(), shard, maker));
     }
     notes.sort();
     notes.dedup();
@@ -103,7 +95,7 @@ impl Seen {
             system::server(sql, node),
             system::tables(sql, node),
             databases(cx, node),
-            Inventory::read(sql, node, Secrets::Send),
+            Inventory::read(sql, node, Secrets::Avoid),
             names(STUCK),
             names(DETACHED_PARTS)
         )?;
@@ -159,7 +151,7 @@ fn unsaved(asked: &[(&Node, Seen)], items: &[Item]) -> Vec<String> {
             // The parts of a time series are `name (part)`.
             Kind::InnerTable => (database(key), key.name.split(" (").next().unwrap_or_default()),
             Kind::Table | Kind::Dictionary | Kind::View | Kind::MaterializedView => (database(key), &key.name),
-            // Those are in one table for all of them. What it lacks is found by comparing the servers.
+            // Those are in one table for all of them. `kh doctor` compares them between the servers.
             _ => return true,
         })
     };
@@ -177,50 +169,6 @@ fn unsaved(asked: &[(&Node, Seen)], items: &[Item]) -> Vec<String> {
             .to_owned()
     });
     notes.chain(why).collect()
-}
-
-/// What only servers have that did not make the backup, such as a user that was created on one of them.
-fn differences(mut inventories: Vec<Inventory>, shard: &str, maker: Option<&str>) -> Vec<String> {
-    if inventories.len() < 2 {
-        return vec![];
-    }
-    let Some(at) = inventories.iter().position(|i| Some(i.node.as_str()) == maker) else {
-        return vec![format!(
-            "the server that made the backup of shard {shard} could not be asked, so it is not known whether it had \
-             every user and right"
-        )];
-    };
-    inventories.swap(0, at);
-    let maker = inventories[0].node.clone();
-    let (mut lacks, mut differ, mut apart) = (Vec::new(), Vec::new(), Vec::new());
-    for drift in diff(&inventories).drift {
-        let is_table = (Kind::Database..=Kind::InnerTable).contains(&drift.key.kind);
-        match drift.difference {
-            Difference::Missing { present_on: on, .. } | Difference::Extra { on } => {
-                if !is_table && !on.contains(&maker) {
-                    lacks.push((on, drift.key.to_string()));
-                }
-            }
-            Difference::Definition { .. } => differ.push(drift.key.to_string()),
-            Difference::SeparateReplicaSets { .. } => apart.push(drift.key.to_string()),
-            _ => {}
-        }
-    }
-    let mut notes: Vec<_> = grouped(lacks)
-        .map(|(on, what)| format!("{maker} made the backup, and only {on} has: {}", few(&what)))
-        .collect();
-    if !differ.is_empty() {
-        let what = few(&differ);
-        notes
-            .push(format!("not the same on every server of shard {shard}, and the backup has that of {maker}: {what}"));
-    }
-    if !apart.is_empty() {
-        let what = few(&apart);
-        notes.push(format!(
-            "the servers of shard {shard} do not share the rows, and the backup has those of {maker}: {what}"
-        ));
-    }
-    notes
 }
 
 /// The same for several names, by the servers that they are on.
@@ -246,13 +194,6 @@ pub(super) fn version(text: &str) -> Vec<u32> {
 
 pub(super) fn table(database: &str, name: &str) -> String {
     format!("{}.{}", ident(database), ident(name))
-}
-
-pub(super) fn few(names: &[String]) -> String {
-    const SHOWN: usize = 5;
-    let more = names.len().saturating_sub(SHOWN);
-    let shown = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
-    if more == 0 { shown } else { format!("{shown} and {more} more") }
 }
 
 /// An answer of a server is cut when it is too long, and then nobody could read the entry.

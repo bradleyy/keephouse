@@ -1,8 +1,7 @@
 //! Definitions compared between nodes: tables, views, functions, and who may do what.
 //!
-//! Changed passwords stay unseen: ClickHouse does not show them, and asking for them would leave them in
-//! the logs of whatever carries the commands. Every user has one, so the check of users says so in its
-//! description. Of tables only a few do, and those are named.
+//! Changed passwords stay unseen: ClickHouse does not show them, and asking would leave them in the logs of whatever
+//! carries the commands. The check of users says so, and tables with one are named.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,7 +9,6 @@ use keephouse_core::Phase;
 use keephouse_core::check::{Finding, Severity};
 use keephouse_schema::{Difference, Drift, Inventory, Key, Kind, Variant, diff};
 
-use super::ddl;
 use super::facts::Look;
 use super::{Seen, finding, is_temporary};
 use crate::Gaps;
@@ -44,20 +42,22 @@ async fn compare(look: &Look<'_>, wanted: fn(Kind) -> bool) -> (Vec<Finding>, Ve
     let in_service = answers.into_iter().filter(|(node, _)| node.phase != Phase::Joining);
     let inventories: Vec<Inventory> = in_service.map(|(_, inventory)| (*inventory).clone()).collect();
     let shards: BTreeMap<_, _> = inventories.iter().map(|i| (i.node.clone(), i.shard.clone())).collect();
-    let versions: Versions = inventories.iter().map(|i| (i.node.clone(), i.version.clone())).collect();
     let mut drift = differences(&inventories);
     drift.retain(|d| wanted(d.key.kind) && !is_temporary(&d.key.name));
-    let judged = |d: &Drift| {
-        let mut finding = judge(d, &shards)?;
-        allow_for_versions(&mut finding, d, &drift, &versions);
-        Some((d.key.name.clone(), finding))
-    };
-    let found = drift.iter().filter(|d| !reads_differently(d, &versions)).filter_map(judged).collect();
-    (ddl::allow_for_queue(look, found).await, inventories, gaps)
+    let mut findings: Vec<_> = drift.iter().filter_map(|d| judge(d, &shards)).collect();
+    if inventories.iter().any(|i| i.version != inventories[0].version) {
+        for finding in &mut findings {
+            finding.severity = finding.severity.min(Severity::Warning);
+            finding
+                .evidence
+                .push("the servers run different versions, which can print one definition in two ways".into());
+        }
+    }
+    (findings, inventories, gaps)
 }
 
 fn differences(inventories: &[Inventory]) -> Vec<Drift> {
-    let mut drift = diff(inventories).drift;
+    let mut drift = diff(inventories);
     // Without the user on a node there are no grants to them either, which need not be said twice.
     let absent: BTreeSet<_> = drift
         .iter()
@@ -69,105 +69,6 @@ fn differences(inventories: &[Inventory]) -> Vec<Drift> {
         .collect();
     drift.retain(|d| d.key.kind != Kind::Grant || !absent.iter().any(|name| is_grant_to(&d.key.name, name)));
     drift
-}
-
-/// Version by node.
-type Versions = BTreeMap<String, String>;
-
-/// The nodes on each side of a difference, when no version is on more than one side. Then the version can be
-/// the reason for it.
-fn sides_by_version<'d>(sides: &[&'d [String]], versions: &Versions) -> bool {
-    let of = |side: &&'d [String]| -> BTreeSet<&String> { side.iter().filter_map(|node| versions.get(node)).collect() };
-    let each: Vec<_> = sides.iter().map(of).collect();
-    each.iter().enumerate().all(|(i, one)| each[i + 1..].iter().all(|other| one.is_disjoint(other)))
-}
-
-/// Whether a view differs only in the types of its columns between versions: they are worked out from the
-/// query, and `if(x, 'a', 'b')` is a `LowCardinality(String)` on 26.12 and a `String` on older versions.
-fn reads_differently(drift: &Drift, versions: &Versions) -> bool {
-    let Difference::Definition { variants } = &drift.difference else { return false };
-    let sides: Vec<_> = variants.iter().map(|v| v.nodes.as_slice()).collect();
-    if !matches!(drift.key.kind, Kind::View | Kind::MaterializedView) || !sides_by_version(&sides, versions) {
-        return false;
-    }
-    let texts: Option<BTreeSet<_>> = variants.iter().map(|v| without_types(&v.value)).collect();
-    texts.is_some_and(|texts| texts.len() == 1)
-}
-
-/// A view's definition with only the names in its column list, ``(`a` UInt8, `b` String)``. `None` when it has
-/// none or it does not read like one.
-fn without_types(definition: &str) -> Option<String> {
-    let start = definition.find("(`")?;
-    let (head, list) = definition.split_at(start);
-    if head.contains(" AS SELECT ") || head.contains(" AS WITH ") {
-        return None;
-    }
-    let mut names = String::new();
-    let (mut depth, mut quote, mut in_name, mut escaped) = (0_u32, None, false, false);
-    for (at, c) in list.char_indices() {
-        if let Some(end) = quote {
-            if in_name {
-                names.push(c);
-            }
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                _ if c == end => (quote, in_name) = (None, false),
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '(' => depth += 1,
-            ')' if depth == 1 => return Some(format!("{head}({names}){}", &list[at + 1..])),
-            ')' => depth -= 1,
-            '`' | '\'' | '"' => {
-                quote = Some(c);
-                in_name = c == '`' && depth == 1 && list[..at].trim_end().ends_with(['(', ',']);
-                if in_name {
-                    names.push(c);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// A difference that runs between versions may be one of wording only. Of a grant, that is likely when the
-/// other nodes have a grant to the same user on the same things: 26.12 splits some privileges in two.
-fn allow_for_versions(finding: &mut Finding, drift: &Drift, all: &[Drift], versions: &Versions) {
-    let reason = "the nodes on each side run different versions, which can print one definition in two ways";
-    if let Difference::Definition { variants } = &drift.difference {
-        if sides_by_version(&variants.iter().map(|v| v.nodes.as_slice()).collect::<Vec<_>>(), versions) {
-            finding.evidence.push(reason.into());
-        }
-        return;
-    }
-    let without = |on: &[String]| versions.keys().filter(|node| !on.contains(node)).cloned().collect::<Vec<_>>();
-    let has = |d: &Drift| match &d.difference {
-        Difference::Missing { on, .. } => Some(without(on)),
-        Difference::Extra { on } => Some(on.clone()),
-        _ => None,
-    };
-    let by_version = has(drift).is_some_and(|on| sides_by_version(&[&on, &without(&on)], versions));
-    if drift.key.kind != Kind::Grant || !by_version {
-        return;
-    }
-    let object = |d: &Drift| d.key.name.split_once(" ON ").map(|(_, rest)| rest.to_owned());
-    let (mine, on) = (object(drift), has(drift).unwrap_or_default());
-    let others = all.iter().filter(|d| d.key.kind == Kind::Grant && d.key != drift.key && object(d) == mine);
-    let counterparts: Vec<_> =
-        others.filter(|d| has(d).is_some_and(|there| !there.iter().any(|n| on.contains(n)))).collect();
-    if mine.is_none() || counterparts.is_empty() {
-        return;
-    }
-    finding.severity = Severity::Info;
-    finding.message = "reads differently in another version, or gives other rights there".into();
-    finding.evidence.push(reason.into());
-    finding.evidence.extend(counterparts.iter().map(|d| format!("the other nodes have: {}", one_line(&d.key.name))));
-    finding.fix =
-        Some("Compare the two lists of privileges. Once every node runs one version this goes away or stays".into());
 }
 
 /// Objects whose definition holds a secret that ClickHouse does not show, so nobody has compared it.
@@ -279,8 +180,8 @@ fn judge(drift: &Drift, shards: &BTreeMap<String, Option<String>>) -> Option<Fin
             detail(),
             "Nothing to do now. Create new tables ON CLUSTER, which gives them the same UUID everywhere",
         )),
-        // Checks of their own look for these, with more to say about them.
-        Difference::SeparateReplicaSets { .. } | Difference::NotReplicated { .. } => None,
+        // A check of its own looks for these, with more to say about them.
+        Difference::SeparateReplicaSets { .. } => None,
     }
 }
 
@@ -292,23 +193,25 @@ fn judge_presence(
     evidence: Vec<String>,
 ) -> Finding {
     // The server deletes a dropped table minutes later, and with it what Keeper knows of a new one in its place.
-    let wait = if drift.key.kind == Kind::Table {
-        ". On a node that dropped it a short while ago, wait first until it is gone from system.dropped_tables there"
-    } else {
-        ""
+    let more = match drift.key.kind {
+        Kind::Table => {
+            ". On a node that dropped it a short while ago, wait first until it is gone from system.dropped_tables there"
+        }
+        Kind::Function => ". To share all functions in Keeper from now on, set user_defined_zookeeper_path",
+        _ => "",
     };
     // Some clusters keep a table in one shard on purpose. Then all its replicas have it.
     let has = |node: &String| present.contains(node);
     let uneven = shards.iter().any(|(node, shard)| {
         !has(node) && (shard.is_none() || shards.iter().any(|(other, theirs)| theirs == shard && has(other)))
     });
-    if !uneven && !is_access(drift.key.kind) {
+    if !uneven && !is_access(drift.key.kind) && drift.key.kind != Kind::Function {
         return finding(
             Severity::Info,
             subject,
             "exists in some shards only, so a Distributed table over it fails on the others",
             evidence,
-            format!("If that is not on purpose, create it on the shards that lack it{wait}"),
+            format!("If that is not on purpose, create it on the shards that lack it{more}"),
         );
     }
     finding(
@@ -317,7 +220,7 @@ fn judge_presence(
         "exists on some nodes only, so the same query works or fails depending on the node",
         evidence,
         format!(
-            "Create it on the nodes that lack it, or drop it on the others. ON CLUSTER does either everywhere at once{wait}"
+            "Create it on the nodes that lack it, or drop it on the others. ON CLUSTER does either everywhere at once{more}"
         ),
     )
 }
@@ -336,76 +239,20 @@ mod tests {
     }
 
     #[test]
-    fn a_view_reads_the_same_with_other_types() {
-        let view = |list: &str| format!("CREATE VIEW app.v ({list}) AS SELECT f(`x`, '(') AS a FROM t");
-        let of = |list: &str| without_types(&view(list)).unwrap();
-        assert_eq!(of("`a` LowCardinality(String), `b` UInt8"), of("`a` String, `b` UInt8"));
-        assert_eq!(of("`a` Enum8('x), `z`' = 1)"), of("`a` String"));
-        assert_ne!(of("`a` String, `c` UInt8"), of("`a` String, `b` UInt8"));
-        assert_eq!(of("`a` Tuple(`x` UInt8, `y` String)"), "CREATE VIEW app.v (`a`) AS SELECT f(`x`, '(') AS a FROM t");
-        assert_eq!(without_types("CREATE VIEW app.v AS SELECT (`x`)"), None);
-    }
-
-    fn versions() -> Versions {
-        let node = |name: &str, version: &str| (name.to_owned(), version.to_owned());
-        [node("a", "26.3"), node("b", "26.3"), node("c", "26.12"), node("d", "26.12")].into()
-    }
-
-    fn between(kind: Kind, one: (&[&str], &str), other: (&[&str], &str)) -> Drift {
-        let variant = |(nodes, value): (&[&str], &str)| Variant {
-            nodes: nodes.iter().map(|&n| n.into()).collect(),
-            value: value.into(),
-        };
-        let key = Key { kind, database: Some("app".into()), name: "v".into() };
-        Drift { key, difference: Difference::Definition { variants: vec![variant(one), variant(other)] } }
-    }
-
-    #[test]
-    fn a_view_is_excused_only_for_types_and_only_between_versions() {
-        let (old, new) = (
-            "CREATE VIEW v (`a` String) AS SELECT 1 AS a",
-            "CREATE VIEW v (`a` LowCardinality(String)) AS SELECT 1 AS a",
-        );
-        let other = "CREATE VIEW v (`a` String) AS SELECT 2 AS a";
-        let excused = |d: Drift| reads_differently(&d, &versions());
-        assert!(excused(between(Kind::View, (&["a", "b"], old), (&["c", "d"], new))));
-        assert!(!excused(between(Kind::View, (&["a", "b"], old), (&["c", "d"], other))), "another query");
-        assert!(!excused(between(Kind::View, (&["a"], old), (&["b", "c", "d"], new))), "within one version");
-        assert!(!excused(between(Kind::Table, (&["a", "b"], old), (&["c", "d"], new))), "a table has its own types");
-    }
-
-    #[test]
-    fn a_grant_is_excused_only_for_one_that_stands_in_its_place() {
-        let grant = |name: &str, on: &[&str]| Drift {
-            key: Key { kind: Kind::Grant, database: None, name: name.into() },
-            difference: Difference::Extra { on: on.iter().map(|&n| n.into()).collect() },
-        };
-        let severity = |all: &[Drift]| {
-            let mut found = judge(&all[0], &BTreeMap::new()).unwrap();
-            allow_for_versions(&mut found, &all[0], all, &versions());
-            found.severity
-        };
-        let old = grant("GRANT SHOW ON *.* TO kim", &["a", "b"]);
-        let new = grant("GRANT SHOW, SHOW FILESYSTEM CACHES ON *.* TO kim", &["c", "d"]);
-        let elsewhere = grant("GRANT SELECT ON app.* TO kim", &["c", "d"]);
-        assert_eq!(severity(&[old.clone(), new.clone()]), Severity::Info);
-        assert_eq!(severity(&[old.clone(), elsewhere]), Severity::Warning, "nothing in its place");
-        assert_eq!(severity(&[grant("GRANT SHOW ON *.* TO kim", &["a"]), new]), Severity::Warning, "missing on b too");
-    }
-
-    #[test]
-    fn a_table_is_not_created_where_an_old_one_is_being_deleted() {
-        let fix = |kind: Kind, shard_of_s2r1: &str| {
+    fn what_is_missing_is_judged_by_its_kind() {
+        let judged = |kind: Kind, shard_of_s2r1: &str, hint: &str| {
             let key = Key { kind, database: Some("app".into()), name: "events".into() };
             let drift = Drift { key, difference: Difference::Extra { on: vec!["s1r1".into()] } };
             let shards =
                 [("s1r1", "1"), ("s2r1", shard_of_s2r1)].map(|(node, shard)| (node.into(), Some(shard.into())));
             let found = judge(&drift, &shards.into()).unwrap();
-            (found.severity, found.fix.unwrap().contains("wait first until it is gone from system.dropped_tables"))
+            (found.severity, found.fix.unwrap().contains(hint))
         };
-        assert_eq!(fix(Kind::Table, "1"), (Severity::Warning, true));
-        assert_eq!(fix(Kind::Table, "2"), (Severity::Info, true), "a whole shard lacks it");
-        assert_eq!(fix(Kind::View, "1"), (Severity::Warning, false));
+        let wait = "wait first until it is gone from system.dropped_tables";
+        assert_eq!(judged(Kind::Table, "1", wait), (Severity::Warning, true));
+        assert_eq!(judged(Kind::Table, "2", wait), (Severity::Info, true), "a whole shard lacks it");
+        assert_eq!(judged(Kind::View, "1", wait), (Severity::Warning, false));
+        assert_eq!(judged(Kind::Function, "2", "user_defined_zookeeper_path"), (Severity::Warning, true));
     }
 
     #[test]

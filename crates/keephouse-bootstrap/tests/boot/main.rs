@@ -73,7 +73,7 @@ fn boot(distro: &str) {
         sh("sleep 5; ! blkid -p /dev/nvme1n1");
         // While one installation runs, a second one does nothing.
         let second = machine.container.run("timeout 30 /usr/local/lib/keephouse/node-install", "");
-        assert!(!second.status.success() && String::from_utf8_lossy(&second.stderr).contains("already running"));
+        assert!(!second.success() && second.stderr.contains("already running"));
         machine.resume();
         assert_eq!(machine.progress(), Progress::WaitingForDisk);
         machine.permit();
@@ -169,11 +169,7 @@ fn no_secrets_in_logs(machine: &Machine) {
     let secrets =
         ["inter<", "inter&lt;", "cluster<", "cluster&lt;", "mock/secret+key", "mock-session-token", &password];
     let found = machine.container.run(search, &secrets.join("\n"));
-    assert_eq!(
-        (found.status.code(), String::from_utf8_lossy(&found.stdout).as_ref()),
-        (Some(1), ""),
-        "secrets in a log"
-    );
+    assert_eq!((found.status, found.stdout.as_str()), (1, ""), "secrets in a log");
 }
 
 /// The disk is gone, or a blank one took its place: nothing starts, nothing is formatted.

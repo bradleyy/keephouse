@@ -26,12 +26,10 @@ pub enum Identity {
 }
 
 /// Every id the machine has for itself, one per line, then its host name. The asset tag is the
-/// instance id on Nitro machines. A container finds its id in the paths that Docker mounts into it.
-const OWN_ID: &str = r#"own=$(cat /sys/devices/virtual/dmi/id/board_asset_tag 2>/dev/null)
-case $own in
-  i-*) ;;
-  *) own=$(grep -oE '/containers/[0-9a-f]{64}/' /proc/self/mountinfo | cut -d/ -f3 | sort -u) ;;
-esac
+/// instance id on Nitro machines. A container finds its id in the paths that Docker mounts into it, and also sees the
+/// asset tag of the machine below it.
+const OWN_ID: &str = r#"own=$(grep -s '^i-' /sys/devices/virtual/dmi/id/board_asset_tag || true
+  grep -oE '/containers/[0-9a-f]{64}/' /proc/self/mountinfo | cut -d/ -f3 | sort -u)
 if [ -z "$own" ]; then
   token=$(curl -sf -m 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token) &&
     own=$(curl -sf -m 3 -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
@@ -137,6 +135,9 @@ async fn is_silent_on_purpose(cx: &OpCx, node: &Node) -> Result<bool> {
     Ok(server.activity == Activity::Stopped && (is_new || server.was_stopped_by(operation)))
 }
 
+/// A machine that an unfinished operation has launched cannot be asked yet, as a rule because it boots.
+pub(crate) const NEW_IS_SILENT: &str = "new-machine-silent";
+
 /// Check that `target` is the node it should be. Empty means that it may be touched.
 ///
 /// A dead machine cannot be asked. Then every other node has to be identified, and none of them may be
@@ -165,13 +166,16 @@ pub async fn confirm_target(cx: &OpCx, topology: &Topology, target: &Node) -> Ve
             )),
             Identity::Proven => {}
             Identity::Mismatch(why) => refusals.push(mistaken(node, &why)),
-            Identity::Unknown(why) => refusals.push(
-                Refusal::new(
-                    "identity-unknown",
-                    format!("{} cannot be asked ({own}), and neither can {}: {why}", target.name, node.name),
-                )
-                .with_fix("Every other node must answer before one that is silent is given up"),
-            ),
+            Identity::Unknown(why) => {
+                let is_new = node.phase == Phase::Joining && node.operation.is_some();
+                let (rule, fix) = if is_new {
+                    (NEW_IS_SILENT, "An operation has launched it. Run the command again when it has booted")
+                } else {
+                    ("identity-unknown", "Every other node must answer before one that is silent is given up")
+                };
+                let reason = format!("{} cannot be asked ({own}), and neither can {}: {why}", target.name, node.name);
+                refusals.push(Refusal::new(rule, reason).with_fix(fix));
+            }
         }
     }
     refusals

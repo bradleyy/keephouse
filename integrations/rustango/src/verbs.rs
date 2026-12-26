@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use keephouse_app::command::Verb;
+use keephouse_app::command::{Make, Verb};
 use keephouse_app::needs::waiting;
 use keephouse_app::output::Output;
 use keephouse_app::verbs::{self, Run, Told, cannot_tell, read_for, release};
@@ -51,37 +51,36 @@ fn tenant(_: &CommandContext) -> Option<String> {
 /// line about it.
 type Ended = Option<End>;
 
-fn ended(verb: Verb, code: ExitCode) -> Ended {
+fn ended(verb: &str, code: ExitCode) -> Ended {
     let why = match code {
         ExitCode::Ok => return None,
         ExitCode::Findings => "problems were found",
-        _ if verb == Verb::Repair => "the hosts are not all up to date yet",
+        _ if verb == "repair" => "the hosts are not all up to date yet",
         _ => "not everything could be checked",
     };
-    Some(End { code, why: format!("clickhouse {}: {why}", verb.name()) })
+    Some(End { code, why: format!("clickhouse {verb}: {why}") })
 }
 
 async fn dispatch(databases: Result<Databases>, args: Args, out: &Output, told: &Told) -> Result<Ended> {
     let databases = databases?;
     let Args { common: mut args, without_rustango } = args;
-    let verb = args.verb;
-    let is_make = verb == Verb::Make;
-    if (is_make || verb == Verb::New) && out.tenant.is_some() {
+    let is_make = matches!(args.verb, Verb::Make(_));
+    if (is_make || matches!(args.verb, Verb::New { .. })) && out.tenant.is_some() {
         let reason = "the files are the same for every tenant";
         return Err(Refusal::new("shared-by-tenants", reason).with_fix("Leave --tenant and --all-tenants out").into());
     }
-    if args.schema {
+    if let Verb::Make(Make { schema: true, .. }) = args.verb {
         return verbs::print(out, &table::declared()?).map(|_| None);
     }
     let mut settings = Settings::load()?;
-    if verb == Verb::New {
-        return verbs::new(out, &settings.clickhouse, args.subject.as_deref().unwrap_or_default()).map(|_| None);
+    if let Verb::New { name } = &args.verb {
+        return verbs::new(out, &settings.clickhouse, name).map(|_| None);
     }
-    let set = read_for(verb, &settings.clickhouse)?;
+    let set = read_for(&args.verb, &settings.clickhouse)?;
     let needs = Needs::read(&settings.rustango_migrations)?;
     let mut refusals = needs.unknown(&set);
     // A gate may be written before its file, and `make` writes that. With --check everything has to be there.
-    if !is_make || args.check {
+    if !matches!(args.verb, Verb::Make(Make { check: false, .. })) {
         refusals.extend(needs.wrong_gates(&set));
         refusals.extend(needs.circles(&set));
         if settings.is_per_tenant() && needs.has_used_gates() {
@@ -96,21 +95,26 @@ async fn dispatch(databases: Result<Databases>, args: Args, out: &Output, told: 
     let slug = out.tenant.as_deref();
     let settings = if is_make { settings.clickhouse } else { settings.of(slug, databases.has_tenants())? };
     // With --all-tenants one command is for many databases, so their common name will do.
-    args.confirm = args.confirm.map(|name| for_tenant(&name, slug.unwrap_or_default()));
+    if let Verb::Apply { run, .. } | Verb::Down { run, .. } | Verb::Repair { run } = &mut args.verb {
+        run.confirm = run.confirm.take().map(|name| for_tenant(&name, slug.unwrap_or_default()));
+    }
+    let verb = args.verb.clone();
     let run = Run { args, out: out.clone(), settings, set, refusals, told: told.clone() };
     run.may_begin()?;
-    let migration = run.args.subject.clone();
     let both = Both { run, needs, databases, without_rustango };
     let code = match verb {
-        Verb::Plan | Verb::Apply => return both.plan(migration.map_or(Goal::Latest, Goal::Through)).await,
-        Verb::Down => return both.plan(Goal::Revert(migration.unwrap_or_default())).await,
-        Verb::New | Verb::Make => both.run.make(&table::declared()?).await?,
+        Verb::Plan { migration } | Verb::Apply { migration, .. } => {
+            return both.plan(migration.map_or(Goal::Latest, Goal::Through)).await;
+        }
+        Verb::Down { migration, .. } => return both.plan(Goal::Revert(migration)).await,
+        Verb::New { name } => verbs::new(out, &both.run.settings, &name)?,
+        Verb::Make(make) => both.run.make(make, &table::declared()?).await?,
         Verb::Status => both.run.status().await?,
         Verb::Check => both.check().await?,
-        Verb::Repair => both.run.repair().await?,
-        Verb::Settle => both.run.settle().await?,
+        Verb::Repair { .. } => both.run.repair().await?,
+        Verb::Settle { migration, step, done, .. } => both.run.settle(&migration, step, done).await?,
     };
-    Ok(ended(verb, code))
+    Ok(ended(&both.run.args.name, code))
 }
 
 /// A command, and what rustango's side has to say about it.
@@ -139,9 +143,6 @@ impl Both {
                 plan.refusals.extend(self.keeps(&plan, ledgers));
             }
             APP.explain(&mut plan, |plan, wait| waits_for(plan, &plan.waits, wait, ledgers));
-        }
-        if !reverts {
-            plan.refusals.extend(self.run.emptied(&engine).await?);
         }
         if self.run.show(&mut plan, None)? != ExitCode::Ok {
             return Ok(Some(End::from(&Error::Refused(plan.refusals))));
@@ -193,7 +194,7 @@ impl Both {
 
     async fn check(&self) -> Result<ExitCode> {
         let engine = self.run.engine().await?;
-        let mut report = engine.check(&self.run.set).await?;
+        let mut report = self.run.check(&engine).await?;
         if self.needs.is_linked(&self.run.set) {
             match self.databases.read(false).await {
                 Ok(ledgers) => self.compare(&engine, &ledgers, &mut report).await?,

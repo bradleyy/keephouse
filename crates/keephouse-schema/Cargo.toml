@@ -24,4 +24,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+keephouse-testkit.workspace = true
 uuid.workspace = true

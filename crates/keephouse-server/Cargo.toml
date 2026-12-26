@@ -17,6 +17,7 @@ backon.workspace = true
 base64.workspace = true
 futures-util.workspace = true
 keephouse-core.workspace = true
+keephouse-sql.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 secrecy.workspace = true

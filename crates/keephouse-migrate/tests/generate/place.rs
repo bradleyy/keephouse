@@ -16,6 +16,7 @@ use keephouse_migrate::connect::by_address;
 use keephouse_migrate::generate::{Answers, Draft, Schema};
 use keephouse_migrate::{Engine, Goal, Options, Request, Set, Source};
 use keephouse_server::Credentials;
+use keephouse_testkit::docker::blocking::{docker, docker_ok, put};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -68,16 +69,11 @@ impl Server {
         let limits =
             ["--memory=1500m", "--cpus=2", "-p", "127.0.0.1::8123", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1", disk];
         let image = format!("clickhouse/clickhouse-server:{version}");
-        docker(&[&["create", "--name", &container], &limits[..], &[&image]].concat());
-        for (folder, text) in [("users.d", USERS), ("config.d", KEEPER)] {
-            let mut file = tempfile::NamedTempFile::new().unwrap();
-            file.write_all(text.as_bytes()).unwrap();
-            std::fs::set_permissions(file.path(), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-            let place = format!("{container}:/etc/clickhouse-server/{folder}/zz.xml");
-            docker(&["cp", "-q", file.path().to_str().unwrap(), &place]);
-        }
-        docker(&["start", &container]);
-        let port = docker(&["port", &container, "8123/tcp"]);
+        docker_ok(&[&["create", "--name", &container], &limits[..], &[&image]].concat());
+        put(&container, "/etc/clickhouse-server/users.d/zz.xml", USERS);
+        put(&container, "/etc/clickhouse-server/config.d/zz.xml", KEEPER);
+        docker_ok(&["start", &container]);
+        let port = docker_ok(&["port", &container, "8123/tcp"]);
         let port = port.lines().next().unwrap().rsplit(':').next().unwrap().parse().unwrap();
         let this = Self { container, port };
         let start = Instant::now();
@@ -109,16 +105,9 @@ impl Server {
 
     /// Statements as `default`, straight to the server.
     fn try_run(&self, sql: &str) -> Result<String, String> {
-        let mut client = Command::new("docker");
-        client.args(["exec", "-i", &self.container, "clickhouse", "client", "--multiquery", "--format", "TSVRaw"]);
-        let mut client = client.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        client.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
-        let output = client.wait_with_output().unwrap();
-        if output.status.success() {
-            Ok(String::from_utf8(output.stdout).unwrap().trim_end().to_owned())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).into_owned())
-        }
+        let client = ["exec", "-i", &self.container, "clickhouse", "client", "--multiquery", "--format", "TSVRaw"];
+        let done = docker(&client, sql);
+        if done.success() { Ok(done.stdout.trim_end().to_owned()) } else { Err(done.stderr) }
     }
 }
 
@@ -147,12 +136,6 @@ impl Sql for Tired {
         }
         self.sql.execute(node, query).await
     }
-}
-
-pub fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker").args(args).output().unwrap();
-    assert!(output.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 /// Statements as `default`, straight to the server.

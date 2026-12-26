@@ -596,9 +596,9 @@ class DeleteMaterializedView(_ViewOperation):
 class RunSQL(ClickHouseOperation):
     """Run statements of your own on ClickHouse.
 
-    ``sql`` is one text or a list, with a ``;`` between statements. Say ``-- idempotent`` or ``-- probe: SELECT ...``
-    above an INSERT if it may run again after a crash. ``state_operations`` say what the statements do to declared
-    tables, as in Django. ``RunSQL.noop`` as ``reverse_sql`` means that there is nothing to take back.
+    ``sql`` is one text or a list, with a ``;`` between statements. Say ``-- idempotent`` above an INSERT if it may run
+    again after a crash. ``state_operations`` say what the statements do to declared tables, as in Django.
+    ``RunSQL.noop`` as ``reverse_sql`` means that there is nothing to take back.
     """
 
     category = OperationCategory.SQL

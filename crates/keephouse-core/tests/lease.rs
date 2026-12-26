@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use keephouse_core::error::{Error, Result};
 use keephouse_core::keeper::{Keeper, Member, MemberStatus, Versioned};
 use keephouse_core::lease::{FREE, Holder, KeeperLease, LEASE_TTL, Lease, Lock, lock_path};
 use keephouse_core::plan::StopFlag;
-use keephouse_core::{ClusterName, Node, NodeId, NodeState, Phase, Role};
+use keephouse_core::{Node, Role};
 
 #[derive(Default)]
 struct FakeKeeper {
@@ -21,6 +21,8 @@ struct FakeKeeper {
     lose_reply: AtomicBool,
     /// Do nothing and fail.
     down: AtomicBool,
+    /// Create the next key, then fail as if the reply was lost, and stay down.
+    down_after_create: AtomicBool,
     /// Do the next write, then never answer.
     hang: AtomicBool,
     /// A node that takes 25 seconds to fail, and how often it was asked.
@@ -73,6 +75,10 @@ impl Keeper for FakeKeeper {
             }
             free
         };
+        if self.down_after_create.swap(false, Ordering::SeqCst) {
+            self.down.store(true, Ordering::SeqCst);
+            return Err(Error::NotFound("reply".into()));
+        }
         self.reply(created)
     }
     async fn set(&self, node: &Node, path: &str, data: &str, version: i64) -> Result<bool> {
@@ -101,26 +107,7 @@ impl Keeper for FakeKeeper {
 }
 
 fn node(id: &str) -> Node {
-    Node {
-        id: NodeId::new(id),
-        cluster: ClusterName::new("c"),
-        name: "k1".into(),
-        roles: BTreeSet::from([Role::Keeper]),
-        shard: None,
-        replica: None,
-        keeper_id: Some(1),
-        host: "k1".into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
-    }
+    Node { roles: [Role::Keeper].into(), keeper_id: Some(1), ..Node::new(id, "c", "k1") }
 }
 
 async fn take(keeper: &Arc<FakeKeeper>, run: &str) -> Result<KeeperLease> {
@@ -222,6 +209,23 @@ async fn a_wait_is_not_lost_because_keeper_elects_a_leader() {
     drop(take(&keeper, "dead").await.unwrap());
     let error = wait_through(&keeper, LEASE_TTL * 2).await.err().unwrap();
     assert!(matches!(error, Error::NotFound(_)), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_begins_while_keeper_elects_a_leader_gets_the_lock() {
+    let keeper = Arc::new(FakeKeeper::default());
+    let elected = async || {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        keeper.down.store(false, Ordering::SeqCst);
+    };
+    // The leader goes right after it has written the lock. Nobody else holds it, so nobody has to be waited for.
+    keeper.down_after_create.store(true, Ordering::SeqCst);
+    let (lease, ()) = tokio::join!(take(&keeper, "one"), elected());
+    lease.unwrap().release().await.unwrap();
+
+    keeper.down.store(true, Ordering::SeqCst);
+    let (lease, ()) = tokio::join!(take(&keeper, "two"), elected());
+    lease.unwrap().renew("a").await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

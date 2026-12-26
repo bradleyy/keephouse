@@ -7,15 +7,13 @@ and `migrate` runs it, on every replica.
   `migrate`, `migrate shop 0003`, `showmigrations`, `sqlmigrate`, `--plan`, `--fake`, `squashmigrations` and
   `optimizemigration` work.
 - While ClickHouse works, nothing in your relational database is locked or in a transaction, also when it takes hours.
-  Its connection may end meanwhile.
 - When a run is killed, the same `migrate` goes on from there, and nothing runs twice.
 - Your tests get a ClickHouse database from the same migrations.
 
 The statements are run by the engine of [`kh`](../../README.md), a program that is part of this package.
-[docs/migrations.md](../../docs/migrations.md) describes it: how it knows that every host has a change, and what it
-refuses.
+[docs/migrations.md](../../docs/migrations.md) describes how it knows that every host has a change, and what it refuses.
 
-> **Status: being built. Nothing has been released.** It needs Python 3.11, Django 5.2 and ClickHouse 26.3, or newer.
+It needs Python 3.11, Django 5.2 and ClickHouse 26.3, or newer.
 
 ## Five minutes
 
@@ -147,8 +145,7 @@ deactivate
 ## In your project
 
 Put `"django_keephouse"` into `INSTALLED_APPS`, above every app that has its own `migrate`, `makemigrations`,
-`squashmigrations` or `optimizemigration`. Those go on doing their part. `KEEPHOUSE` in the settings says where ClickHouse
-is:
+`squashmigrations` or `optimizemigration`. `KEEPHOUSE` in the settings says where ClickHouse is:
 
 ```python
 KEEPHOUSE = {
@@ -162,7 +159,7 @@ KEEPHOUSE = {
 
 | Key | |
 |---|---|
-| `URLS` | Name every host: the migrations ask each of them, and copy a table on each of them, and `clickhouse check` compares them. `client()` takes the first one that answers, and another one when that is gone. Without a port they mean 8123, and 8443 for https |
+| `URLS` | Name every host: the migrations ask each of them. `client()` takes the first one that answers, and another one when that is gone. Without a port they mean 8123, and 8443 for https |
 | `CLUSTER` | The name in `remote_servers`. Leave it out for a single server |
 | `DATABASE`, `USER` | `default` if you leave them out. The database has to exist |
 | `PASSWORD` | Never inside an address |
@@ -193,15 +190,15 @@ class Event(tables.Table):
         projections = [Projection("by_day", "SELECT day, count() GROUP BY day")]
 ```
 
-`Meta` also takes `primary_key`, `comment`, `db_table`, `app_label` and `abstract`. In a query, `f"... FROM {Event}"` gives
-the name of the table with its quotes. A table is no model: it has no queryset and no admin.
+`Meta` also takes `primary_key`, `comment`, `db_table`, `app_label` and `abstract`. In a query, `f"... FROM {Event}"`
+gives the name of the table with its quotes. A table is no model: it has no queryset and no admin.
 
 A table takes over the columns of an abstract one, and its `Meta` if it has none itself. With a `Meta` of its own, write
 `class Meta(Base.Meta)`, as with models.
 
 **No passwords here.** `makemigrations` writes down what an engine says. For `PostgreSQL`, `MySQL`, `S3` and others that
-log in somewhere, make a [named collection](https://clickhouse.com/docs/operations/named-collections) on the servers, and
-name that: `engine = "PostgreSQL(orders_db, table = 'orders')"`. `manage.py check` warns when it sees a password.
+log in somewhere, make a [named collection](https://clickhouse.com/docs/operations/named-collections) on the servers,
+and name that: `engine = "PostgreSQL(orders_db, table = 'orders')"`. `manage.py check` warns when it sees a password.
 
 **A copy of a model.** `model` and `fields` (or `exclude`) take over columns, and later changes of the model too:
 
@@ -238,33 +235,13 @@ class DailyView(tables.MaterializedView):
 
 ## Migrations
 
-`makemigrations` puts ClickHouse operations into migrations of their own, after those of the same app's models. It needs no
-server. When a column or a table is gone and one like it is there, it asks Django's question whether that is the same one.
-Above an operation that deletes data or writes it again, it leaves a comment. Read it before you commit the file. `migrate`
-says the same before it starts, and does not ask.
+`makemigrations` puts ClickHouse operations into migrations of their own, after those of the same app's models. It needs
+no server. When a column or a table is gone and one like it is there, it asks Django's question whether that is the same
+one. Above an operation that deletes data or writes it again, it leaves a comment. Read it before you commit the file.
+`migrate` says the same before it starts, and does not ask.
 
-```python
-from django_keephouse import migrations, tables
-
-
-class Migration(migrations.Migration):
-    format = 1  # Which statements this stands for. Leave it as it is.
-
-    dependencies = [
-        ('shop', '0002_pageview'),
-    ]
-
-    operations = [
-        # Deletes the values of `referrer`.
-        migrations.RemoveColumn(
-            table_name='PageView',
-            name='referrer',
-        ),
-    ]
-```
-
-The operations are `CreateTable`, `DeleteTable`, `RenameTable`, `AlterTable`, `AddColumn`, `RemoveColumn`, `RenameColumn`,
-`AlterColumn`, `AddIndex`, `RemoveIndex`, `AddProjection`, `RemoveProjection`, `CreateMaterializedView`,
+The operations are `CreateTable`, `DeleteTable`, `RenameTable`, `AlterTable`, `AddColumn`, `RemoveColumn`,
+`RenameColumn`, `AlterColumn`, `AddIndex`, `RemoveIndex`, `AddProjection`, `RemoveProjection`, `CreateMaterializedView`,
 `AlterMaterializedView`, `DeleteMaterializedView`, `RunSQL` and `RunPython`. `makemigrations shop --empty --clickhouse`
 writes a file for your own:
 
@@ -292,13 +269,11 @@ class Migration(migrations.Migration):
 
 - `RunPython` gets the models and the tables as they were at that point, and a
   [clickhouse-connect](https://clickhouse.com/docs/integrations/python) client.
-- If a run dies inside such a function, nobody can know how far it came. The next `migrate` stops there and tells you how
-  to say what is true. With `idempotent=True` you promise that running it twice does no harm, and it runs again.
-- What you say is about the migration, and not about the function that died. `--done` means that all of it is there, and
-  `--not-run` that nothing is. So when a function has taken back everything on the way back, that is `--not-run`.
+- If a run dies inside such a function, nobody can know how far it came. The next `migrate` stops there and tells you
+  how to say what is true. With `idempotent=True` you promise that running it twice does no harm, and it runs again.
+- What you say is about the whole migration: `--done` means that all of it is there, and `--not-run` that nothing is.
 - `RunSQL` takes one text or a list, and no parameters. An `INSERT` that may run twice after a crash says so in the line
-  above it: `-- idempotent`, or `-- probe: SELECT ...` with a question that is true once it has run. `state_operations`
-  works as in Django.
+  above it: `-- idempotent`. `state_operations` works as in Django.
 - An operation without a way back raises Django's `IrreversibleError` before anything has changed.
 
 **Order.** `dependencies` are the only order between models and ClickHouse tables, as between all migrations.
@@ -306,17 +281,16 @@ class Migration(migrations.Migration):
 
 A materialized view does not follow a table or a column to its new name, so `makemigrations` drops it before and creates
 it again after that. The same happens to a view with `SELECT *` when a column goes. Rows that arrive in between are
-missing in its target. If the view is in another app than the table, that app gets two migrations, one on each side of the
-one that renames.
+missing in its target. If the view is in another app than the table, that app gets two migrations, one on each side of
+the one that renames.
 
-**What an operation stands for** never changes in a file that is there, whichever version of this package runs it. That is
-what `format` is for. If you edit a migration after it has run, `migrate` refuses until you restore the file.
+**What an operation stands for** never changes in a file that is there, whichever version of this package runs it. That
+is what the line `format = 1` is for. Leave it as it is. If you edit a migration after it has run, `migrate` refuses
+until you restore the file.
 
-**A new sorting key**, another engine or partition, another type of a column in a key, and a few settings need a copy of
-the table. It runs while the table is in use, and the old one stays as `..._before_...` until you drop it. Each way back and
-forward over the same migration leaves one more, as `..._before_..._2`. If you do not want to go on with a copy that stopped
-in the middle, `clickhouse settle` with `--not-run` removes what there is of it. On the way back that is `--done`, because
-the word is about the migration.
+**A new sorting key**, another engine or partition, another type of a column in a key, and a few settings such as
+`index_granularity` need [a copy of the table](../../docs/migrations.md#rebuilds). It runs while the table is in use.
+The old one stays as `..._before_...` until you drop it.
 
 ### Deploy
 
@@ -324,19 +298,12 @@ the word is about the migration.
 python manage.py migrate
 ```
 
-Several of these at the same time do no harm: they take turns with a lock in ClickHouse, and each step runs once. Relational
-migrations are Django's, which has no lock, so there the usual advice holds: run one.
+Several of these at the same time take turns with a lock in ClickHouse. Relational migrations are Django's, which has no
+lock, so there the usual advice holds: run one.
 
-Exit codes tell a script what to do. Django has only 0 and 1; the others come from here:
-
-| | |
-|---|---|
-| 0 | done |
-| 1 | failed, or something could not be checked |
-| 2 | `clickhouse check` found problems, or the command line is wrong |
-| 65 | refused before anything has changed |
-| 69 | another run holds the lock, or `kh` is at work on the machines |
-| 75 | stopped part way, because a step failed or no server answers any more. Once the reason is gone, run the same command again to continue |
+`migrate` exits with 0 and 1 as always, and with 65, 69 or 75 when ClickHouse is the reason.
+[These](../../docs/migrations.md#commands) tell a script what to do: after 75, run the same command again. It has two
+flags more:
 
 | Flag of `migrate` | |
 |---|---|
@@ -345,9 +312,9 @@ Exit codes tell a script what to do. Django has only 0 and 1; the others come fr
 
 ### Two records
 
-Django writes down in `django_migrations` what `migrate` has done. The engine has its own ledger in ClickHouse, with every
-statement. If a run dies between the two, the next one sees that and goes on. In every other case `migrate` changes nothing
-and tells you what to do:
+Django writes down in `django_migrations` what `migrate` has done, and the engine has its own ledger in ClickHouse. If a
+run dies between the two, the next one sees that and goes on. In every other case `migrate` changes nothing and tells
+you what to do:
 
 | | |
 |---|---|
@@ -356,11 +323,11 @@ and tells you what to do:
 | The relational database was restored | Go forward by one ClickHouse migration at a time. What ClickHouse has already does not run again |
 | The tables are as they should be, and the ledger does not know it | `clickhouse settle shop/0002_pageview --done`, or `--not-run` |
 
-`migrate --fake` writes into both. `migrate --fake-initial` runs ClickHouse migrations as always: the ledger knows whether
-the tables are there.
+`migrate --fake` writes into both. `migrate --fake-initial` runs ClickHouse migrations as always: the ledger knows
+whether the tables are there.
 
-`squashmigrations` works for a range in which all migrations are for ClickHouse tables, or none is. Once the old files are
-gone, `migrate shop --prune` removes them from both records.
+`squashmigrations` works for a range in which all migrations are for ClickHouse tables, or none is. Once the old files
+are gone, `migrate shop --prune` removes them from both records.
 
 ## `manage.py clickhouse`
 
@@ -373,46 +340,19 @@ clickhouse settle MIGRATION --done     say what is true when nobody else can tel
                                        Cleans up after a copy of a table that you give up
 ```
 
-All of them take `--json` and `--leave-behind HOST`. `plan`, `repair` and `settle` take `--wait SECONDS`. `repair` shows what
-it would do and asks; `--plan` stops there, `--yes` does not ask, and `--confirm DATABASE` agrees to deleting data as well.
+All of them take `--json` and `--leave-behind HOST`. `plan`, `repair` and `settle` take `--wait SECONDS`. `repair` shows
+what it would do and asks; `--plan` stops there, `--yes` does not ask, and `--confirm DATABASE` agrees to deleting data
+as well. The [exit codes](../../docs/migrations.md#commands) are those of `kh migrate`, but a wrong command line exits
+with 2.
 
 ### Rights
 
-For `migrate` and all of these but `repair` and a full `check`, with `shop` as the database:
+The user for migrations needs `GRANT ALL` on its own database and [the rights of the
+engine](../../docs/migrations.md#rights). Those under "For make" are not needed, because `makemigrations` asks no
+server.
 
-```sql
-GRANT ALL ON shop.* TO migrator;
-GRANT CREATE DATABASE, CREATE TABLE, SELECT, INSERT ON keephouse.* TO migrator;
-GRANT SELECT ON system.* TO migrator;
-GRANT CLUSTER, REMOTE, CREATE TEMPORARY TABLE, SYSTEM FLUSH LOGS ON *.* TO migrator;
-```
-
-A migration that needs a copy of a table needs these too. Without them `migrate` refuses with 65 and names each host and
-right. If code of the same migration has run before the copy, that is 75:
-
-```sql
-GRANT DROP TABLE, ALTER TABLE ON keephouse.* TO migrator;
-GRANT KILL QUERY, SYSTEM MERGES, SYSTEM SYNC REPLICA, SYSTEM RESTART REPLICA ON *.* TO migrator;
-GRANT SYSTEM FLUSH ASYNC INSERT QUEUE ON *.* TO migrator;
-GRANT SHOW TABLES, SHOW COLUMNS ON *.* TO migrator;
-```
-
-`repair` needs to see everything, because it must not take what is hidden for missing. It refuses with 65 and names what
-it lacks. `check` does without, says what it has not checked, and ends with 1:
-
-```sql
-GRANT SHOW DATABASES, SHOW TABLES, SHOW DICTIONARIES, SHOW COLUMNS, SHOW ACCESS ON *.* TO migrator;
-GRANT SHOW NAMED COLLECTIONS ON * TO migrator;
-```
-
-After a machine was replaced it also needs `GRANT SYSTEM DROP REPLICA ON *.* TO migrator`.
-
-The user that the image of ClickHouse makes from `CLICKHOUSE_USER` lacks `SHOW ACCESS` and `SHOW NAMED COLLECTIONS`, and may
-not grant them to itself.
-
-Tests make databases of their own: `GRANT ALL ON test_shop*.* TO migrator`.
-
-Your views need fewer rights, so give your web processes a `USER` of their own.
+Tests make databases of their own: `GRANT ALL ON test_shop*.* TO migrator`. Your views need fewer rights, so give your
+web processes a `USER` of their own.
 
 ## In your code
 
@@ -435,8 +375,8 @@ answers, and goes to another one if not. Until then, queries fail as they do wit
 Django's test database make the ClickHouse one too, on every host of the cluster. Its name is `test_` and that of the
 real one, or what `TEST_DATABASE` says; with several processes each has its own.
 
-ClickHouse cannot roll back what a test has written. So derive tests that write there from these classes, which empty the
-tables afterwards:
+ClickHouse cannot roll back what a test has written. So derive tests that write there from these classes, which empty
+the tables afterwards:
 
 ```python
 from django_keephouse import client
@@ -457,27 +397,13 @@ def test_a_visit_is_counted(db, clickhouse, client):
     assert clickhouse.query(f"SELECT count() FROM {PageView}").result_rows == [(1,)]
 ```
 
-- `manage.py testserver` works on databases for tests, too. Like Django's own, the one in ClickHouse is still there when the
-  server ends, and the next run replaces it.
-- `"TEST_DATABASE": None` in `KEEPHOUSE` is for tests that need no ClickHouse server. The migrations run nothing there then.
+- `manage.py testserver` works on databases for tests, too. Like Django's own, the one in ClickHouse is still there when
+  the server ends, and the next run replaces it.
+- `"TEST_DATABASE": None` in `KEEPHOUSE` is for tests that need no ClickHouse server. The migrations run nothing there
+  then.
 - pytest's `--nomigrations` makes no ClickHouse tables.
-- Only databases that this package has made for tests are ever dropped. They have a mark, which it looks for on the hosts
-  in `URLS`. So name every host there for tests on a cluster, too.
-
-## Work on this package
-
-The engine is a small Rust program around `crates/keephouse-migrate`, in a Cargo workspace of its own. The Python code turns
-operations into statements and hands them over.
-
-```sh
-cargo build --workspace
-pip install django clickhouse-connect[async] pytest pytest-django pytest-xdist psycopg[binary,pool] PyMySQL cryptography tblib
-python -m pytest tests                    # starts up to five servers in Docker
-python -m pytest tests -m "not docker"    # needs none
-```
-
-`KH_CLICKHOUSE=26.3.84.3` chooses another version of ClickHouse. `KEEPHOUSE_TEST_INSTALLED=1` tests the installed package
-instead of this folder. `tests/golden` holds the statements of format 1. Never change them: projects have run them.
+- Only databases that this package has made for tests are ever dropped. They have a mark, which it looks for on the
+  hosts in `URLS`. So name every host there for tests on a cluster, too.
 
 ClickHouse is a registered trademark of ClickHouse, Inc. https://clickhouse.com. This project is not affiliated with it.
 Django is a registered trademark of the Django Software Foundation, which has nothing to do with it either.

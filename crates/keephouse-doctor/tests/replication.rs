@@ -15,14 +15,20 @@ use async_trait::async_trait;
 use futures_util::future::join_all;
 use keephouse_core::check::{CheckCx, Severity};
 use keephouse_core::exec::{NodeExec, Output, Script};
-use keephouse_core::{ClusterName, Error, Node, NodeId, NodeState, Phase, Result, Role, Topology};
+use keephouse_core::{ClusterName, Error, Node, Phase, Result, Role, Topology};
 use keephouse_doctor::replication::checks;
 use keephouse_doctor::report::{Limits, Report, run};
 use keephouse_keeper::KeeperClient;
 use keephouse_server::{Credentials, ExecSql};
+use keephouse_testkit::docker::{Cleanup, docker_ok};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, MutexGuard, RwLock, oneshot};
+
+use engine::node;
+
+#[path = "common/docker.rs"]
+mod engine;
 
 const OLD: &str = "clickhouse/clickhouse-server:26.3.84.3";
 const LTS: &str = "clickhouse/clickhouse-server:26.8.74.6";
@@ -38,34 +44,6 @@ const BEFORE_KEEPER: Duration = Duration::from_secs(20);
 
 /// One cluster at a time, or the servers of all tests together need more memory than the machine has.
 static TURN: Mutex<()> = Mutex::const_new(());
-
-async fn docker(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // The command may end without reading everything.
-    let _ = stdin.write_all(input.as_bytes()).await;
-    drop(stdin);
-    let output = child.wait_with_output().await.unwrap();
-    Output {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        truncated: false,
-    }
-}
-
-async fn docker_ok(args: &[&str], input: &str) -> String {
-    let output = docker(args, input).await;
-    assert!(output.success(), "docker {args:?} {input}: {}{}", output.stdout, output.stderr);
-    output.stdout.trim().to_owned()
-}
 
 /// One shell in each container that stays open and runs scripts side by side. `docker exec` does the same,
 /// but on a machine with many busy containers each one takes seconds to start.
@@ -152,16 +130,9 @@ struct Lab {
     prefix: String,
     topology: Topology,
     shells: Arc<Shells>,
+    // Before the turn of the next one.
+    _cleanup: Cleanup,
     _turn: MutexGuard<'static, ()>,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
-        let nodes: Vec<_> = NODES.iter().map(|(name, ..)| self.id(name)).collect();
-        docker(&[vec!["rm", "-f", "-v"], nodes.iter().map(String::as_str).collect()].concat());
-        docker(&["network", "rm", &self.prefix]);
-    }
 }
 
 impl Lab {
@@ -172,9 +143,11 @@ impl Lab {
     async fn start_with(images: [&str; 4], base: &str) -> Self {
         let turn = TURN.lock().await;
         let prefix = format!("kh-test-doctor-replication-{}", std::time::UNIX_EPOCH.elapsed().unwrap().as_millis());
-        let lab = Self { topology: topology(&prefix), prefix, shells: Arc::default(), _turn: turn };
+        let containers = NODES.map(|(name, ..)| format!("{prefix}-{name}")).into();
+        let _cleanup = Cleanup { containers, network: Some(prefix.clone()) };
+        let lab = Self { topology: topology(&prefix), prefix, shells: Arc::default(), _cleanup, _turn: turn };
         println!("== {} {images:?}", lab.prefix);
-        docker_ok(&["network", "create", &lab.prefix], "").await;
+        docker_ok(&["network", "create", &lab.prefix]).await;
         join_all(
             NODES
                 .iter()
@@ -196,8 +169,8 @@ impl Lab {
         let id = self.id(name);
         let place = ["--name", &id, "--hostname", name, "--network", &self.prefix, "--network-alias", name];
         let other = format!("alt-{name}");
-        let limits = ["--network-alias", &other, "--memory=1500m", "--cpus=2", "--init", "--entrypoint=sleep"];
-        docker_ok(&[&["run", "-d"], &place[..], &limits, &[image, "infinity"]].concat(), "").await;
+        let limits = ["--network-alias", &other, "--memory=2500m", "--cpus=2", "--init", "--entrypoint=sleep"];
+        docker_ok(&[&["run", "-d"], &place[..], &limits, &[image, "infinity"]].concat()).await;
         self.put(name, "/etc/clickhouse-server/config.d/base.xml", base).await;
         self.put(name, "/etc/clickhouse-server/config.d/interserver.xml", &interserver(name)).await;
         self.put(name, "/etc/clickhouse-server/config.d/macros.xml", &macros(shard, name)).await;
@@ -258,8 +231,7 @@ impl Lab {
     }
 
     async fn background(&self, node: &str, environment: &str, command: &str) {
-        docker_ok(&["exec", "-d", "-u", "clickhouse", "-e", environment, &self.id(node), "bash", "-c", command], "")
-            .await;
+        docker_ok(&["exec", "-d", "-u", "clickhouse", "-e", environment, &self.id(node), "bash", "-c", command]).await;
     }
 
     async fn start_server(&self, node: &str) {
@@ -392,16 +364,13 @@ impl Lab {
             "CREATE TABLE app.ev ON CLUSTER main (id UInt64, t DateTime, s String) ENGINE =
              ReplicatedMergeTree('/clickhouse/tables/{shard}/app/ev', '{replica}') PARTITION BY toYYYYMM(t) ORDER BY id",
             "CREATE TABLE app.plain ON CLUSTER main (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
-            // Replicas whose names are not those on the tags, and engines with arguments that need care.
+            // Replicas whose names are not those on the tags, and a path that needs quoting.
             "CREATE TABLE app.composed ON CLUSTER main (id UInt64)
              ENGINE = ReplicatedMergeTree('/clickhouse/composed/{shard}', 'node-{replica}') ORDER BY id",
             "CREATE TABLE app.machine ON CLUSTER main (id UInt64)
              ENGINE = ReplicatedMergeTree('/clickhouse/machine/{shard}/', '{server_uuid}') ORDER BY id",
             r"CREATE TABLE app.quoted ON CLUSTER main (id UInt64)
              ENGINE = ReplicatedMergeTree('/clickhouse/it\'s/{shard}', '{replica}') ORDER BY id",
-            "CREATE TABLE app.graphite ON CLUSTER main (Path String, Time DateTime, Value Float64, Timestamp Int64)
-             ENGINE = ReplicatedGraphiteMergeTree('/clickhouse/graphite/{shard}', '{replica}', 'graphite_rollup')
-             ORDER BY (Path, Time)",
             "INSERT INTO app.composed VALUES (1)",
             "CREATE TABLE app.ev_all ON CLUSTER main AS app.ev ENGINE = Distributed(main, app, ev, rand())",
             "CREATE TABLE app.ev_buffer ON CLUSTER main AS app.ev ENGINE = Buffer(app, ev, 1, 1, 5, 10, 100, 1000, 10000)",
@@ -581,7 +550,7 @@ const BASE: &str = "<clickhouse>
     <skip_binary_checksum_checks>1</skip_binary_checksum_checks>
     <keep_alive_timeout>3</keep_alive_timeout>
     <shutdown_wait_unfinished>5</shutdown_wait_unfinished>
-    <max_server_memory_usage>1300000000</max_server_memory_usage>
+    <max_server_memory_usage>2200000000</max_server_memory_usage>
     <mark_cache_size>16777216</mark_cache_size>
     <background_pool_size>4</background_pool_size>
     <merge_tree>
@@ -592,9 +561,6 @@ const BASE: &str = "<clickhouse>
     <trace_log remove=\"1\"/><text_log remove=\"1\"/><metric_log remove=\"1\"/>
     <asynchronous_metric_log remove=\"1\"/><query_metric_log remove=\"1\"/><processors_profile_log remove=\"1\"/>
     <background_schedule_pool_log remove=\"1\"/><aggregated_zookeeper_log remove=\"1\"/>
-    <graphite_rollup>
-        <default><function>avg</function><retention><age>0</age><precision>60</precision></retention></default>
-    </graphite_rollup>
     <zookeeper>
         <node><host>s1r1</host><port>9181</port></node>
         <node><host>s1r2</host><port>9181</port></node>
@@ -612,26 +578,7 @@ const USERS: &str = "<clickhouse>
 </clickhouse>";
 
 fn topology(prefix: &str) -> Topology {
-    let nodes = NODES.map(|(name, shard, keeper)| Node {
-        id: NodeId::new(format!("{prefix}-{name}")),
-        cluster: ClusterName::new("test"),
-        name: name.into(),
-        roles: [Some(Role::Server), keeper.map(|_| Role::Keeper)].into_iter().flatten().collect(),
-        shard: Some(shard.into()),
-        replica: Some(name.into()),
-        keeper_id: keeper,
-        host: name.into(),
-        address: None,
-        phase: Phase::Active,
-        operation: None,
-        data_disks: None,
-        zone: None,
-        machine_type: None,
-        image: None,
-        state: NodeState::Running,
-        launched_at: None,
-        tags: BTreeMap::new(),
-    });
+    let nodes = NODES.map(|(name, shard, keeper)| node(&format!("{prefix}-{name}"), name, shard, keeper));
     Topology { cluster: ClusterName::new("test"), nodes: nodes.into() }
 }
 
@@ -700,9 +647,9 @@ async fn quiet(image: &str) {
     let (done, creates) = (AtomicBool::new(false), RwLock::new(true));
     let watch = async {
         for _ in 0..10 {
-            let report = lab.full_look("", Severity::Warning).await;
+            let report = lab.full_look("", Severity::Critical).await;
             // Some statement has yet to reach every node.
-            let on_its_way = |line: &String| line.starts_with("info schema/drift: table app.t_");
+            let on_its_way = |line: &String| line.contains(" schema/drift: table app.t_");
             assert!(said(&report).iter().all(on_its_way), "a busy cluster\n{}", show(&report));
         }
         // ClickHouse gives up an ON CLUSTER statement when the server stops in the middle of it. That is damage
@@ -718,6 +665,8 @@ async fn quiet(image: &str) {
             let late = "(id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id SETTINGS distributed_ddl_task_timeout = 0";
             lab.sql(other, &format!("CREATE TABLE app.late_{name} ON CLUSTER main {late}")).await;
             lab.start_server(name).await;
+            let caught_up = async || lab.try_sql(name, &format!("SELECT * FROM app.late_{name}")).await.success();
+            wait("the table made in the meantime", 60, caught_up).await;
             only_this("started the server on").await;
             if keeper.is_some() {
                 lab.stop(name, "clickhouse-keeper").await;
@@ -757,8 +706,8 @@ async fn quick_faults(image: &str) {
     expect(&elsewhere, 300, "a wrong host on a tag", &["unknown cluster/tags: s2r2"]).await;
 
     // This user is told of every table, but not how it is defined.
-    let half_blind = "CREATE USER weak ON CLUSTER main; GRANT ON CLUSTER main SHOW TABLES, REMOTE ON *.* TO weak;
-        GRANT ON CLUSTER main SELECT ON system.* TO weak; GRANT ON CLUSTER main CREATE TEMPORARY TABLE ON *.* TO weak";
+    let half_blind =
+        "CREATE USER weak ON CLUSTER main; GRANT ON CLUSTER main SHOW TABLES ON *.*, SELECT ON system.* TO weak";
     lab.sql("s1r1", half_blind).await;
     let unseen = NODES.iter().flat_map(|(name, ..)| NEEDS_TABLES.map(|check| format!("unknown {check}: {name}")));
     let unseen: Vec<_> = unseen.collect();
@@ -772,9 +721,7 @@ async fn quick_faults(image: &str) {
     let hosts = ["cluster/remote-servers", "cluster/tags"];
     let hosts = NODES.iter().flat_map(|(name, ..)| hosts.map(|check| format!("unknown {check}: {name}")));
     let hosts: Vec<_> = hosts.collect();
-    let clocks = "unknown cluster/clocks: the servers could not compare their clocks: a row policy hides rows from the \
-                  ClickHouse user that kh uses; drop it for that user. It is on system.clusters";
-    let hidden: Vec<_> = unseen.iter().copied().chain(hosts.iter().map(String::as_str)).chain([clocks]).collect();
+    let hidden: Vec<_> = unseen.iter().copied().chain(hosts.iter().map(String::as_str)).collect();
     let report = expect(&lab.cx_as("veiled"), 60, "a user with a row policy", &hidden).await;
     assert!(show(&report).contains("drop row policies on system tables"));
     lab.on_all("DROP ROW POLICY veil ON system.clusters; DROP USER veiled").await;
@@ -829,7 +776,6 @@ async fn quick_faults(image: &str) {
         by_uuid.as_str(),
         "warning cluster/remote-servers: s2r2",
         "warning replication/ghost-replica: replica s2r2 of app.ev",
-        "warning replication/ghost-replica: replica s2r2 of app.graphite",
         "warning replication/ghost-replica: replica node-s2r2 of app.composed",
         "warning replication/ghost-replica: replica s2r2 of app.plain",
         "warning replication/ghost-replica: replica s2r2 of app.quoted",
@@ -857,6 +803,7 @@ async fn quick_faults(image: &str) {
         "CREATE TABLE app.gone (id UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/haunted/1', 'gone') ORDER BY id",
         "DETACH TABLE app.gone PERMANENTLY",
         "CREATE USER lonely IDENTIFIED WITH no_password; GRANT SELECT ON app.* TO lonely",
+        "CREATE FUNCTION twice AS x -> x * 2",
         "CREATE TABLE app.outside ON CLUSTER main (id UInt64) ENGINE = MySQL('db:3306', 'd', 't', 'u', 'not-a-secret')",
     ] {
         lab.sql("s1r1", sql).await;
@@ -890,21 +837,15 @@ async fn quick_faults(image: &str) {
     let (before, after) = split.rsplit_once(">true<").unwrap();
     lab.put("s2r1", REMOTE, &format!("{before}>false<{after}")).await;
     lab.put("s2r2", REMOTE, &remote_servers(&[&["s1r1", "s1r2"], &["s2r1"]])).await;
-    let password = "<interserver_http_credentials><user>u</user><password>p</password></interserver_http_credentials>";
-    lab.put("s2r1", INTERSERVER, &interserver("s2r1").replace("</clickhouse>", &format!("{password}</clickhouse>")))
-        .await;
     lab.on_all("SYSTEM RELOAD CONFIG").await;
 
     let wanted = [
         "critical access/drift: row policy app.mine ON ev",
-        "critical cluster/macros: s1r1",
         "critical cluster/macros: s2r1, s2r2",
-        "critical cluster/macros: s2r2",
         "critical cluster/tags: s2r2",
         "critical replication/different-paths: app.apart in shard 1",
         "critical replication/different-paths: app.apart in shard 2",
         "critical replication/ghost-replica: replica s1r2 of app.haunted",
-        "critical replication/interserver: interserver_http_credentials",
         "critical replication/unreplicated-table: app.local",
         "info cluster/stuck-ddl: s2r1",
         "info schema/drift: hidden values",
@@ -921,6 +862,7 @@ async fn quick_faults(image: &str) {
         "warning replication/ghost-replica: replica before of database renamed",
         "warning replication/ghost-replica: replica gone of database spare",
         "warning replication/unreplicated-table: app.hollow",
+        "warning schema/drift: function twice",
         "warning schema/drift: table app.haunted",
         "warning schema/drift: table app.hollow",
         "warning schema/drift: view app.only_here",
@@ -1074,16 +1016,11 @@ async fn slow_faults(image: &str) {
     };
     wait("the session of the dead server to end", 150, drop_replica).await;
     lab.sql("s2r1", "SYSTEM START FETCHES app.lost; SYSTEM START FETCHES app.nowhere").await;
-    // A server without its table looks like one that has yet to create it, as long as a statement about it waits.
+    // The statement about it waits for s1r2, which does not know itself, and for the dead server.
     lab.sql("s1r2", "DETACH TABLE app.half PERMANENTLY").await;
     let comment = "ALTER TABLE app.half ON CLUSTER main MODIFY COMMENT 'x' SETTINGS distributed_ddl_task_timeout = 0";
     lab.sql("s1r1", comment).await;
-    // The statement about `later` that waits for the dead server says nothing about `late`.
-    lab.sql(
-        "s1r1",
-        "CREATE DATABASE later ON CLUSTER main SETTINGS distributed_ddl_task_timeout = 0; CREATE VIEW app.late AS SELECT 1",
-    )
-    .await;
+    lab.sql("s1r1", "CREATE VIEW app.late AS SELECT 1").await;
 
     let behind = [
         "app.blocked on s1r2",
@@ -1103,16 +1040,14 @@ async fn slow_faults(image: &str) {
         expect(&cx, secs, what, &wanted).await
     };
     let young = [
-        "critical replication/interserver: s1r1 from s1r2",
         "info replication/parts-nobody-has: app.nowhere",
         "info replication/parts-nobody-has: app.only on s2r2",
         "info replication/parts-nobody-has: app.unseen on s2r2",
         "warning cluster/remote-servers: s1r2",
         "warning replication/lost-parts: app.lost on s2r1 and its replicas",
         "warning replication/parts-nobody-has: app.trimmed on s2r2",
-        "info replication/ghost-replica: replica s1r2 of app.half",
-        "info schema/drift: database later",
-        "info schema/drift: table app.half",
+        "critical replication/ghost-replica: replica s1r2 of app.half",
+        "warning schema/drift: table app.half",
         "warning schema/drift: table app.paused",
         "warning schema/drift: view app.late",
     ];
@@ -1125,7 +1060,6 @@ async fn slow_faults(image: &str) {
     let later = [
         "critical cluster/stuck-ddl: s1r2",
         "critical replication/ghost-replica: replica s1r2 of app.half",
-        "critical replication/interserver: s1r1 from s1r2",
         "critical replication/parts-nobody-has: app.nowhere",
         "critical replication/parts-nobody-has: app.only on s2r2",
         "critical replication/parts-nobody-has: app.unseen on s2r2",
@@ -1139,7 +1073,6 @@ async fn slow_faults(image: &str) {
         "warning replication/stuck-queue: app.failing on s1r1",
         "warning replication/stuck-queue: app.failing on s1r2",
         "warning replication/stuck-queue: app.paused on s1r2",
-        "warning schema/drift: database later",
         "warning schema/drift: table app.half",
         "warning schema/drift: table app.paused",
         "warning schema/drift: view app.late",
@@ -1181,12 +1114,10 @@ async fn slow_faults(image: &str) {
 }
 
 /// The checks that believe nothing when a server hides tables or their definitions.
-const NEEDS_TABLES: [&str; 12] = [
+const NEEDS_TABLES: [&str; 10] = [
     "access/drift",
-    "cluster/macros",
     "replication/different-paths",
     "replication/ghost-replica",
-    "replication/interserver",
     "replication/lag",
     "replication/lost-parts",
     "replication/parts-nobody-has",
@@ -1197,27 +1128,24 @@ const NEEDS_TABLES: [&str; 12] = [
 ];
 
 /// The checks that go by numbers from Keeper, which are all 0 on a server that has lost it.
-const NEEDS_KEEPER: [&str; 6] = [
+const NEEDS_KEEPER: [&str; 5] = [
     "replication/different-paths",
     "replication/ghost-replica",
-    "replication/interserver",
     "replication/lag",
     "replication/lost-parts",
     "replication/parts-nobody-has",
 ];
 
 /// The checks that cannot be complete when a server does not answer.
-const ASKS_SERVERS: [&str; 17] = [
+const ASKS_SERVERS: [&str; 15] = [
     "access/drift",
     "cluster/clocks",
-    "cluster/compatibility-pin",
     "cluster/macros",
     "cluster/remote-servers",
     "cluster/tags",
     "cluster/versions",
     "replication/different-paths",
     "replication/ghost-replica",
-    "replication/interserver",
     "replication/lag",
     "replication/lost-parts",
     "replication/parts-nobody-has",
@@ -1253,10 +1181,8 @@ async fn keeper_faults(image: &str) {
         "critical replication/readonly-replica: app.plain on s2r2",
         "critical replication/readonly-replica: shared.t on s2r2",
         "critical replication/readonly-replica: app.composed on s2r2",
-        "critical replication/readonly-replica: app.graphite on s2r2",
         "critical replication/readonly-replica: app.machine on s2r2",
         "critical replication/readonly-replica: app.quoted on s2r2",
-        "unknown cluster/macros: s2r2",
     ];
     let blind = NEEDS_KEEPER.map(|check| format!("unknown {check}: s2r2"));
     let readonly = [&readonly[..], &blind.each_ref().map(String::as_str)].concat();
@@ -1468,7 +1394,6 @@ async fn mistaken_identity(image: &str) {
         "critical replication/readonly-replica: app.ev on s2r2",
         "critical replication/readonly-replica: app.more on s2r2",
         "info schema/drift: table app.split",
-        "unknown replication/interserver: s2r1",
         "warning keeper/config-files: s2r2",
     ];
     let wanted = [&blind.each_ref().map(String::as_str)[..], &apart].concat();
@@ -1481,51 +1406,11 @@ async fn mistaken_identity(image: &str) {
     lab.start_server("s2r2").await;
     lab.expect(300, "one Keeper for all again", &[]).await;
 
-    passwords(&lab).await;
     twins(&lab).await;
-}
-
-/// Servers that ask each other for a password, which the probe does not have.
-async fn passwords(lab: &Lab) {
-    let with = |name: &str, password: &str| {
-        let credentials = format!(
-            "<interserver_http_credentials><user>u</user><password>{password}</password></interserver_http_credentials>"
-        );
-        interserver(&format!("alt-{name}")).replace("</clickhouse>", &format!("{credentials}</clickhouse>"))
-    };
-    for (name, ..) in NODES {
-        lab.put(name, INTERSERVER, &with(name, "one")).await;
-    }
-    lab.on_all("SYSTEM RELOAD CONFIG; SYSTEM FLUSH LOGS; TRUNCATE TABLE IF EXISTS system.part_log").await;
-    let nobody_knows = NODES.map(|(name, ..)| format!("unknown replication/interserver: {name}"));
-    lab.expect(300, "a password that nobody has used", &nobody_knows.each_ref().map(String::as_str)).await;
-    for name in ["s1r1", "s2r1"] {
-        lab.sql_in_time(name, "INSERT INTO app.more VALUES (2)").await;
-    }
-    for name in ["s1r2", "s2r2"] {
-        lab.sql_in_time(name, "SYSTEM SYNC REPLICA app.more; INSERT INTO app.more VALUES (3)").await;
-    }
-    for name in ["s1r1", "s2r1"] {
-        lab.sql_in_time(name, "SYSTEM SYNC REPLICA app.more").await;
-    }
-    lab.on_all("SYSTEM FLUSH LOGS").await;
-    lab.expect(300, "a password that works", &[]).await;
-
-    lab.put("s1r2", INTERSERVER, &with("s1r2", "two")).await;
-    lab.sql("s1r2", "SYSTEM RELOAD CONFIG").await;
-    lab.sql_in_time("s1r1", "INSERT INTO app.more VALUES (4)").await;
-    lab.expect(300, "two passwords", &["critical replication/interserver: interserver_http_credentials"]).await;
-    for (name, ..) in NODES {
-        lab.put(name, INTERSERVER, &interserver(&format!("alt-{name}"))).await;
-    }
-    lab.on_all("SYSTEM RELOAD CONFIG").await;
-    lab.expect(300, "no password", &[]).await;
 }
 
 /// Two servers that are one replica. The advice must not cost a row, so the test follows it.
 async fn twins(lab: &Lab) {
-    // Only app.ev shall lose a part. The last insert into app.more could still wait for its next try to copy.
-    lab.sql_in_time("s1r2", "SYSTEM SYNC REPLICA app.more").await;
     lab.sql("s1r2", "SYSTEM SYNC REPLICA app.ev; SYSTEM STOP FETCHES app.ev").await;
     lab.sql("s1r1", "INSERT INTO app.ev SELECT 200 + number FROM numbers(5)").await;
     lab.stop("s1r1", "clickhouse-server").await;
@@ -1537,7 +1422,6 @@ async fn twins(lab: &Lab) {
     let blind = [
         "replication/different-paths",
         "replication/ghost-replica",
-        "replication/interserver",
         "replication/lag",
         "replication/lost-parts",
         "replication/parts-nobody-has",
@@ -1598,143 +1482,6 @@ async fn twins(lab: &Lab) {
 
 const ZOOKEEPER: &str = "/etc/clickhouse-server/config.d/zookeeper.xml";
 const USERS_IN_KEEPER: &str = "/etc/clickhouse-server/config.d/users-in-keeper.xml";
-
-/// One server is newer than the rest, one has a wrong clock, and one another time zone.
-#[cfg(target_arch = "aarch64")]
-async fn upgrade_and_clocks() {
-    let lab = Lab::start([OLD, NEW, OLD, OLD]).await;
-    lab.fill().await;
-    // The new version splits this grant in two.
-    for sql in [
-        "CREATE TABLE app.low ON CLUSTER main (id UInt64, l LowCardinality(String)) ENGINE = ReplicatedMergeTree ORDER BY id",
-        "CREATE USER boss ON CLUSTER main; GRANT ON CLUSTER main ACCESS MANAGEMENT ON *.* TO boss",
-        "CREATE VIEW app.odd ON CLUSTER main AS SELECT 1 AS a",
-    ] {
-        lab.sql("s1r1", sql).await;
-    }
-    lab.sql("s1r2", "CREATE OR REPLACE VIEW app.odd AS SELECT 2 AS a; GRANT SELECT ON app.low TO boss").await;
-    // Made on each server by itself, this view has another column type on the new version.
-    lab.on_all("CREATE VIEW app.types AS SELECT if(id > 1, 'many', 'few') AS c FROM app.low").await;
-    let types = "SELECT create_table_query FROM system.tables WHERE database = 'app' AND name = 'types'";
-    assert_ne!(lab.sql("s1r1", types).await, lab.sql("s1r2", types).await, "both versions print it the same");
-    let versions = [
-        "warning cluster/versions: ClickHouse",
-        "warning cluster/versions: Keeper",
-        "warning schema/drift: view app.odd",
-        "warning access/drift: GRANT SELECT ON app.low TO boss",
-        "info access/drift: GRANT ROLE ADMIN...",
-        "info access/drift: GRANT CREATE TOKEN...",
-    ];
-    let unpinned = [&versions[..], &["warning cluster/compatibility-pin: s1r2"]].concat();
-    lab.expect(300, "one new server without a pin", &unpinned).await;
-    let during = [
-        "info cluster/versions: ClickHouse",
-        "info cluster/versions: Keeper",
-        "warning cluster/compatibility-pin: s1r2",
-        "warning schema/drift: view app.odd",
-        "warning access/drift: GRANT SELECT ON app.low TO boss",
-        "info access/drift: GRANT ROLE ADMIN...",
-        "info access/drift: GRANT CREATE TOKEN...",
-    ];
-    lab.expect_during("upgrade", &lab.cx(), "the same while kh runs", &during).await;
-    let pin = "<clickhouse><profiles><default><compatibility>26.3</compatibility></default></profiles></clickhouse>";
-    lab.put("s1r2", "/etc/clickhouse-server/users.d/keephouse-compat.xml", pin).await;
-    lab.sql("s1r2", "SYSTEM RELOAD CONFIG").await;
-    let report = lab.expect_during("upgrade", &lab.cx(), "a pin that came too late", &during).await;
-    assert!(show(&report).contains("compatibility per settings profile: default: 26.3"));
-    lab.stop("s1r2", "clickhouse-server").await;
-    lab.start_server("s1r2").await;
-    lab.zk("rm '/keephouse/main/lock'").await;
-    lab.expect(300, "one new server with a pin", &versions).await;
-
-    let library =
-        docker_ok(&["run", "--rm", "-i", "--entrypoint=bash", "rust:1-slim-trixie", "-c", BUILD_SKEW], SKEW).await;
-    let install = format!("echo /skew.so > /etc/ld.so.preload; base64 -d > /skew.so <<'END'\n{library}\nEND");
-    lab.sh("s2r1", &install).await;
-    lab.stop("s2r1", "clickhouse-server").await;
-    lab.background("s2r1", "SKEW_SECS=-5", SERVER).await;
-    lab.server_is_up("s2r1").await;
-    let slow = [&versions[..], &["warning cluster/clocks: s2r1"]].concat();
-    lab.expect(300, "a clock that is 5 s slow", &slow).await;
-
-    lab.stop("s2r1", "clickhouse-server").await;
-    lab.background("s2r1", "SKEW_SECS=90", SERVER).await;
-    lab.server_is_up("s2r1").await;
-    lab.put(
-        "s2r2",
-        "/etc/clickhouse-server/config.d/zone.xml",
-        "<clickhouse><timezone>Asia/Tokyo</timezone></clickhouse>",
-    )
-    .await;
-    lab.stop("s2r2", "clickhouse-server").await;
-    lab.start_server("s2r2").await;
-    let wrong = [&versions[..], &["critical cluster/clocks: s2r1", "critical cluster/clocks: time zones"]].concat();
-    lab.expect(300, "a clock that is 90 s fast and another time zone", &wrong).await;
-}
-
-const BUILD_SKEW: &str = "gcc -O1 -fno-stack-protector -shared -fPIC -x c -o /skew.so - && base64 /skew.so";
-
-/// Shifts the clock of a process. The kernel cannot do that for a container, and ClickHouse reads the time
-/// without the C library, so this replaces the functions that the kernel maps into the process. It writes them the way a
-/// debugger does, because newer kernels do not let a process make that memory writable.
-const SKEW: &str = r#"
-#define _GNU_SOURCE
-#include <elf.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/auxv.h>
-#include <time.h>
-#include <unistd.h>
-static long shift;
-static long ask_kernel(long clock, struct timespec *to) {
-  register long x8 asm("x8") = 113; register long x0 asm("x0") = clock; register struct timespec *x1 asm("x1") = to;
-  asm volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory", "cc");
-  return x0;
-}
-static int shifted_clock(long clock, struct timespec *to) {
-  long result = ask_kernel(clock, to);
-  if (!result && (clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE)) to->tv_sec += shift;
-  return result;
-}
-static int shifted_day(long *to, void *zone) {
-  struct timespec now;
-  shifted_clock(CLOCK_REALTIME, &now);
-  if (to) { to[0] = now.tv_sec; to[1] = now.tv_nsec / 1000; }
-  return 0;
-}
-static void redirect(int memory, char *at, void *to) {
-  struct { uint32_t jump[2]; void *to; } code = {{0x58000050, 0xd61f0200}, to}; /* ldr x16, 8; br x16 */
-  if (pwrite(memory, &code, sizeof code, (off_t)at) != sizeof code) abort();
-  __builtin___clear_cache(at, at + sizeof code);
-}
-__attribute__((constructor)) static void start(void) {
-  const char *secs = getenv("SKEW_SECS");
-  char *image = (char *)getauxval(AT_SYSINFO_EHDR);
-  if (!secs || !image) return;
-  int minus = *secs == '-';
-  for (secs += minus; *secs; secs++) shift = shift * 10 + (*secs - '0');
-  if (minus) shift = -shift;
-  Elf64_Ehdr *head = (void *)image;
-  Elf64_Phdr *part = (void *)(image + head->e_phoff);
-  Elf64_Dyn *entry = 0;
-  for (int i = 0; i < head->e_phnum; i++) {
-    if (part[i].p_type == PT_DYNAMIC) entry = (void *)(image + part[i].p_vaddr);
-  }
-  Elf64_Sym *symbols = 0; char *names = 0;
-  for (; entry->d_tag; entry++) {
-    if (entry->d_tag == DT_SYMTAB) symbols = (void *)(image + entry->d_un.d_ptr);
-    if (entry->d_tag == DT_STRTAB) names = image + entry->d_un.d_ptr;
-  }
-  int memory = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
-  for (Elf64_Sym *s = symbols; (char *)s < names; s++) {
-    if (!strcmp(names + s->st_name, "__kernel_clock_gettime")) redirect(memory, image + s->st_value, shifted_clock);
-    if (!strcmp(names + s->st_name, "__kernel_gettimeofday")) redirect(memory, image + s->st_value, shifted_day);
-  }
-  close(memory);
-}
-"#;
 
 #[tokio::test]
 #[ignore = "needs Docker"]
@@ -1826,10 +1573,32 @@ async fn keeper_trouble_26_12() {
     keeper_faults(NEW).await;
 }
 
-/// It changes the clock by patching machine code, which is written for ARM only.
-#[cfg(target_arch = "aarch64")]
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn one_server_ahead_in_version_or_time() {
-    upgrade_and_clocks().await;
+async fn one_server_ahead_in_version_or_time_zone() {
+    let lab = Lab::start([OLD, NEW, OLD, OLD]).await;
+    lab.fill().await;
+    // The new version splits this grant in two.
+    lab.sql("s1r1", "CREATE USER boss ON CLUSTER main; GRANT ON CLUSTER main ACCESS MANAGEMENT ON *.* TO boss").await;
+    // Made on each server by itself, this view has another column type on the new version.
+    lab.on_all("CREATE VIEW app.types AS SELECT if(id > 1, 'many', 'few') AS c FROM app.plain").await;
+    let types = "SELECT create_table_query FROM system.tables WHERE database = 'app' AND name = 'types'";
+    assert_ne!(lab.sql("s1r1", types).await, lab.sql("s1r2", types).await, "both versions print it the same");
+    let differ = [
+        "warning access/drift: GRANT CREATE TOKEN...",
+        "warning access/drift: GRANT ROLE ADMIN...",
+        "warning schema/drift: view app.types",
+    ];
+    let versions = ["warning cluster/versions: ClickHouse", "warning cluster/versions: Keeper"];
+    lab.expect(300, "one new server", &[&versions[..], &differ].concat()).await;
+    let during = ["info cluster/versions: ClickHouse", "info cluster/versions: Keeper"];
+    lab.expect_during("upgrade", &lab.cx(), "the same while kh runs", &[&during[..], &differ].concat()).await;
+    lab.zk("rm '/keephouse/main/lock'").await;
+
+    let zone = "<clickhouse><timezone>Asia/Tokyo</timezone></clickhouse>";
+    lab.put("s2r2", "/etc/clickhouse-server/config.d/zone.xml", zone).await;
+    lab.stop("s2r2", "clickhouse-server").await;
+    lab.start_server("s2r2").await;
+    let wanted = [&versions[..], &differ, &["critical cluster/clocks: time zones"]].concat();
+    lab.expect(300, "another time zone", &wanted).await;
 }

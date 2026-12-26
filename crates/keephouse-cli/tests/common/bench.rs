@@ -7,11 +7,11 @@
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use keephouse_cli::local::Local;
 use keephouse_cli::operations::Operations;
 use keephouse_core::exec::{NodeExec, Script};
 use keephouse_core::{ExitCode, Node, NodeState};
 use keephouse_docker::{Docker, LocalCluster};
+use keephouse_testkit::docker::docker_ok;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -69,7 +69,7 @@ impl Bench {
     }
 
     pub async fn end(self) {
-        local(self.name, &format!("down --confirm {}", self.name)).await;
+        local(self.name, "down --yes").await;
         assert!(self.cluster.status().await.unwrap().is_empty());
     }
 
@@ -134,8 +134,7 @@ impl Bench {
 
     /// The machine is gone at once, as when its hardware fails.
     pub async fn kill(&self, node: &Node) {
-        let killed = Command::new("docker").args(["kill", node.id.as_str()]).output().await.unwrap();
-        assert!(killed.status.success(), "{}", String::from_utf8_lossy(&killed.stderr));
+        docker_ok(&["kill", node.id.as_str()]).await;
     }
 
     pub async fn shell(&self, node: &Node, script: &str) -> String {
@@ -168,8 +167,8 @@ impl Bench {
 
 /// `kh local`, which must succeed.
 async fn local(name: &str, line: &str) -> String {
-    let backend = Operations { local: Local { prefix: Some(prefix()) }, ..Operations::default() };
-    let line = format!("local {line} --cluster {name} --yes");
+    let backend = Operations { prefix: Some(prefix()), ..Operations::default() };
+    let line = format!("local {line} --cluster {name}");
     let ran = Kh { patience: Duration::from_secs(1800), ..Kh::new(&backend) }.run(&line).await;
     println!("$ kh {line}\n{}{}", ran.out, ran.err);
     assert_eq!(ran.code, ExitCode::Ok);

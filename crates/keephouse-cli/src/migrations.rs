@@ -13,7 +13,7 @@ use keephouse_migrate::report::Event;
 use keephouse_migrate::{Engine, Listener, Options, Request, Set, Source, files};
 
 use crate::backend::migrate::{CheckReport, Comparison, Goal, Plan, Status};
-use crate::backend::{Change, Details, Live, Made, Migrations, Prepared, Target, Verdict, Wish, not_built};
+use crate::backend::{Change, Details, Live, Made, Migrations, Prepared, Target, Verdict, Wish};
 use crate::ops::here;
 use crate::reach::{Reach, warn_of_open_password};
 
@@ -64,7 +64,7 @@ pub(crate) async fn prepare(
             let comparison = hosts.compare(set).await?;
             (hosts.operation(set.clone(), &comparison), Details::Hosts(comparison), false)
         }
-        _ => return not_built(),
+        other => unreachable!("not a change of migrations: {other:?}"),
     };
     let cx = OpCx { lease: operation.lease, ..reach.op_cx(target, live) };
     Ok(Prepared { plan: operation.plan, cx, node: None, resumed, details: Some(details) })

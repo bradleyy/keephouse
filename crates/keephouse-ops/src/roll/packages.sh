@@ -18,6 +18,7 @@ fail() {
 try_when_free() {
   local tries=0
   until out=$("$@" 2>&1); do
+    status=$?
     case $out in
       *"get lock"* | *"frontend lock"* | *"database is locked"* | *"locked by another process"*) ;;
       *) return 1 ;;
@@ -27,7 +28,12 @@ try_when_free() {
     sleep 5
   done
 }
-when_free() { try_when_free "$@" || fail "$1 failed: $(printf '%s\n' "$out" | grep -v '^ *$' | tail -n 5)"; }
+when_free() {
+  try_when_free "$@" && return
+  local how="$1 failed"
+  if [ $status -eq 137 ]; then how="$1 was killed, as happens when a machine runs out of memory"; fi
+  fail "$how: $(printf '%s\n' "$out" | grep -v '^ *$' | tail -n 5)"
+}
 
 # All that a release has. Other packages, such as clickhouse-backup, have versions of their own.
 packages=(clickhouse-client clickhouse-common-static clickhouse-common-static-dbg clickhouse-keeper
@@ -62,6 +68,8 @@ installed() {
 }
 names() { installed | cut -d ' ' -f 1; }
 is_cut_off() { installed | grep -qv ' installed$'; }
+# Every question below would take an empty list for "nothing is missing".
+if [ -z "$(installed)" ]; then fail "$manager does not say which ClickHouse packages are installed"; fi
 
 # apt gives a file its name when it is complete. dnf does not.
 has_file() {

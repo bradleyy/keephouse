@@ -1,15 +1,14 @@
 //! Where the data is, and how much room is left.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use keephouse_core::check::{Finding, Looked, Severity};
 use keephouse_core::{Result, Role};
 use serde::Deserialize;
 
-use super::facts::{At, FIND_SERVER, Facts, NO_DISK, Place, Tables, ago, finding, many, percent, size};
-use super::parts::with_limits;
+use super::facts::{At, FIND_SERVER, Facts, NO_DISK, Place, many, percent, size};
 use crate::Gaps;
+use crate::common::{ago, finding};
 
 pub(super) async fn data_disk(at: At<'_>) -> Result<Looked> {
     // A server that is down because its disk is missing must still be looked at.
@@ -195,7 +194,7 @@ fn entry<'a>(target: &str, facts: &'a Facts) -> Option<&'a [String]> {
     facts.all("fstab").find(|entry| entry.len() == 3 && entry[0] == target)
 }
 
-/// Whether a boot without the data disk leaves ClickHouse stopped. All of this was tried with a missing disk.
+/// Whether a boot without the data disk leaves ClickHouse stopped.
 fn starts_only_with_its_disk(target: &str, facts: &Facts) -> bool {
     let words = |key| facts.all(key).filter_map(|values| values.first()).flat_map(|line| line.split_whitespace());
     let unit = facts.text("mount_unit");
@@ -218,21 +217,11 @@ struct Disk {
     moves_on_at: f64,
 }
 
-/// Parts that ClickHouse would merge into one, had it the room.
-#[derive(Debug, Clone, Deserialize)]
-struct Blocked {
-    subject: String,
-    partition: String,
-    parts: u64,
-    needs: u64,
-    has: u64,
-    tables: u64,
-}
-
 /// ClickHouse merges at most this much at once by default, and wants twice as much free.
 const ENOUGH_TO_MERGE: u64 = 2 * (150 << 30);
 
 pub(super) async fn space(at: At<'_>) -> Result<Looked> {
+    at.shows_all_rows(&["disks", "storage_policies"]).await?;
     let disks: Vec<Disk> = at
         .rows(
             "SELECT d.name AS name, any(d.path) AS path, any(d.total_space) AS total, any(d.free_space) AS free,
@@ -249,52 +238,7 @@ pub(super) async fn space(at: At<'_>) -> Result<Looked> {
     if disks.is_empty() {
         return at.unclear(NO_DISK);
     }
-    let mut findings: Vec<_> = disks.iter().filter_map(|disk| judge_space(&at, disk)).collect();
-    let (tables, blocked) = match no_room_to_merge(&at).await {
-        Ok(answer) => answer,
-        Err(error) => {
-            let mut gaps = Gaps::default();
-            gaps.add(&at.node.name, error);
-            return Ok(gaps.finish(findings));
-        }
-    };
-    let mut stuck: Vec<_> = blocked.iter().map(|blocked| judge_blocked(&at, blocked)).collect();
-    at.note_more(&mut stuck, blocked.len(), blocked.first().map_or(0, |blocked| blocked.tables));
-    findings.append(&mut stuck);
-    Ok(at.seen(&tables, findings))
-}
-
-async fn no_room_to_merge(at: &At<'_>) -> Result<(Arc<Tables>, Vec<Blocked>)> {
-    let tables = at.tables().await?;
-    // Many parts of like size that belong together, not a few big old ones, which ClickHouse leaves alone
-    // anyway. That a merge needs twice the size of its parts is the rule of ClickHouse's own selection.
-    let blocked: Vec<Blocked> = at
-        .rows(format!(
-            "SELECT concat(p.database, '.', p.table) AS subject, p.partition_id AS partition, p.n AS parts,
-                2 * least(p.bytes, t.max_bytes_to_merge_at_max_space_in_pool) AS needs,
-                toUInt64(greatest(toInt64(room.free) - toInt64(t.min_unreserved_disk_space_for_merge), 0)) AS has,
-                uniqExact(subject) OVER () AS tables
-            FROM (
-                SELECT database, table, partition_id, count() AS n, sum(bytes_on_disk) AS bytes, max(bytes_on_disk) AS largest
-                FROM system.parts WHERE active AND {readable}
-                GROUP BY database, table, partition_id HAVING bytes >= 5 * largest
-            ) AS p
-            INNER JOIN {limits} AS t ON t.database = p.database AND t.name = p.table
-            INNER JOIN (
-                SELECT s.policy_name AS policy, max(d.unreserved_space) AS free
-                FROM (SELECT policy_name, arrayJoin(disks) AS disk FROM system.storage_policies) AS s
-                INNER JOIN system.disks AS d ON d.name = s.disk GROUP BY policy
-            ) AS room ON room.policy = t.storage_policy
-            WHERE needs > has AND p.largest < t.max_bytes_to_merge_at_max_space_in_pool
-            ORDER BY needs DESC LIMIT 1 BY subject LIMIT 10",
-            readable = tables.readable,
-            limits = with_limits(
-                &tables.readable,
-                &["max_bytes_to_merge_at_max_space_in_pool", "min_unreserved_disk_space_for_merge"]
-            ),
-        ))
-        .await?;
-    Ok((tables, blocked))
+    Ok(disks.iter().filter_map(|disk| judge_space(&at, disk)).collect::<Vec<_>>().into())
 }
 
 fn judge_space(at: &At, disk: &Disk) -> Option<Finding> {
@@ -328,19 +272,6 @@ fn judge_space(at: &At, disk: &Disk) -> Option<Finding> {
         evidence,
         "Grow the disk, or drop old partitions. Look in system.detached_parts and system.tables for what takes most",
     ))
-}
-
-fn judge_blocked(at: &At, blocked: &Blocked) -> Finding {
-    finding(
-        Severity::Warning,
-        at.about(&blocked.subject),
-        "a partition cannot be merged into one part, because the disk lacks the room",
-        vec![
-            format!("partition {}: {}", blocked.partition, many(blocked.parts, "part")),
-            format!("merging them needs {} free, and there is {}", size(blocked.needs), size(blocked.has)),
-        ],
-        "Grow the disk, or drop old partitions",
-    )
 }
 
 /// The arguments are the directories with data.

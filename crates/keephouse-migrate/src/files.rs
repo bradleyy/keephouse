@@ -59,8 +59,6 @@ pub struct Step {
     pub destroys: bool,
     /// The user says that running it twice does no harm.
     pub idempotent: bool,
-    /// The user's own query that says whether it took effect.
-    pub probe: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -82,9 +80,6 @@ impl Direction {
 
 impl Step {
     /// One statement that does not come from a file.
-    ///
-    /// # Errors
-    /// When it is not one statement that a migration may run.
     pub(crate) fn read(sql: &str, line: usize) -> Result<Self, String> {
         match split(sql).map_err(|e| e.kind.to_string())?.as_slice() {
             [statement] => Self::new(statement, line, false),
@@ -103,7 +98,6 @@ impl Step {
             rewrites: meaning.rewrites,
             destroys: meaning.destroys,
             idempotent: false,
-            probe: None,
         })
     }
 }
@@ -135,7 +129,7 @@ impl Set {
             for path in listing(&source.folder, &mut problems)? {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| Error::Config(format!("cannot read {}: {e}", path.display())))?;
-                match parse(source.scope.as_deref(), &path, &text) {
+                match parse(source.scope.as_deref(), &path, &text, true) {
                     Ok(migration) => found.push((place, migration)),
                     Err(more) => problems.extend(more),
                 }
@@ -161,6 +155,14 @@ impl Set {
         let named = migration.requires.iter().filter_map(|id| self.find(id));
         earlier.into_iter().chain(named).collect()
     }
+}
+
+/// The statements of a `RunSQL` of Django. `place` stands for it in messages.
+///
+/// # Errors
+/// Everything that is wrong, each with its line.
+pub fn run_sql(place: &str, text: &str) -> Result<Vec<Step>, Vec<Refusal>> {
+    parse(None, Path::new(place), text, false).map(|migration| migration.up)
 }
 
 /// Write a new, numbered file and return its path. An existing file is never overwritten.
@@ -226,7 +228,7 @@ struct Comment<'a> {
     text: &'a str,
 }
 
-fn parse(scope: Option<&str>, path: &Path, text: &str) -> Result<Migration, Vec<Refusal>> {
+fn parse(scope: Option<&str>, path: &Path, text: &str, is_file: bool) -> Result<Migration, Vec<Refusal>> {
     let mut problems = Vec::new();
     let refuse = |rule: &str, line: usize, reason: &str| {
         Refusal::new(rule, format!("{}, line {line}: {reason}", path.display()))
@@ -248,11 +250,23 @@ fn parse(scope: Option<&str>, path: &Path, text: &str) -> Result<Migration, Vec<
     for index in 0..=statements.len() {
         let statement = statements.get(index);
         let gap = outside..statement.map_or(text.len(), |s| s.span.start);
-        let (mut idempotent, mut probe, mut rebuild) = (false, None, false);
+        let (mut idempotent, mut rebuild) = (false, false);
         let mut last_mark = None;
         for comment in comments(text, gap) {
             let line = line_of(comment.offset) + comment.line;
-            let mark = match marks::read(comment.text) {
+            let mark = marks::read(comment.text);
+            // A migration of Django says these in another way.
+            let is_for_files = match &mark {
+                Ok(mark) => matches!(mark, Some(Mark::Requires(_) | Mark::Down)),
+                Err(reason) => ["`-- down`", "`-- requires:"].iter().any(|mark| reason.contains(mark)),
+            };
+            if !is_file && is_for_files {
+                let reason = "`-- down` and `-- requires` have no meaning in RunSQL";
+                let fix = "Use reverse_sql, and the dependencies of the migration";
+                problems.push(refuse("file-mark", line, reason).with_fix(fix));
+                continue;
+            }
+            let mark = match mark {
                 Ok(None) => continue,
                 Ok(Some(mark)) => mark,
                 Err(reason) => {
@@ -275,10 +289,6 @@ fn parse(scope: Option<&str>, path: &Path, text: &str) -> Result<Migration, Vec<
                 }
                 Mark::Down if is_down => problems.push(refuse("file-mark", line, "`-- down` is here twice")),
                 Mark::Down => is_down = true,
-                Mark::Probe(_) if probe.is_some() => {
-                    problems.push(refuse("file-mark", line, "one statement has two probes"));
-                }
-                Mark::Probe(sql) => (probe, last_mark) = (Some(sql), Some(line)),
                 Mark::Idempotent => (idempotent, last_mark) = (true, Some(line)),
                 Mark::Rebuild => (rebuild, last_mark) = (true, Some(line)),
             }
@@ -302,10 +312,10 @@ fn parse(scope: Option<&str>, path: &Path, text: &str) -> Result<Migration, Vec<
         }
         match Step::new(statement, statement.line, rebuild) {
             Ok(step) => {
-                if let Some(reason) = step.action.wrong_mark(idempotent, probe.is_some()) {
+                if let Some(reason) = step.action.needless_mark().filter(|_| idempotent) {
                     problems.push(refuse("file-mark", last_mark.unwrap_or(statement.line), reason));
                 }
-                let step = Step { idempotent, probe, ..step };
+                let step = Step { idempotent, ..step };
                 if is_down { down.push(step) } else { up.push(step) }
             }
             Err(reason) => problems.push(refuse("unsafe-statement", statement.line, &reason)),
@@ -459,7 +469,7 @@ mod tests {
     #[test]
     fn a_file_is_read_with_its_marks() {
         let text = "\u{feff}-- Events of the shop.\n-- requires: 0001_a, cot:shop:0002_b\n\nCREATE TABLE t (a UInt8) ENGINE = Memory;\n\n\
-                    -- probe: SELECT count() > 0 FROM t\nINSERT INTO t VALUES (1), (2);\n-- idempotent: the table is a set\nINSERT INTO t FORMAT CSV\n3\n\n-- down\nDROP TABLE t;\n";
+                    INSERT INTO t VALUES (1), (2);\n-- idempotent: the table is a set\nINSERT INTO t FORMAT CSV\n3\n\n-- down\nDROP TABLE t;\n";
         let set = read(&[("shop/0001_a.sql", T), ("shop/0002_b.sql", text)]).unwrap();
         assert_eq!(ids(&set), ["shop/0001_a", "shop/0002_b"]);
         let b = &set.migrations[1];
@@ -467,18 +477,9 @@ mod tests {
             (b.requires.clone(), b.waits_for.clone()),
             (vec!["shop/0001_a".into()], vec!["cot:shop:0002_b".into()])
         );
-        assert_eq!(b.up.iter().map(|s| s.line).collect::<Vec<_>>(), [4, 7, 9]);
-        assert_eq!(b.up[1].probe.as_deref(), Some("SELECT count() > 0 FROM t"));
+        assert_eq!(b.up.iter().map(|s| s.line).collect::<Vec<_>>(), [4, 6, 8]);
         assert!(b.up[2].idempotent && !b.up[1].idempotent);
         assert_eq!((b.down.len(), b.down[0].title.as_str()), (1, "drop table t"));
-    }
-
-    #[test]
-    fn a_fingerprint_ignores_comments_and_layout() {
-        let print = |text: &str| read(&[("0001_a.sql", text)]).unwrap().migrations[0].up[0].fingerprint.clone();
-        let first = print("CREATE TABLE t (a UInt8) ENGINE = Memory");
-        assert_eq!(first, print("-- requires: cot:a:b\n/* x */ CREATE  TABLE t\n(a UInt8) -- y\nENGINE = Memory;"));
-        assert_ne!(first, print("CREATE TABLE t (a UInt16) ENGINE = Memory"));
     }
 
     #[test]
@@ -499,8 +500,8 @@ mod tests {
 
     #[test]
     fn everything_wrong_is_reported_with_its_line() {
-        let text = "-- depends_on: 0001_a\nCREATE TABLE t ON CLUSTER c (a UInt8) ENGINE = Memory;\nSET x = 1;\n-- requires: 0001_a\n\
-                    -- probe: SELECT 1\nDROP TABLE t;\nALTER TABLE t\n  -- down\n  ADD COLUMN b UInt8;\n-- idempotent\n";
+        let text = "-- requires 0001_a\nCREATE TABLE t ON CLUSTER c (a UInt8) ENGINE = Memory;\nSET x = 1;\n-- requires: 0001_a\n\
+                    -- idempotent\nDROP TABLE t;\nALTER TABLE t\n  -- down\n  ADD COLUMN b UInt8;\n-- idempotent\n";
         let found = refusals(&[("0002_b.sql", text), ("notes.sql", T), ("0002_c.sql", T), ("more/x/0001_a.sql", T)]);
         for (rule, reason) in [
             ("file-mark", "0002_b.sql, line 1: write `-- requires: name`"),

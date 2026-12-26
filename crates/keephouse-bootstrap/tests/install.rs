@@ -54,7 +54,7 @@ fn only_the_known_key(distro: &str) {
     // The download is replaced: its target is the last argument but one.
     let try_key = |key: &str| {
         let result = machine.run(&format!("{LOAD} curl() {{ cp /keys/{key} \"${{@: -2:1}}\"; }}; add_repository"), "");
-        (result.status.success(), String::from_utf8(result.stdout).unwrap())
+        (result.success(), result.stdout)
     };
     for key in ["stranger", "right-first", "right-last", "no-key"] {
         let (accepted, why) = try_key(key);
@@ -77,8 +77,8 @@ fn old_processors_are_refused(machine: &Container) {
         ("26.8.74.6", "aarch64", "/old", true),
     ] {
         let result = machine.run(&format!("{LOAD} KEEPHOUSE_VERSION={version}; check_cpu {cpu} {file}"), "");
-        assert_eq!(result.status.success(), fine, "{version} {cpu} {file}: {result:?}");
-        assert_eq!(String::from_utf8(result.stdout).unwrap().contains("needs a processor with AVX2"), !fine);
+        assert_eq!(result.success(), fine, "{version} {cpu} {file}: {result:?}");
+        assert_eq!(result.stdout.contains("needs a processor with AVX2"), !fine);
     }
 }
 
@@ -103,7 +103,7 @@ fn the_image_has_another_version(distro: &str) {
              install_clickhouse 2>/run/keephouse/log || {{ tail /run/keephouse/log; exit 1; }}"
         );
         let result = machine.run(&script, "");
-        (result.status.success(), String::from_utf8(result.stdout).unwrap())
+        (result.success(), result.stdout)
     };
     let versions = || {
         let list = if distro == "ubuntu" {
@@ -146,7 +146,7 @@ fn other_package_work_is_waited_for(machine: &Container) {
             ),
             "",
         );
-        (result.status.success(), String::from_utf8(result.stdout).unwrap())
+        (result.success(), result.stdout)
     };
     for lock in ["lock-frontend", "lock"] {
         let python = format!(
@@ -167,7 +167,7 @@ fn the_end_during_a_look(machine: &Container) {
     let ends_with = |last_act: &str| {
         machine.sh("rm -f /var/lib/keephouse/bootstrapped; echo running >/run/keephouse/bootstrap");
         let flock = format!("#!/bin/sh\n{last_act}\n");
-        assert!(machine.run("cat >/fake/flock && chmod +x /fake/flock", &flock).status.success());
+        assert!(machine.run("cat >/fake/flock && chmod +x /fake/flock", &flock).success());
         machine.sh(&format!("PATH=/fake:$PATH\n{}", progress_script().body))
     };
     let done = "cp /var/lib/cloud/data/instance-id /var/lib/keephouse/bootstrapped; rm -f /run/keephouse/bootstrap";

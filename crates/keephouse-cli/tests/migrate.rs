@@ -40,7 +40,7 @@ fn write(bench: &Bench, name: &str, text: &str) {
     std::fs::write(bench.folder.path().join("migrations").join(name), text).unwrap();
 }
 
-/// All in one, because each cluster takes a minute and 2.3 GB.
+/// All in one, because each cluster takes a minute and up to 3 GB.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn migrations_on_a_cluster_whose_nodes_come_and_go() {

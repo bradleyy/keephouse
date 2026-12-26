@@ -39,7 +39,7 @@ pub(crate) async fn point(host: &str, id: &NodeId) -> Result<()> {
     }
     Err(Error::Cloud {
         operation: format!("point {host} at {}", now.config.hostname),
-        message: "the node does not have the name. If it is cut off from the network, heal it, then try again".into(),
+        message: "the node does not have the name, so something else changed it at the same time. Try again".into(),
         retryable: true,
     })
 }
@@ -53,13 +53,8 @@ pub(crate) async fn settle(container: &Container) -> Result<()> {
     if container.endpoint().is_some_and(|e| e.aliases.clone().unwrap_or_default() == names) {
         return Ok(());
     }
-    // A node that `partition` cut off must not come back through this. `heal` calls it again.
-    let cut_off = container.running() && docker(&["exec", id, "ls", "/run"]).await?.lines().any(|f| f == "kh-route");
     if container.endpoint().is_some() {
         docker(&["network", "disconnect", base, id]).await?;
-    }
-    if cut_off {
-        return Ok(());
     }
     let mut args = vec!["network", "connect"];
     for name in &names {

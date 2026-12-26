@@ -6,10 +6,9 @@ FROM ${BASE}
 LABEL keephouse.local/node-image=1
 
 # Machine images have curl and ip. The ClickHouse image lacks curl, and its ip is the small one of busybox.
-# iptables turns new clients away while the last ones finish.
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      curl iproute2 iptables systemd >/dev/null \
+      curl iproute2 systemd >/dev/null \
  && apt-get clean \
  && find /lib/systemd/system/*.wants /etc/systemd/system/*.wants -type l \
       ! -name '*tmpfiles*' ! -name '*journal*' -delete

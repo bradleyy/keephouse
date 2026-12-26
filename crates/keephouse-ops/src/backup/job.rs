@@ -6,12 +6,11 @@ use futures_util::future::join_all;
 use keephouse_core::event::Event;
 use keephouse_core::plan::OpCx;
 use keephouse_core::sql::{Query, literal};
-use keephouse_core::text::brief;
+use keephouse_core::text::{brief, size};
 use keephouse_core::{Error, Node, NodeState, Result};
 use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 
-use super::catalogue::size;
 use super::place::Place;
 use super::store::{explain, with_role};
 

@@ -5,7 +5,6 @@
 //! replica set of their own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -14,14 +13,14 @@ use keephouse_core::sql::{Query, Sql, ident, literal};
 use keephouse_core::text::brief;
 use keephouse_core::{Error, Moment, Node, Result};
 use keephouse_server::system;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 use tokio::try_join;
 
 use crate::copy::ANSWER_TIMEOUT;
 use crate::inventory::{ReplicaId, check_loaded, detached_tables, is_unfinished, read_own_databases};
 use crate::ours::Ours;
-use crate::parts::{At, Held, Pending, Uncovered, Wanted, absent, pending};
+use crate::parts::{At, Held, Pending, Uncovered, Wanted, absent, outermost, pending};
 
 /// Longer lists of parts are only counted.
 const NAMES: usize = 50;
@@ -34,8 +33,7 @@ type Name = (String, String);
 /// How many parts each table has lost for good, by `database.table`.
 pub type LostParts = BTreeMap<String, u64>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completeness {
     Complete,
     Incomplete {
@@ -47,18 +45,16 @@ pub enum Completeness {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableProof {
     /// `database.table`.
     pub table: String,
-    #[serde(flatten)]
     pub state: Completeness,
 }
 
 /// What a replica was found to have, table by table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proof {
-    pub node: String,
     /// Why the question could not be answered at all, or not for every table.
     pub unknown: Vec<String>,
     pub tables: Vec<TableProof>,
@@ -69,27 +65,6 @@ impl Proof {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.unknown.is_empty() && self.tables.iter().all(|table| table.state == Completeness::Complete)
-    }
-}
-
-impl fmt::Display for Proof {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_complete() {
-            return writeln!(f, "{} is complete: {} replicated tables checked.", self.node, self.tables.len());
-        }
-        writeln!(f, "{} is not known to be complete.", self.node)?;
-        for reason in &self.unknown {
-            writeln!(f, "Unknown: {reason}")?;
-        }
-        for table in &self.tables {
-            let (state, reasons) = match &table.state {
-                Completeness::Complete => continue,
-                Completeness::Incomplete { reasons } => ("Incomplete", reasons),
-                Completeness::Unknown { reasons } => ("Unknown", reasons),
-            };
-            writeln!(f, "{state}: {}: {}", table.table, reasons.join("; "))?;
-        }
-        Ok(())
     }
 }
 
@@ -148,7 +123,7 @@ pub async fn prove_complete(
     patience: Duration,
 ) -> Proof {
     let sql: &dyn Sql = &Ours(sql);
-    let mut proof = Proof { node: node.name.clone(), unknown: Vec::new(), tables: Vec::new() };
+    let mut proof = Proof { unknown: Vec::new(), tables: Vec::new() };
     let mut seen = Vec::new();
     for answer in join_all(std::iter::once(node).chain(peers).map(|node| Seen::read(sql, node))).await {
         match answer {
@@ -237,6 +212,54 @@ fn check(name: &Name, here: &Seen<'_>, peers: &[Seen<'_>], lost_before: &LostPar
     finding
 }
 
+/// The parts of these replicas that `node` lacks, by Keeper path. Until `deadline` it waits for those that it lacks at
+/// first, and not for the ones that come later.
+async fn still_missing(
+    sql: &dyn Sql,
+    node: &Node,
+    keeper: &str,
+    replicas: &[At],
+    deadline: Instant,
+) -> Result<BTreeMap<String, Uncovered>> {
+    let everything = Wanted::Of(replicas.to_vec());
+    let mut first = None;
+    let mut looks = 0;
+    loop {
+        let pending = pending(sql, node, keeper).await?;
+        let wanted = first.as_ref().unwrap_or(&everything);
+        let mut missing = absent(sql, node, keeper, wanted, &Held::Here, &pending, NAMES).await?;
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let is_late = Instant::now() >= deadline;
+        if !missing.values().any(Uncovered::is_cut_short) {
+            let parts = missing.iter().flat_map(|(path, parts)| parts.names.iter().map(|n| (path.clone(), n.clone())));
+            let parts = first.insert(Wanted::Parts(parts.collect()));
+            // What was dropped since then never comes. That is rare, so it is not asked every time.
+            if is_late || looks % 10 == 0 {
+                let held = Held::By(replicas);
+                let dropped = absent(sql, node, keeper, parts, &held, &Pending::new(), usize::MAX).await?;
+                for (path, dropped) in &dropped {
+                    if let Some(parts) = missing.get_mut(path) {
+                        parts.names.retain(|name| !dropped.names.contains(name));
+                        parts.total = parts.names.len() as u64;
+                    }
+                }
+                missing.retain(|_, parts| parts.total > 0);
+                if !dropped.is_empty() {
+                    // The rows can be in a new part, as after DETACH and ATTACH. So look at everything again.
+                    first = None;
+                }
+            }
+        }
+        if is_late {
+            return Ok(missing);
+        }
+        looks += 1;
+        sleep(TICK).await;
+    }
+}
+
 /// Add to `findings` the tables whose peers have data that `here` lacks.
 async fn check_parts(
     sql: &dyn Sql,
@@ -256,25 +279,7 @@ async fn check_parts(
         keepers.entry(&id.keeper).or_default().extend(same.map(|other| (other.path.clone(), other.replica.clone())));
     }
     for (keeper, replicas) in keepers {
-        let mut wanted = Wanted::Of(replicas);
-        let missing = loop {
-            let answer = match pending(sql, here.node, keeper).await {
-                Ok(pending) => absent(sql, here.node, keeper, &wanted, &Held::Here, &pending, NAMES).await,
-                Err(error) => Err(error),
-            };
-            let Ok(missing) = answer.as_ref() else { break answer };
-            if missing.is_empty() || Instant::now() >= deadline {
-                break answer;
-            }
-            // From now on wait for these parts only.
-            if !missing.values().any(Uncovered::is_cut_short) {
-                let parts =
-                    missing.iter().flat_map(|(path, parts)| parts.names.iter().map(|n| (path.clone(), n.clone())));
-                wanted = Wanted::Parts(parts.collect());
-            }
-            sleep(TICK).await;
-        };
-        match missing {
+        match still_missing(sql, here.node, keeper, &replicas, deadline).await {
             Ok(missing) => {
                 for (path, parts) in missing {
                     let Some(finding) = tables.get(&(keeper, path.as_str())).and_then(|name| findings.get_mut(name))
@@ -393,10 +398,14 @@ pub async fn observe_removal(sql: &dyn Sql, node: &Node, peers: &[Node]) -> Resu
         let fetching = fetching.filter(|(path, _)| places.contains_key(path));
         for wanted in [Wanted::Of(silent), Wanted::Parts(fetching.cloned().collect())] {
             let parts = absent(sql, asked.node, keeper, &wanted, &Held::By(&answering), &waiting, usize::MAX).await?;
-            still_needed.extend(named(&parts, places));
             lost.extend(parts.into_iter().flat_map(|(path, parts)| {
                 parts.names.into_iter().map(move |name| (keeper.as_str(), (path.clone(), name)))
             }));
+        }
+        for (path, place) in places {
+            let names = lost.iter().filter(|(of, (table, _))| of == keeper && table == path);
+            let names = outermost(names.map(|(_, (_, name))| name.as_str()));
+            still_needed.extend(names.into_iter().map(|name| format!("{} {name}", place.table)));
         }
     }
     let mut queues = queues.iter();
@@ -466,17 +475,6 @@ impl Seen<'_> {
     }
 }
 
-/// `database.table part` for each part.
-fn named<'a>(
-    parts: &'a BTreeMap<String, Uncovered>,
-    places: &'a BTreeMap<String, Place>,
-) -> impl Iterator<Item = String> + 'a {
-    parts.iter().flat_map(|(path, parts)| {
-        let table = places.get(path).map_or(path, |place| &place.table);
-        parts.names.iter().map(move |name| format!("{table} {name}"))
-    })
-}
-
 /// One replicated table of a shard. Tables with one name in two places are two tables, so a node
 /// that has only one of them never counts as having everything.
 struct Place {
@@ -530,7 +528,6 @@ fn observation(peer: &Node, seen: Option<&Seen<'_>>, shard: &Shard) -> ReplicaOb
         max_log_entries_behind: seen
             .and_then(|_| rows().map(|(_, row)| row.log_entries_behind).collect::<Option<Vec<u64>>>())
             .map(|behind| behind.into_iter().max().unwrap_or(0)),
-        queue_size: rows().map(|(_, row)| row.queue_size).sum(),
         replicated_tables: places.len() as u64,
     }
 }
@@ -933,14 +930,14 @@ mod tests {
         let lost = LostParts::from([("db.t".to_owned(), 3)]);
         let prove = async |odd| prove_complete(&Two(odd), &here, &there, &lost, Duration::ZERO).await;
         let healthy = prove(None).await;
-        assert!(healthy.is_complete() && healthy.tables.len() == 1, "{healthy}");
+        assert!(healthy.is_complete() && healthy.tables.len() == 1, "{healthy:?}");
         let refused = json!([{"result": 0}]);
         for (odd, expected) in [
             (("ch1", "CHECK GRANT", refused.clone()), "may not see every table on ch1"),
             (("ch2", "CHECK GRANT", refused.clone()), "may not see every table on ch2"),
         ] {
             let proof = prove(Some(odd)).await;
-            assert!(!proof.is_complete() && proof.to_string().contains(expected), "{proof}");
+            assert!(!proof.is_complete() && format!("{proof:?}").contains(expected), "{proof:?}");
         }
 
         let look = async |odd| observe_removal(&Two(odd), &here, &there).await.unwrap();

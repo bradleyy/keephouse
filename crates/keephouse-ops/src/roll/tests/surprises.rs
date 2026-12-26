@@ -60,11 +60,10 @@ async fn an_upgrade_does_not_pin_again_what_the_second_half_has_released() {
     everybody_serves(&sim);
 }
 
-/// The last look can wait for queries and send rows on for half an hour, and only then the signal goes out.
 #[tokio::test(start_paused = true)]
 async fn a_server_stays_up_when_its_peer_dies_before_the_signal() {
     let sim = apart(NEW);
-    let cx = after(&sim, "last-look:s1r1", |sim| sim.with(|state| state.stop_machine("s1r2")));
+    let cx = after(&sim, "hand-over:s1r1", |sim| sim.with(|state| state.stop_machine("s1r2")));
     let found = rules(Command::restart(Service::Server, Some("s1r1")).run_in(cx).await.map(|_| ()));
     assert_eq!(stops(&sim, 0), Vec::<String>::new(), "nobody serves the shard now");
     assert!(found.contains(&"node-not-running".into()) && found.contains(&"back-in-service".into()), "{found:?}");

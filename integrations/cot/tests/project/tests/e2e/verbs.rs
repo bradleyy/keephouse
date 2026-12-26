@@ -161,20 +161,16 @@ fn a_password_works_and_is_never_shown() {
     assert!(run.err.contains("Authentication failed") && !run.err.contains("secret"), "{run:?}");
 }
 
-#[test]
-fn the_readme_names_the_rights_that_the_engine_needs() {
-    test_docker::documented_rights(include_str!("../../../../README.md"));
-}
-
-/// The README lists the rights. Nobody sees that something is missing there who tests as a user that may do everything.
+/// docs/migrations.md lists the rights. Nobody sees that one is missing there who tests as a user that may do everything.
 #[test]
 #[ignore = "needs Docker"]
-fn the_rights_in_the_readme_are_enough() {
+fn the_documented_rights_are_enough() {
     let mut project = Project::new(Sql::Sqlite, "shop", &[VIEW, ORDER_ID]);
     let user = format!("m_{}", project.database);
     project.ask(&format!("CREATE USER {user}"));
+    project.ask(&format!("GRANT ALL ON {}.* TO {user}", project.database));
     let grant = |project: &Project, title: &str| {
-        for statement in project.rights(title, &user) {
+        for statement in test_docker::rights(title, &user) {
             project.ask(&statement);
         }
     };
@@ -198,8 +194,8 @@ fn the_rights_in_the_readme_are_enough() {
     assert_eq!(project.run("clickhouse make first").code, 1);
     project.run("clickhouse repair").refused(&["may not see everything", "[partial-view]", "GRANT SHOW"]);
 
-    grant(&project, "`make` needs");
-    grant(&project, "`repair` needs");
+    grant(&project, "#### For make");
+    grant(&project, "#### For repair and a full check");
     for verb in ["make first", "make --check", "apply --yes", "repair --yes", "check"] {
         project.run(&format!("clickhouse {verb}")).ok();
     }

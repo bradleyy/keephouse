@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use cot::Bootstrapper;
 use cot::project::{WithApps, WithConfig};
-use keephouse_app::command::Verb;
+use keephouse_app::command::{Make, Verb};
 use keephouse_app::needs::{gone, waiting};
 use keephouse_app::output::{Output, in_short};
 use keephouse_app::verbs::{self, Run, Told, cannot_tell, read_for};
@@ -35,35 +35,38 @@ pub(crate) async fn run(args: Args, bootstrapper: Bootstrapper<WithConfig>) -> E
 
 async fn dispatch(args: Args, out: &Output, told: &Told, bootstrapper: Bootstrapper<WithConfig>) -> Result<ExitCode> {
     let Args { common: args, with_cot, without_cot } = args;
-    if args.schema {
+    if let Verb::Make(Make { schema: true, .. }) = args.verb {
         return verbs::print(out, &table::declared());
     }
     let settings = settings::from_config(bootstrapper.context().config())?;
-    if args.verb == Verb::New {
-        return verbs::new(out, &settings, args.subject.as_deref().unwrap_or_default());
+    if let Verb::New { name } = &args.verb {
+        return verbs::new(out, &settings, name);
     }
-    let set = read_for(args.verb, &settings)?;
+    let set = read_for(&args.verb, &settings)?;
     let project = bootstrapper.with_apps();
     let (cot, gates) = (CotMigrations::of(project.context().apps())?, gates());
     let mut refusals = APP.unknown(&set, &cot.tokens());
     // A gate may be written before its file, and `make` writes that. With --check everything has to be there.
-    if args.verb != Verb::Make || args.check {
+    if !matches!(args.verb, Verb::Make(Make { check: false, .. })) {
         refusals.extend(cot.wrong_gates(&set));
         refusals.extend(cot.circles(&set, &gates));
     }
+    let verb = args.verb.clone();
     let run = Run { args, out: out.clone(), settings, set, refusals, told: told.clone() };
     run.may_begin()?;
-    let migration = run.args.subject.clone();
     let both = Both { run, cot, gates, without_cot };
-    match both.run.args.verb {
-        Verb::New | Verb::Make => both.run.make(&table::declared()).await,
-        Verb::Plan | Verb::Apply if with_cot => both.with_cot(project).await,
-        Verb::Plan | Verb::Apply => both.alone(project, migration.map_or(Goal::Latest, Goal::Through)).await,
-        Verb::Down => both.alone(project, Goal::Revert(migration.unwrap_or_default())).await,
+    match verb {
+        Verb::New { name } => verbs::new(out, &both.run.settings, &name),
+        Verb::Make(make) => both.run.make(make, &table::declared()).await,
+        Verb::Plan { .. } | Verb::Apply { .. } if with_cot => both.with_cot(project).await,
+        Verb::Plan { migration } | Verb::Apply { migration, .. } => {
+            both.alone(project, migration.map_or(Goal::Latest, Goal::Through)).await
+        }
+        Verb::Down { migration, .. } => both.alone(project, Goal::Revert(migration)).await,
         Verb::Status => both.run.status().await,
         Verb::Check => both.check(project).await,
-        Verb::Repair => both.run.repair().await,
-        Verb::Settle => both.run.settle().await,
+        Verb::Repair { .. } => both.run.repair().await,
+        Verb::Settle { migration, step, done, .. } => both.run.settle(&migration, step, done).await,
     }
 }
 
@@ -119,8 +122,6 @@ impl Both {
         APP.explain(&mut plan, |_, wait| waits_for_cot(wait));
         if reverts {
             plan.refusals.extend(self.needed_by_cot(&plan, sql.as_ref(), there.as_ref()));
-        } else {
-            plan.refusals.extend(self.run.emptied(&engine).await?);
         }
         let code = self.run.show(&mut plan, None)?;
         if self.run.args.runs() {
@@ -151,7 +152,6 @@ impl Both {
                 None
             }
         };
-        plan.refusals.extend(self.run.emptied(&engine).await?);
         if legs.iter().flatten().any(|leg| matches!(leg, Leg::Cot(_))) {
             plan.warnings.push(
                 "this plan does not say what the migrations of Cot change or delete, because Cot does not tell. Read \
@@ -176,7 +176,7 @@ impl Both {
     async fn check(&self, project: Bootstrapper<WithApps>) -> Result<ExitCode> {
         let engine = self.run.engine().await?;
         let set = &self.run.set;
-        let mut report = engine.check(set).await?;
+        let mut report = self.run.check(&engine).await?;
         if APP.is_wanted(set) || !self.gates.is_empty() {
             let there = match open(project).await {
                 Ok(sql) => applied_in(sql.as_ref()).await.map(|there| there.ok_or_else(|| unknown(sql.as_ref()))),
