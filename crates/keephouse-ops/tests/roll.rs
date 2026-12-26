@@ -1114,7 +1114,8 @@ impl AmazonLinux {
         told.lines().next_back() == Some("done")
     }
 
-    /// Kill the installation as soon as rpm knows that many of the new packages.
+    /// Kill the installation as soon as rpm knows that many of the new packages. It is over within 50 ms of
+    /// the first one, so it has to stand still during each look.
     async fn cut_off_installation(&self, version: &str, registered: usize) {
         let script = format!(
             "{{ echo 'task=install version={version} verb=install unit=clickhouse-server'; cat /packages.sh; }} >/cut.sh
@@ -1122,7 +1123,9 @@ impl AmazonLinux {
              if [ {registered} = 0 ]; then
                until ls /usr/bin | grep -q '^clickhouse;'; do kill -0 $! || exit 1; done
              else
-               until [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -ge {registered} ]; do kill -0 $! || exit 1; done
+               while kill -STOP -- -$! || exit 1; [ \"$(rpm -qa 'clickhouse*' | grep -c -- '-{version}-')\" -lt {registered} ]; do
+                 kill -CONT -- -$!; sleep 0.005
+               done
              fi
              kill -9 -- -$!"
         );
@@ -1179,6 +1182,10 @@ async fn dnf_goes_on_after_a_cut_and_the_trial_leaves_the_server_alone() {
     assert!(machine.is("is-held", old).await);
     machine.shell("dnf -y -q upgrade 'clickhouse*'").await;
     assert!(machine.is("is-installed", old).await, "an update went past the lock");
+    let mute = r#"mkdir /mute && printf '#!/bin/sh\n[ "$1" = -qa ] || exec /usr/bin/rpm "$@"\n' >/mute/rpm && chmod +x /mute/rpm"#;
+    machine.shell(mute).await;
+    let (done, told) = machine.try_shell("PATH=/mute:$PATH bash /task.sh").await;
+    assert!(!done && told.contains("does not say"), "an empty list counts: {told}");
     assert!(!machine.is("is-held", new).await, "a lock on another version counts");
 
     let (_, versions) = machine.packages("list", "", "install").await;
