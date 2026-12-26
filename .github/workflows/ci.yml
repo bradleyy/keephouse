@@ -84,8 +84,11 @@ jobs:
           - { part: migrations, tests: --package keephouse-migrate --lib --tests }
           - { part: commands, tests: --package keephouse-cli --package keephouse-docker --tests }
           - { part: backups, tests: --package keephouse-ops --test backup }
-          - { part: replacing nodes, tests: --package keephouse-ops --test replace --test docker }
-          - { part: scaling and upgrades, tests: --package keephouse-ops --test scale --test roll }
+          # A job that runs out of time does not say why a test failed, so the long ones are apart.
+          - { part: replacing nodes on the newest version, tests: --package keephouse-ops --test replace, names: NEWEST }
+          - { part: replacing nodes on the others, tests: --package keephouse-ops --test replace, names: --skip NEWEST }
+          - { part: scaling, tests: --package keephouse-ops --test scale }
+          - { part: upgrades, tests: --package keephouse-ops --test roll --test docker }
           - { part: doctor, tests: --package keephouse-doctor --lib --test docker }
           - { part: replication, tests: --package keephouse-doctor --test replication }
           - { part: the rest, tests: --workspace --exclude keephouse-migrate --exclude keephouse-cli --exclude keephouse-docker --exclude keephouse-ops --exclude keephouse-doctor --lib --tests }
@@ -100,7 +103,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Every ignored test is ignored for one reason: it needs Docker. Two at a time, because each
       # starts several servers.
-      - run: cargo test ${{ matrix.tests }} --locked --no-fail-fast -- --ignored --test-threads=2
+      - run: cargo test ${{ matrix.tests }} --locked --no-fail-fast -- --ignored --test-threads=2 ${{ matrix.names }}
       - name: Show containers left behind, the disk, and what ran out of memory
         if: failure()
         run: |
