@@ -25,10 +25,9 @@ use crate::{disk, engine, image, names, traffic, user_data};
 /// The ClickHouse version a local cluster runs unless told otherwise.
 pub const DEFAULT_VERSION: &str = "26.8.74.6";
 
-/// Idle, each of them uses about 120 MB. The limits are what they may grow to.
-const SERVER: HostConfig = HostConfig { memory: 1000 * 1024 * 1024, nano_cpus: 2_000_000_000 };
-/// Keeper needs little, but with 300 MB an upgrade can run out: `apt-get` alone takes 100.
-const KEEPER: HostConfig = HostConfig { memory: 500 * 1024 * 1024, nano_cpus: 2_000_000_000 };
+/// What a node may grow to. Idle, it uses about 120 MB. An upgrade unpacks a program of 700 MB, and what the disk has not
+/// written yet counts as memory: with 500 MB a slow disk gets `apt-get` killed.
+const LIMITS: HostConfig = HostConfig { memory: 1000 * 1024 * 1024, nano_cpus: 2_000_000_000 };
 
 /// How long the nodes may take to form a cluster once they are started.
 const FORM: Duration = Duration::from_secs(300);
@@ -340,17 +339,17 @@ impl LocalCluster {
             (tags::CLUSTER.into(), self.cluster.to_string()),
             (tags::HOST.into(), name.clone()),
         ]);
-        let (limits, user_data) = match &member.duty {
+        let user_data = match &member.duty {
             Duty::Server { shard } => {
                 tags.insert(tags::ROLES.into(), "server".into());
                 tags.insert(tags::SHARD.into(), shard.clone());
                 tags.insert(tags::REPLICA.into(), name.clone());
-                (SERVER, user_data::server(layout, shard, name, name)?)
+                user_data::server(layout, shard, name, name)?
             }
             Duty::Keeper { id } => {
                 tags.insert(tags::ROLES.into(), "keeper".into());
                 tags.insert(tags::KEEPER_ID.into(), id.to_string());
-                (KEEPER, user_data::keeper(layout, *id))
+                user_data::keeper(layout, *id)
             }
         };
         let container = make(NewContainer {
@@ -358,7 +357,7 @@ impl LocalCluster {
             name,
             token: &member.token(),
             image,
-            limits,
+            limits: LIMITS,
             tags,
             named: true,
             disk: true,
@@ -372,9 +371,17 @@ impl LocalCluster {
 
 /// Let clients in to a new cluster. From then on `up` only starts it.
 async fn open(nodes: &[(Container, Seen)]) -> Result<()> {
+    // `kh doctor` reads this log. By itself the server makes it some seconds after its first query.
+    let log = "curl -sS --fail-with-body --data-binary 'SYSTEM FLUSH LOGS query_log' http://127.0.0.1:8123/ >&2";
+    let log = Script::new("make the query log", log).with_timeout(Duration::from_secs(60));
     for (container, seen) in nodes {
-        if container.node(seen)?.has_role(Role::Server) {
-            traffic::attach(&NodeId::new(&container.id), FORM).await?;
+        let node = container.node(seen)?;
+        if node.has_role(Role::Server) {
+            let made = run_script(&node.id, &node.name, &log).await?;
+            if !made.success() {
+                return Err(Error::Exec { node: node.name, status: made.status.to_string(), stderr: made.stderr });
+            }
+            traffic::attach(&node.id, FORM).await?;
         }
     }
     let opened = Tags::from([(OPENED.into(), "yes".into())]);

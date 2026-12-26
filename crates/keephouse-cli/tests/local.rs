@@ -49,7 +49,7 @@ async fn a_cluster_from_its_start_to_its_end_26_12() {
     from_start_to_end("26.12.5.12").await;
 }
 
-/// All in one, because each cluster takes a minute and 2.5 GB.
+/// All in one, because each cluster takes a minute and up to 3 GB.
 async fn from_start_to_end(version: &str) {
     let name = format!("local-{}", version.split('.').take(2).collect::<Vec<_>>().join("-"));
     let cluster = LocalCluster::new(&name).unwrap().with_prefix(&prefix()).unwrap();
