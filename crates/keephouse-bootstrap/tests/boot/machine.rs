@@ -120,7 +120,8 @@ impl Machine {
             let (name, serial) = disk.split_once(' ').unwrap();
             table += &format!("/dev/{name}|disk||Amazon Elastic Block Store|{serial}|21474836480|\n");
         }
-        assert!(self.container.run("cat >/test/disks", &table).success());
+        // In one step: the machine looks at this file all the time.
+        assert!(self.container.run("cat >/test/disks.new && mv /test/disks.new /test/disks", &table).success());
     }
 
     /// It takes commands. The boot itself may go on: it does until the data disk is there.
