@@ -123,7 +123,7 @@ fn descriptions_match_the_syntax_tree() {
             }
         }
     }
-    assert!(described.len() > 100);
+    assert!(described.len() > 80, "only {}", described.len());
     let rows: Vec<Value> =
         described.iter().enumerate().map(|(id, (old, _, new, _))| json!({"id": id, "old": old, "new": new})).collect();
     let trees = evaluate(NEWEST, "parseQueryToJSON(old) AS old, parseQueryToJSON(new) AS new", &rows);

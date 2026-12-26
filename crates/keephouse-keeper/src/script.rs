@@ -43,7 +43,7 @@ pub struct Reply<'a> {
 
 impl Reply<'_> {
     /// `timeout` ended the command. busybox reports the signal, coreutils 124.
-    fn timed_out(&self) -> bool {
+    pub fn timed_out(&self) -> bool {
         matches!(self.status, 124 | 137 | 143)
     }
 

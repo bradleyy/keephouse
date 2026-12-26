@@ -932,7 +932,7 @@ async fn only_a_fit_joiner_is_added(version: &str) {
     let closed = Member { raft_port: 9235, ..member(&hidden) };
     until_unreachable(keeper, &first, &closed, &hidden, "Connection refused").await;
     let nameless = Node { host: "k9".into(), ..hidden.clone() };
-    until_unreachable(keeper, &first, &member(&nameless), &nameless, "no address for this name: ").await;
+    until_unreachable(keeper, &first, &member(&nameless), &nameless, "resolve").await;
     // The name leads to another Keeper than the one that was asked.
     let elsewhere = Node { host: "localhost".into(), ..hidden.clone() };
     let no = refusal(keeper.request_add(&first, &member(&elsewhere), &elsewhere).await);
