@@ -1182,6 +1182,10 @@ async fn dnf_goes_on_after_a_cut_and_the_trial_leaves_the_server_alone() {
     assert!(machine.is("is-held", old).await);
     machine.shell("dnf -y -q upgrade 'clickhouse*'").await;
     assert!(machine.is("is-installed", old).await, "an update went past the lock");
+    let mute = r#"mkdir /mute && printf '#!/bin/sh\n[ "$1" = -qa ] || exec /usr/bin/rpm "$@"\n' >/mute/rpm && chmod +x /mute/rpm"#;
+    machine.shell(mute).await;
+    let (done, told) = machine.try_shell("PATH=/mute:$PATH bash /task.sh").await;
+    assert!(!done && told.contains("does not say"), "an empty list counts: {told}");
     assert!(!machine.is("is-held", new).await, "a lock on another version counts");
 
     let (_, versions) = machine.packages("list", "", "install").await;
