@@ -253,6 +253,20 @@ impl Clients {
         }
     }
 
+    /// Wait until each writer has had this many blocks acknowledged.
+    async fn have_written(&self, blocks: usize) {
+        let enough = async {
+            loop {
+                let written: Vec<usize> = self.acknowledged.lock().unwrap().values().map(Vec::len).collect();
+                if written.len() == 5 && written.iter().all(|written| *written >= blocks) {
+                    break;
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+        };
+        assert!(timeout(Duration::from_secs(180), enough).await.is_ok(), "the clients write too slowly");
+    }
+
     /// No block that was acknowledged before the backup was begun is missing, and none is there twice.
     async fn assert_all_in(&self, cluster: &Docker, backup: &Backup) {
         let begun = backup.covers().unwrap().as_millisecond();
@@ -522,7 +536,7 @@ async fn there_and_back(version: &str) {
     give_role(&cluster).await;
     fill(&cluster).await;
     let mut clients = Clients::start(&cluster);
-    sleep(Duration::from_secs(5)).await;
+    clients.have_written(12).await;
 
     let cx = cluster.op_cx();
     let crashes = with_crashes(&cluster, async |cx| create(&cx, Kind::Full).await).await;
@@ -539,7 +553,7 @@ async fn there_and_back(version: &str) {
     );
 
     // Enough new data that the server can be killed while it copies.
-    cluster.sql("s1r1", "INSERT INTO app.big SELECT number + 12000, randomString(1000) FROM numbers(12000)").await;
+    cluster.sql("s1r1", "INSERT INTO app.big SELECT number + 12000, randomString(1000) FROM numbers(36000)").await;
     // And rows that nobody else has when it dies.
     cluster.sql("s1r2", "SYSTEM STOP FETCHES app.`odd ``name-1`").await;
     cluster.sql("s1r1", "INSERT INTO app.`odd ``name-1` VALUES (77)").await;

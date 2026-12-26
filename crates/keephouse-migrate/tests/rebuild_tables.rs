@@ -66,9 +66,7 @@ async fn rebuild(name: &str, old: &str, insert: &str, new: &str, answer: &str) {
     merger.await.unwrap();
     for table in ["t", "twin"] {
         scene.sync(table).await;
-        scene
-            .run(1, &format!("OPTIMIZE TABLE {table} FINAL SETTINGS optimize_throw_if_noop = 1, alter_sync = 2"))
-            .await;
+        scene.merge(1, table).await;
     }
     let expected = scene.ask(&answer.replace("$t", "twin")).await;
     assert_eq!(scene.ask(&answer.replace("$t", "t")).await, expected);

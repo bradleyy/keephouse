@@ -305,7 +305,9 @@ async fn a_rebuild_that_is_given_up_leaves_nothing_behind() {
         assert_eq!(scene.ask(stagings).await, [0, 0], "{name}");
         add(&scene, 100, 10).await;
         has(&scene, "t", 110).await;
-        on_both(&scene, "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1").await;
+        for host in [1, 2] {
+            scene.merge(host, "t").await;
+        }
 
         // Whoever changes their mind begins anew.
         scene.apply().await.unwrap();

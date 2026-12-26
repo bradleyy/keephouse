@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::docker::{Container, Network, docker_ok, server_image as image, turn, wait};
 use common::{member, new_nodes, server, spec};
@@ -158,7 +158,7 @@ fn check(version: &str) {
     let _turn = turn(&ONE_AT_A_TIME);
 
     let cluster = Cluster::start(version);
-    let started = cluster.ask("SELECT toString(now() - uptime())");
+    let start = Instant::now();
     assert_eq!(cluster.ask("SELECT version()"), version);
 
     keeper(&cluster);
@@ -172,8 +172,9 @@ fn check(version: &str) {
     pinned_keeper(&cluster);
     layout_change(&cluster);
     // All of this without a restart.
+    let tested = start.elapsed().as_secs();
     let uptime: u64 = cluster.ask("SELECT uptime()").parse().unwrap();
-    assert!(uptime > 0 && cluster.ask("SELECT toString(now() - uptime())")[..15] == started[..15], "restarted");
+    assert!(uptime >= tested, "restarted");
     no_complaints(&cluster);
     without_keeper(&cluster, version);
 }

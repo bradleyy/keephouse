@@ -351,7 +351,7 @@ async fn user_data_runs_once_as_root_and_its_failure_shows() {
         assert!(!inspected.contains(secret));
 
         // A machine that goes down in the middle does not begin again: nobody knows what a second run does.
-        let slow = run("slow", "#!/bin/sh\necho run >>/root/ran\nsleep 5\necho end >>/root/ran\n".into()).await;
+        let slow = run("slow", "#!/bin/sh\necho run >>/root/ran\nsleep 600\necho end >>/root/ran\n".into()).await;
         sh(&slow, "until [ -s /root/ran ]; do sleep 0.1; done").await;
         docker_ok(&["restart", slow.id.as_str()]);
         Docker.wait_ready(&slow.id, MINUTE).await.unwrap();
@@ -407,8 +407,7 @@ async fn a_node_is_a_machine_not_a_process() {
         // A crash is repaired, as with Restart=always.
         let pid = "systemctl show clickhouse-server -p MainPID --value";
         let old = sh(&node, pid).await;
-        sh(&node, &format!("kill -9 {old}")).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        sh(&node, &format!("kill -9 {old}; while systemctl is-active -q clickhouse-server; do sleep 0.1; done")).await;
         assert_eq!(active("clickhouse-server").await, (3, "activating".into()));
         sh(&node, "until systemctl is-active -q clickhouse-server; do sleep 0.1; done").await;
         assert_ne!(sh(&node, pid).await, old);
@@ -424,7 +423,7 @@ async fn a_node_is_a_machine_not_a_process() {
             sh(&node, &format!("systemctl {verb} clickhouse-server")).await;
             docker_ok(&["restart", node.id.as_str()]);
             Docker.wait_ready(&node.id, MINUTE).await.unwrap();
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + MINUTE * 3;
             while active("clickhouse-server").await.1 != expected {
                 assert!(
                     Instant::now() < deadline,

@@ -73,13 +73,14 @@ async fn a_type_change_is_waited_for() {
     let scene = Scene::new("slow_type").await;
     scene.file("0001_t.sql", &format!("{TABLE}INSERT INTO t SELECT number, toString(number) FROM numbers(1000);"));
     scene.apply().await.unwrap();
+    scene.sync("t").await;
     for host in [1, 2] {
         scene.run(host, "SYSTEM STOP MERGES t").await;
     }
     scene.file("0002_m.sql", "ALTER TABLE t MODIFY COLUMN s UInt64;");
     let (engine, set, request) = (scene.engine().await, scene.set(), Request::default());
     let (done, ()) = tokio::join!(engine.apply(&set, &request, None), async {
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        scene.until_at_work("0002_m").await;
         assert_eq!(states(&scene).await[1], State::Partly);
         for host in [1, 2] {
             scene.run(host, "SYSTEM START MERGES t").await;

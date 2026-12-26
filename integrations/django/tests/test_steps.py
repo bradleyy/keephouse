@@ -466,6 +466,7 @@ def busy(request, tmp_path, new_database):
     running.communicate()
 
 
+@pytest.mark.parametrize("busy", [20], indirect=True)
 def test_two_runs_with_different_plans(busy):
     """While one is in the middle of a migration, the records differ. The other has to wait, and not to complain."""
     project, first = busy

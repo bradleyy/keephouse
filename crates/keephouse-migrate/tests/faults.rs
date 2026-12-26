@@ -76,13 +76,15 @@ async fn a_host_that_dies_meanwhile() {
     let scene = Scene::alone("down_during").await;
     scene.file("0001_t.sql", &format!("{TABLE}INSERT INTO t SELECT number, '' FROM numbers(1000);"));
     scene.apply().await.unwrap();
-    // Slow enough to be cut off: each row sleeps.
+    scene.sync("t").await;
+    // It cannot end on ch2 before that one dies.
+    scene.run(2, "SYSTEM STOP MERGES t").await;
     scene.file("0002_slow.sql", "ALTER TABLE t UPDATE s = concat(s, 'x', toString(sleepEachRow(0.003))) WHERE 1;\nINSERT INTO t VALUES (5000, 'y');");
     let set = scene.set();
     let engine = scene.engine().await;
     let request = Request::default();
     let (stopped, ()) = tokio::join!(engine.apply(&set, &request, None), async {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        scene.until_at_work("0002_slow").await;
         scene.servers().kill(2);
     });
     let again = scene.engine().await.apply(&set, &request, None).await;
@@ -468,7 +470,8 @@ async fn check_finds_what_differs() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker"]
 async fn check_names_the_hosts_that_it_could_not_look_at() {
-    let scene = Scene::new("no_right").await;
+    // Statements of other tests would make a host too busy to be looked at.
+    let scene = Scene::alone("no_right").await;
     scene.file("0001_t.sql", TABLE);
     scene.apply().await.unwrap();
     scene.root(2, "DROP TABLE no_right.t SYNC").await;

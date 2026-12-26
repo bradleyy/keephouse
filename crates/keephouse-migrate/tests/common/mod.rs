@@ -542,6 +542,11 @@ impl Scene {
         }
     }
 
+    /// Wait until a statement of this migration was sent and is not done yet.
+    pub async fn until_at_work(&self, migration: &str) {
+        self.until(|event| matches!(event, Event::StepWaiting { id, .. } if id.migration == migration)).await;
+    }
+
     /// Drop everything, because the servers have little memory for the tables of many scenes.
     pub async fn end(self) {
         for host in &self.hosts {
@@ -705,6 +710,16 @@ impl Scene {
     pub async fn sync(&self, table: &str) {
         for host in &self.hosts {
             self.run(*host, &format!("SYSTEM SYNC REPLICA {} LIGHTWEIGHT", ident(table))).await;
+        }
+    }
+
+    /// Merge the whole table, which has to be allowed. A merge that runs already is in the way for a moment.
+    pub async fn merge(&self, host: usize, table: &str) {
+        let merge = format!("OPTIMIZE TABLE {table} FINAL SETTINGS optimize_throw_if_noop = 1, alter_sync = 2");
+        let start = Instant::now();
+        while let Err(error) = self.wire().execute(&node(&format!("ch{host}")), &Query::new(&merge)).await {
+            assert!(start.elapsed() < Duration::from_secs(60), "{merge} on ch{host}: {error}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 

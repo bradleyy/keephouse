@@ -388,12 +388,11 @@ async fn a_server_that_will_not_start_again_or_did_not_is_reported() {
         assert_eq!(lab.findings("node/server").await, []);
 
         // It says so again after the fact.
-        lab.sh("systemctl restart --no-block clickhouse-server; sleep 8").await;
-        let report = lab.report().await;
-        let words = ["is activating", "started it again", "no_such"];
+        lab.sh("systemctl restart --no-block clickhouse-server").await;
         lab.sh("until [ $(systemctl show clickhouse-server -p NRestarts --value) -gt 0 ]; do sleep 1; done").await;
-        assert!(report.unchecked.iter().any(|gap| gap.checks.contains(&"node/config".to_owned())), "{report:?}");
         let report = lab.report().await;
+        assert!(report.unchecked.iter().any(|gap| gap.checks.contains(&"node/config".to_owned())), "{report:?}");
+        let words = ["is activating", "started it again", "no_such"];
         one(&of(&report, "node/server"), "ch1", Severity::Critical, &words);
 
         lab.sh(&format!("rm {FILE}; systemctl stop clickhouse-server")).await;
@@ -555,15 +554,17 @@ async fn disks_that_are_full_or_not_where_they_should_be_are_reported() {
         lab.sh("rm -r /var/log/clickhouse-server/old.log /var/lib/clickhouse/n").await;
 
         // Mounted read-only, as older kernels leave a disk after an error.
-        lab.sh("mount --bind /var/lib/clickhouse /var/lib/clickhouse; mount -o remount,ro,bind /var/lib/clickhouse").await;
+        // The running server may have a file open there for a moment.
+        let patiently = |command| format!("for try in $(seq 50); do ! {command} || exit 0; sleep 0.2; done; exit 1");
+        lab.sh("mount --bind /var/lib/clickhouse /var/lib/clickhouse").await;
+        lab.sh(&patiently("mount -o remount,ro,bind /var/lib/clickhouse")).await;
         let words = ["mounted at /var/lib/clickhouse"];
         one(&lab.findings("node/data-disk").await, "ch1", Severity::Critical, &words);
-        // The running server may have a file open below the mount for a moment.
-        let unmount = "for try in $(seq 50); do ! umount /var/lib/clickhouse || exit 0; sleep 0.2; done; exit 1";
-        lab.sh(unmount).await;
+        let unmount = patiently("umount /var/lib/clickhouse");
+        lab.sh(&unmount).await;
         lab.sh("mount -t tmpfs late /var/lib/clickhouse").await;
         one(&lab.findings("node/data-disk").await, "ch1", Severity::Critical, &["is on late", "open files are on another device"]);
-        lab.sh(unmount).await;
+        lab.sh(&unmount).await;
         assert_eq!(lab.findings("node/data-disk").await, []);
 
         // On the root disk, first on purpose, then because the disk is not there.

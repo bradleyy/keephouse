@@ -124,8 +124,19 @@ async fn one_lock_for_several_runs() {
 #[ignore = "needs Docker"]
 async fn a_ruling_waits_for_the_statement() {
     let scene = with_table(Scene::new("ruling").await).await;
-    scene.file("0002_i.sql", "INSERT INTO t SELECT number, toString(sleepEachRow(1)) FROM numbers(25) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0;");
-    scene.die_at(When::During, "INSERT INTO t").await;
+    scene.file("0002_i.sql", "INSERT INTO t SELECT number, toString(sleepEachRow(1)) FROM numbers(60) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0;");
+    let engine = scene.engine().await;
+    let (set, request) = (scene.set(), Request::default());
+    let at_work = async {
+        let look = "SELECT count() FROM system.processes WHERE query_kind = 'Insert' AND query LIKE '%sleepEachRow%'";
+        while scene.ask(look).await == [0, 0] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        done = engine.apply(&set, &request, None) => panic!("it is over already: {done:?}"),
+        () = at_work => {}
+    }
     let engine = scene.engine().await;
     for ruling in [Ruling::NotRun, Ruling::Done] {
         let refused = engine.settle(&scene.set(), "0002_i", Some(1), ruling).await;
@@ -133,7 +144,7 @@ async fn a_ruling_waits_for_the_statement() {
     }
     assert_eq!(scene.apply().await.unwrap(), ["0002_i"]);
     scene.sync("t").await;
-    assert_eq!(scene.ask("SELECT count() FROM t").await, [25, 25]);
+    assert_eq!(scene.ask("SELECT count() FROM t").await, [60, 60]);
 }
 
 /// Without the query log, nobody could tell that the statement ran.
@@ -238,10 +249,21 @@ async fn a_statement_that_is_lost_for_one_shard() {
 
     // The program ends in between. The step is to be the same one when it goes on.
     scene.file("0003_u.sql", update);
-    let engine = scene.engine_with(scene.target(lost()), scene.options()).await;
+    let wire = lost();
+    let engine = scene.engine_with(scene.target(wire.clone()), scene.options()).await;
     let (set, request) = (scene.set(), Request::default());
-    let ended = tokio::time::timeout(Duration::from_secs(6), engine.apply(&set, &request, None)).await;
-    assert!(ended.is_err(), "it did not wait for a statement that may still arrive: {ended:?}");
+    let lost_for_a_while = async {
+        while wire.drop_request.lock().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    };
+    tokio::select! {
+        done = engine.apply(&set, &request, None) => {
+            panic!("it did not wait for a statement that may still arrive: {done:?}")
+        }
+        () = lost_for_a_while => {}
+    }
     scene.file("0003_u.sql", "ALTER TABLE t UPDATE s = '' WHERE 1;");
     assert_eq!(scene.stopped_by().await, ["changed-step"]);
     scene.file("0003_u.sql", update);

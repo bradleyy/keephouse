@@ -50,7 +50,7 @@ def shop(request, tmp_path, new_database):
                 migrations.RunSQL("CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x", "DROP TABLE t"),
                 # In both directions, one of them comes after the slow statement and needs a connection that works.
                 migrations.RunPython(look, look),
-                migrations.RunSQL({SLOW.format(8)!r}, migrations.RunSQL.noop),
+                migrations.RunSQL({SLOW.format(20)!r}, migrations.RunSQL.noop),
                 migrations.RunPython(look, look),
             ]
     """)
@@ -110,7 +110,7 @@ def test_no_lock_and_no_transaction_while_clickhouse_works(shop):
 def test_the_connection_ends_in_the_middle(shop, back):
     if back:
         path = shop.folder / "shop/migrations/0002_slow.py"
-        path.write_text(path.read_text().replace(SLOW.format(8), "SELECT_1").replace("migrations.RunSQL.noop", repr(SLOW.format(4)))
+        path.write_text(path.read_text().replace(SLOW.format(20), "SELECT_1").replace("migrations.RunSQL.noop", repr(SLOW.format(20)))
                         .replace("migrations.RunSQL('SELECT_1'", "migrations.RunSQL('INSERT INTO t VALUES (1)'"))
         shop.ok("migrate")
     args = ["migrate", "shop", "0001"] if back else ["migrate"]
@@ -122,7 +122,7 @@ def test_the_connection_ends_in_the_middle(shop, back):
             shop.relational.sql(f"KILL {session}")
         else:
             shop.relational.sql(f"SELECT pg_terminate_backend({session})")
-    assert mine(shop) == []
+    servers.wait_for("the end of the sessions", lambda: mine(shop) == [], 15)
     out, err = running.communicate(timeout=120)
     assert running.returncode == 0, out + err
     assert shop.recorded() == (["0001_order"] if back else ["0001_order", "0002_slow", "0003_n"])
@@ -178,7 +178,7 @@ def test_two_at_once_run_each_step_once(shop):
     for thread in threads:
         thread.join()
     assert [done.code for done in results.values()] == [0, 0], results
-    assert shop.sql("SELECT count() FROM t") == "8"
+    assert shop.sql("SELECT count() FROM t") == "20"
     assert shop.recorded() == ["0001_order", "0002_slow", "0003_n"]
     assert sum("Another migrate was at work" in done.out for done in results.values()) == 1, results
 

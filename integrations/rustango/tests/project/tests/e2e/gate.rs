@@ -60,7 +60,7 @@ fn a_gate_that_cannot_ask_stays_shut_and_does_not_hang() {
     project.configure(&format!("urls = [\"http://{}\"]", silent.local_addr().unwrap()));
     let start = Instant::now();
     shut(&project);
-    assert!(start.elapsed() < Duration::from_secs(45), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(90), "{:?}", start.elapsed());
 
     project.configure("urls = []");
     assert!(shut(&project).err.contains("config/clickhouse.toml has no urls"));

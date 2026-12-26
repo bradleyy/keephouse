@@ -326,7 +326,10 @@ async fn what_only_a_dead_replica_has_is_found(images: [&'static str; 2]) {
     let proof = prove(&[second.clone(), dead.clone()], &lost_before).await;
     assert!(!proof.is_complete() && proof.unknown.len() == 1, "{proof:?}");
 
-    // Once Keeper forgets the replica, its parts are lost, and the others look healthy again.
+    // Once Keeper forgets the replica, its parts are lost, and the others look healthy again. It refuses to as
+    // long as the session of the dead one lives.
+    let active = "SELECT max(toUInt64(active_replicas)) FROM system.replicas WHERE database = 'db'";
+    cluster.until(&second, active, "2").await;
     cluster.run(&second, "SYSTEM DROP REPLICA 'r1' FROM DATABASE db").await;
     let seen = observe_removal(&cluster, &second, from_ref(&third)).await.unwrap();
     // Nobody but the queue of the others knows of these now. One is there because it was attached.
