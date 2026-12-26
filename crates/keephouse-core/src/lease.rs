@@ -21,8 +21,8 @@ use crate::plan::StopFlag;
 
 pub const LEASE_TTL: Duration = Duration::from_secs(60);
 
-/// How long a run that has waited for the lock goes on asking when Keeper does not answer. Keeper has no leader for some
-/// seconds when the one it had restarts, and the wait should not be lost because of that.
+/// How long a run that wants the lock goes on asking when Keeper does not answer. Keeper has no leader for some seconds
+/// when the one it had restarts.
 const NO_LEADER: Duration = Duration::from_secs(30);
 
 /// What the key holds while nobody has the lock. The key is never deleted: a new one would start at
@@ -162,7 +162,7 @@ impl KeeperLease {
             let asked = tokio::time::Instant::now();
             let answer = loop {
                 match nodes.ask(|n| keeper.get(n, &path)).await {
-                    Err(_) if watched.is_some() && asked.elapsed() < NO_LEADER => {
+                    Err(_) if asked.elapsed() < NO_LEADER => {
                         if stop.is_stopped() {
                             return Err(Error::Stopped { next: "taking the lock".into() });
                         }
@@ -172,15 +172,10 @@ impl KeeperLease {
                 }
             };
             let Some(found) = answer else {
-                // A lost reply is settled by the read at the top of the next round.
+                // Whether it worked is settled by the read at the top of the next round.
                 sent = Moment::now();
                 let _ = nodes.ask(|n| keeper.create(n, &path, &data)).await;
                 watched = None;
-                if let Some(now) = nodes.ask(|n| keeper.get(n, &path)).await?
-                    && now.data == data
-                {
-                    return Ok(Self::new(keeper, nodes, path, Held { holder, version: now.version }, sent));
-                }
                 continue;
             };
             if found.data == data {
