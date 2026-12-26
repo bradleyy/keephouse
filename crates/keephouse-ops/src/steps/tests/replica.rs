@@ -365,7 +365,6 @@ async fn a_list_that_a_server_does_not_load_is_not_done() {
                 ("shard_num", json!(shard)),
                 ("replica_num", json!(replica)),
                 ("host_name", json!(host)),
-                ("host_address", json!("")),
                 ("port", json!(9000)),
                 ("is_local", json!(own)),
                 ("internal_replication", json!(true)),

@@ -783,6 +783,8 @@ impl Terminate {
     /// `None` when it is gone already.
     async fn permit(&self, cx: &OpCx) -> Result<Option<Decision>> {
         patiently(
+            cx,
+            self.id(),
             || self.look(cx),
             |decision| match decision {
                 Some(Err(refusals)) => refusals,

@@ -728,7 +728,6 @@ fn teach_queries(sim: &SimCluster) {
                     ("shard_num", json!(shard + 1)),
                     ("replica_num", json!(replica + 1)),
                     ("host_name", json!(host)),
-                    ("host_address", json!("")),
                     ("port", json!(9000)),
                     ("is_local", json!(own)),
                     ("internal_replication", json!(true)),

@@ -80,7 +80,7 @@ pub(crate) use {
 };
 
 use crate::begin::OperationId;
-use crate::observe::{Activity, ONLY_HEARD, PATIENCE, PEER_LATE, Service, ServiceState, service_state};
+use crate::observe::{Activity, NEW_IS_SILENT, ONLY_HEARD, PATIENCE, PEER_LATE, Service, ServiceState, service_state};
 
 /// The machine that a step works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,21 +325,36 @@ where
 /// ClickHouse puts a copy that failed off for up to a minute.
 pub(super) const LATE_PEER: Duration = Duration::from_secs(90);
 
-/// Takes a look again while a peer is late, see [`or_late`](crate::observe::or_late), or only others hear of a server
-/// that may just have died. `look` has to read everything anew. Only its last answer counts, so what stays is a
-/// refusal in the end too. `refusals` are those of an answer.
-pub(crate) async fn patiently<T, Fut>(look: impl Fn() -> Fut, refusals: impl Fn(&T) -> &[Refusal]) -> Result<T>
+/// A machine that was launched a moment ago boots, and can take commands only then.
+const BOOTING: Duration = Duration::from_secs(5 * 60);
+
+/// Takes a look again while a peer is late, see [`or_late`](crate::observe::or_late), only others hear of a server that
+/// may just have died, or a new machine still boots. `look` has to read everything anew. Only its last answer counts,
+/// so what stays is a refusal in the end too. `refusals` are those of an answer.
+pub(crate) async fn patiently<T, Fut>(
+    cx: &OpCx,
+    step: &str,
+    look: impl Fn() -> Fut,
+    refusals: impl Fn(&T) -> &[Refusal],
+) -> Result<T>
 where
     Fut: Future<Output = Result<T>>,
 {
     let began = Instant::now();
+    let mut told = String::new();
     loop {
         let answer = look().await?;
-        let may_pass = |refusal: &Refusal| [PEER_LATE, ONLY_HEARD].contains(&refusal.rule.as_str());
-        if began.elapsed() >= LATE_PEER || !refusals(&answer).iter().any(may_pass) {
-            return Ok(answer);
+        let passes = |refusal: &&Refusal| match refusal.rule.as_str() {
+            PEER_LATE | ONLY_HEARD => began.elapsed() < LATE_PEER,
+            NEW_IS_SILENT => began.elapsed() < BOOTING,
+            _ => false,
+        };
+        let Some(passing) = refusals(&answer).iter().find(passes) else { return Ok(answer) };
+        if passing.reason != told {
+            told.clone_from(&passing.reason);
+            cx.events.emit(Event::StepProgress { step: step.to_owned(), message: told.clone() });
         }
-        sleep(SECOND).await;
+        sleep(if passing.rule == NEW_IS_SILENT { 10 * SECOND } else { SECOND }).await;
     }
 }
 

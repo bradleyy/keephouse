@@ -58,6 +58,15 @@ const NAME: &str = "sim";
 /// What keephouse-aws fetches from a node.
 const LONGEST_OUTPUT: usize = 1024 * 1024;
 
+/// What a machine hears about a name that nobody has, such as that of a dead machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// What this computer says.
+    AsHere,
+    /// Nothing. It waits ten seconds each time, as on some of GitHub's machines and in networks with a wrong resolver.
+    NoAnswer,
+}
+
 static ONE_AT_A_TIME: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
 
 #[derive(Clone)]
@@ -69,6 +78,7 @@ struct Inner {
     image: String,
     /// What a container needs so that systemd in it can write to its own cgroups.
     cgroups: &'static [&'static str],
+    names: Names,
     machines: Mutex<Vec<Machine>>,
     /// Disks between two machines.
     loose: Mutex<Vec<(String, Timestamp)>>,
@@ -104,6 +114,10 @@ async fn to_the_end<T: Send + 'static>(work: impl Future<Output = T> + Send + 's
 impl Docker {
     /// `shards` x `replicas` servers called `s1r1` and so on. The first three also run Keeper.
     pub async fn start(what: &str, version: &str, shards: u32, replicas: u32) -> Self {
+        Self::start_with(Names::AsHere, what, version, shards, replicas).await
+    }
+
+    pub async fn start_with(names: Names, what: &str, version: &str, shards: u32, replicas: u32) -> Self {
         let turn = ONE_AT_A_TIME.clone().lock_owned().await;
         let start = std::env::var("KH_TEST_PREFIX").unwrap_or_else(|_| "c-ops".into());
         let image = format!("{start}-node:{version}");
@@ -115,6 +129,7 @@ impl Docker {
             prefix,
             image,
             cgroups: own_cgroups().await,
+            names,
             machines: Mutex::default(),
             loose: Mutex::default(),
             launching: tokio::sync::Mutex::default(),
@@ -179,6 +194,10 @@ impl Docker {
         let mut args = vec!["create", "--name", &name, "--hostname", &machine, "--label", &label];
         args.extend(["--network", &self.0.prefix, "--memory", "1500m", "--memory-swap", "1500m", "--cpus", "2"]);
         args.extend(self.0.cgroups);
+        if self.0.names == Names::NoAnswer {
+            // Nobody has this address.
+            args.extend(["--dns", "192.0.2.1"]);
+        }
         args.extend(["--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp", "-v", &mount]);
         // The name of a machine that is launched later is for the operation to set.
         if token.is_empty() {

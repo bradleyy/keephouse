@@ -413,8 +413,7 @@ pub(super) async fn ghosts(look: &Look<'_>) -> Seen {
     let silent: Vec<_> = look.servers().into_iter().filter(|n| !answers.iter().any(|(a, _)| a.id == n.id)).collect();
     let unclaimed = unclaimed(&answers);
     let hosts = hosts_of(look, &unclaimed).await;
-    let addressed = hosts.iter().flat_map(BTreeMap::values).map(|host| (host.as_str(), ""));
-    let places = look.places(addressed).await;
+    let places = look.places(hosts.iter().flat_map(BTreeMap::values).map(String::as_str)).await;
     let shards = if unclaimed.is_empty() { BTreeMap::new() } else { look.shards().await };
     let (mut live, mut findings) = (Vec::new(), Vec::new());
     for lost in unclaimed {
@@ -637,7 +636,6 @@ async fn database_ghosts(look: &Look<'_>, silent: &[&Node], gaps: &mut Gaps) -> 
         shard: String,
         replica: String,
         host: String,
-        address: String,
         active: Option<bool>,
     }
     #[derive(Deserialize)]
@@ -649,7 +647,7 @@ async fn database_ghosts(look: &Look<'_>, silent: &[&Node], gaps: &mut Gaps) -> 
     let ask = |node| async move {
         let members = Query::new(
             "SELECT d.name AS database, c.database_shard_name AS shard, c.database_replica_name AS replica,
-                c.host_name AS host, c.host_address AS address, toBool(c.is_active) AS active
+                c.host_name AS host, toBool(c.is_active) AS active
             FROM system.databases AS d LEFT JOIN system.clusters AS c
                 ON c.cluster = d.name AND c.database_replica_name != ''
             WHERE d.engine = 'Replicated'",
@@ -673,8 +671,7 @@ async fn database_ghosts(look: &Look<'_>, silent: &[&Node], gaps: &mut Gaps) -> 
         own.any(|o| (&o.database, &o.shard, &o.replica) == (&m.database, &m.shard, &m.replica))
     };
     let hosts = answers.iter().flat_map(|(_, (members, _))| members);
-    let hosts =
-        hosts.filter(|m| m.active == Some(false) && !is_claimed(m)).map(|m| (m.host.as_str(), m.address.as_str()));
+    let hosts = hosts.filter(|m| m.active == Some(false) && !is_claimed(m)).map(|m| m.host.as_str());
     let places = look.places(hosts).await;
     let mut findings = BTreeMap::new();
     let mut unclear = BTreeSet::new();

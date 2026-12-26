@@ -214,21 +214,17 @@ impl<'a> Look<'a> {
     }
 
     /// The machine behind a host name or address from a configuration.
-    pub fn machine(&self, host: &str, address: &str) -> Option<&'a Node> {
-        let is = |node: &&Node| {
-            node.host == host
-                || node.name == host
-                || node.address.as_deref().is_some_and(|a| a == host || (!address.is_empty() && a == address))
-        };
+    pub fn machine(&self, host: &str) -> Option<&'a Node> {
+        let is = |node: &&Node| node.host == host || node.name == host || node.address.as_deref() == Some(host);
         self.cx.topology.live().find(is)
     }
 
-    /// Where hosts from a configuration lead. Each comes with its address where that is known, or with nothing.
-    pub async fn places<'h>(&self, hosts: impl IntoIterator<Item = (&'h str, &'h str)>) -> Places<'a> {
+    /// Where hosts from a configuration lead.
+    pub async fn places<'h>(&self, hosts: impl IntoIterator<Item = &'h str>) -> Places<'a> {
         let mut places = Places { machines: BTreeMap::new(), unclear: BTreeMap::new() };
         let mut others = BTreeSet::new();
-        for (host, address) in hosts {
-            match self.machine(host, address) {
+        for host in hosts {
+            match self.machine(host) {
                 Some(node) => drop(places.machines.insert(host.to_owned(), node)),
                 None => drop(others.insert(host.to_owned())),
             }
@@ -270,12 +266,14 @@ impl<'a> Look<'a> {
         // One may be down, and a machine often finds its own name at a loopback address.
         const ASKED: usize = 3;
         let words = hosts.iter().map(|host| shell(host)).collect::<Vec<_>>().join(" ");
+        // All at once, because a name service can take ten seconds for a name that it does not know.
         let read = async {
             let body = format!(
                 "command -v getent >/dev/null || {{ echo 'getent is not installed' >&2; exit 127; }}
                 for host in {words}; do
-                    getent -- ahosts \"$host\" | while read -r address _; do printf '%s %s\\n' \"$host\" \"$address\"; done
+                    getent -- ahosts \"$host\" | while read -r address _; do printf '%s %s\\n' \"$host\" \"$address\"; done &
                 done
+                wait
                 true"
             );
             let script = Script::new("find the addresses of host names", body);
@@ -425,7 +423,7 @@ mod tests {
             None => Err(Error::NotFound("the machine".into())),
         });
         let shared = Shared::default();
-        let places = Look::new(&cx, &shared, None).places([("alias", "")]).await;
+        let places = Look::new(&cx, &shared, None).places(["alias"]).await;
         match places.of("alias") {
             Place::Machine(node) => node.name.clone(),
             Place::Elsewhere => "elsewhere".into(),

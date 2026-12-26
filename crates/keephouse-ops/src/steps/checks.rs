@@ -329,7 +329,7 @@ impl Step for CheckRemovable {
     }
 
     async fn state(&self, cx: &OpCx) -> Result<StepState> {
-        patiently(|| self.look(cx), blocked_by).await
+        patiently(cx, self.id(), || self.look(cx), blocked_by).await
     }
 
     async fn run(&self, _cx: &OpCx) -> Result<()> {

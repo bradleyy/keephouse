@@ -122,17 +122,8 @@ fn keeper(ask: &mut Ask, _: &str) -> Result<Rows> {
 }
 
 fn clusters(ask: &mut Ask, _: &str) -> Result<Rows> {
-    let columns = [
-        "cluster",
-        "shard_num",
-        "replica_num",
-        "host_name",
-        "host_address",
-        "port",
-        "is_local",
-        "internal_replication",
-        "of_database",
-    ];
+    let columns =
+        ["cluster", "shard_num", "replica_num", "host_name", "port", "is_local", "internal_replication", "of_database"];
     let mut lines = Vec::new();
     for (shard, hosts) in ask.machine().clickhouse.remote_servers.iter().enumerate() {
         for (replica, host) in hosts.iter().enumerate() {
@@ -142,7 +133,6 @@ fn clusters(ask: &mut Ask, _: &str) -> Result<Rows> {
                 json!(shard + 1),
                 json!(replica + 1),
                 json!(host),
-                json!(machine.map_or("", |m| &m.address)),
                 json!(9000),
                 json!(machine.is_some_and(|m| m.id == ask.machine().id)),
                 json!(true),

@@ -68,8 +68,7 @@ pub(super) async fn stuck(look: &Look<'_>) -> Seen {
     }
     let known = known_hosts(look).await;
     let listed = |host: &str| known.iter().flatten().find(|h| h.host_name == host);
-    let address = |host: &str| listed(host).map_or("", |h| h.host_address.as_str());
-    let places = look.places(waiting.keys().map(|host| (*host, address(host)))).await;
+    let places = look.places(waiting.keys().copied()).await;
     for (host, tasks) in waiting {
         let mut unclear = |place: &str, why: &dyn std::fmt::Display| {
             gaps.add(place, format!("{} ON CLUSTER statement(s) wait for {host}, and {why}", tasks.len()));

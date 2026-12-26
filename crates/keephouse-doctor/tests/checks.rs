@@ -82,24 +82,22 @@ fn known_cluster() -> SimCluster {
     sim
 }
 
-/// Let `remote_servers` name each machine as `name` says: its host and the address that ClickHouse has for it.
-fn remote_servers(sim: &SimCluster, name: impl Fn(&str) -> (String, String) + Send + Sync + 'static) {
+/// Let `remote_servers` call each machine what `name` says.
+fn remote_servers(sim: &SimCluster, name: impl Fn(&str) -> String + Send + Sync + 'static) {
     sim.on_sql(HOSTS, move |ask, _| {
         let columns = [
             "cluster",
             "shard_num",
             "replica_num",
             "host_name",
-            "host_address",
             "port",
             "is_local",
             "internal_replication",
             "of_database",
         ];
         let line = |(machine, shard, replica): (&str, u32, u32)| {
-            let (host, address) = name(machine);
             let is_local = machine == ask.machine().name();
-            [json!("sim"), json!(shard), json!(replica), json!(host), json!(address), json!(9000), json!(is_local)]
+            [json!("sim"), json!(shard), json!(replica), json!(name(machine)), json!(9000), json!(is_local)]
                 .into_iter()
                 .chain([json!(true), json!(false)])
                 .collect()
@@ -118,8 +116,7 @@ fn members(sim: &SimCluster) -> Vec<Member> {
 
 #[tokio::test(start_paused = true)]
 async fn a_name_without_an_address_is_no_reason_to_take_a_host_out() {
-    // ClickHouse and the machines both have no address for the name.
-    let alias = |machine: &str| (format!("alias-{machine}"), String::new());
+    let alias = |machine: &str| format!("alias-{machine}");
     let all = |sim: &SimCluster| {
         let nodes = sim.check_cx().topology.nodes;
         let lines = nodes.iter().map(|n| format!("alias-{} {}\n", n.name, n.address.as_ref().unwrap()));
@@ -156,7 +153,7 @@ async fn a_name_without_an_address_is_no_reason_to_take_a_host_out() {
 #[tokio::test(start_paused = true)]
 async fn a_host_tag_that_nobody_compared_is_a_gap() {
     const EVERY: [&str; 4] = ["s1r1", "s1r2", "s2r1", "s2r2"];
-    let real = |machine: &str| (format!("{machine}.real"), "10.99.0.1".to_owned());
+    let real = |machine: &str| format!("{machine}.real");
     fn lookup(sim: &SimCluster, line: impl Fn(&str, &str) -> String) {
         let nodes = sim.check_cx().topology.nodes;
         let text: String = nodes.iter().map(|node| line(&node.name, &node.host)).collect();
@@ -183,7 +180,7 @@ async fn a_host_tag_that_nobody_compared_is_a_gap() {
 
 #[tokio::test(start_paused = true)]
 async fn what_the_tags_were_not_compared_with_is_a_gap() {
-    let real = |machine: &str| (format!("{machine}.sim"), String::new());
+    let real = |machine: &str| format!("{machine}.sim");
     let sim = known_cluster();
     remote_servers(&sim, real);
     let list = members(&sim);
@@ -688,7 +685,7 @@ async fn no_report_repeats_the_data_of_a_user() {
         "UPDATE card = 4111111111111111 WHERE mail = 'carol@example.com' SETTINGS password = hunter2";
     let sim = known_cluster();
     databases(&sim);
-    remote_servers(&sim, |machine| (format!("{machine}.sim"), String::new()));
+    remote_servers(&sim, |machine| format!("{machine}.sim"));
     sim.on_sql("SELECT m.database AS database, m.table AS table, ...", |_, _| {
         Ok(row(&[
             ("database", json!("app")),
@@ -907,7 +904,7 @@ async fn a_statement_waits_for_a_host_that_nobody_could_ask_about() {
     const RUNNING: &str = "SELECT extract(query, ...) AS entry FROM system.processes ...";
     let waits_for = |host: &'static str| {
         let sim = known_cluster();
-        remote_servers(&sim, |machine| (format!("{machine}.sim"), String::new()));
+        remote_servers(&sim, |machine| format!("{machine}.sim"));
         sim.on_script(FIND_ADDRESSES, |_, _| Ok(printed(0, "old.host 10.99.9.9\n", "")));
         sim.on_sql(RUNNING, |_, _| Ok(Rows::default()));
         sim.on_sql("WITH latest AS (...) SELECT ...", move |_, _| {
