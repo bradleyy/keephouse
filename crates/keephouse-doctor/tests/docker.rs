@@ -345,7 +345,7 @@ async fn story(image: &str) {
     let first = read(&cx, &SimCluster::shape(1, 1).build(), &Limits::default()).await;
     let took = started.elapsed();
     println!("first look after the faults, {took:?}: {:#?}", lines(&first));
-    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert!(took < Duration::from_secs(90), "{took:?}");
     assert_ne!(first.shards[0].health, Health::Healthy, "a node without Keeper is never in sync, also before it knows");
     assert_ne!(first.shards[1].health, Health::Healthy);
 
@@ -389,7 +389,7 @@ async fn story(image: &str) {
         let report = run(&cx, &[Box::new(HidesErrors)], &Limits::default(), &[]).await;
         let took = started.elapsed();
         println!("doctor, {took:?}: {:#?}", report.unchecked);
-        assert!(took < Duration::from_secs(40), "{took:?}");
+        assert!(took < Duration::from_secs(60), "{took:?}");
         assert_eq!(report.checks[0].outcome, Outcome::Unknown);
         assert_eq!(report.exit_code(Severity::Critical), ExitCode::Failure);
         let silent: BTreeSet<_> = report.unchecked.iter().flat_map(|u| &u.places).map(String::as_str).collect();

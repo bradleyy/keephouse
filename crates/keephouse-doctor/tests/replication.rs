@@ -954,16 +954,13 @@ async fn slow_faults(image: &str) {
     lab.sh("s1r2", "sed 's/.*s1r2$/10.255.255.1 s1r2/' /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts").await;
     lab.sql("s1r2", "SYSTEM DROP DNS CACHE; SYSTEM RELOAD CONFIG").await;
 
-    // One server works on a long statement, and later ones wait behind it.
+    // For a statement that only one server gets.
     let tiny = "<clickhouse><remote_servers><tiny><shard><internal_replication>true</internal_replication>
         <replica><host>s2r1</host><port>9000</port></replica></shard></tiny></remote_servers></clickhouse>";
     for (name, ..) in NODES {
         lab.put(name, "/etc/clickhouse-server/config.d/tiny.xml", tiny).await;
     }
     lab.on_all("SYSTEM RELOAD CONFIG").await;
-    let slow = "CREATE TABLE app.slow ON CLUSTER tiny ENGINE = Memory AS SELECT sleepEachRow(1) AS x FROM numbers(3000)
-        SETTINGS max_block_size = 1, distributed_ddl_task_timeout = 0";
-    lab.sql("s2r1", slow).await;
 
     // Shard 2: a server dies with rows that its peer did not get.
     lab.sql(
@@ -1016,6 +1013,11 @@ async fn slow_faults(image: &str) {
     };
     wait("the session of the dead server to end", 150, drop_replica).await;
     lab.sql("s2r1", "SYSTEM START FETCHES app.lost; SYSTEM START FETCHES app.nowhere").await;
+    // One server works on a long statement, and later ones wait behind it. This is not reported in the first minutes,
+    // so it begins as late as it can.
+    let slow = "CREATE TABLE app.slow ON CLUSTER tiny ENGINE = Memory AS SELECT sleepEachRow(1) AS x FROM numbers(3000)
+        SETTINGS max_block_size = 1, distributed_ddl_task_timeout = 0";
+    lab.sql("s2r1", slow).await;
     // The statement about it waits for s1r2, which does not know itself, and for the dead server.
     lab.sql("s1r2", "DETACH TABLE app.half PERMANENTLY").await;
     let comment = "ALTER TABLE app.half ON CLUSTER main MODIFY COMMENT 'x' SETTINGS distributed_ddl_task_timeout = 0";
