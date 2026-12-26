@@ -95,7 +95,7 @@ async fn a_change_right_at_the_exchange_is_not_swallowed() {
         // It says so every time, until a person settles it. Meanwhile the tables merge as they should.
         for _ in 0..2 {
             assert_eq!(scene.ask(LIMITED).await, [0, 0]);
-            scene.run(1, "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1, alter_sync = 2").await;
+            scene.merge(1, "t").await;
             assert_eq!(rule(scene.apply().await), "changed-late");
         }
         let (engine, set) = (scene.engine().await, scene.set());
@@ -121,7 +121,7 @@ async fn a_change_right_at_the_exchange_is_not_swallowed() {
     let old =
         "SELECT any(name) FROM system.tables WHERE database = currentDatabase() AND startsWith(name, 't__before_')";
     let old = scene.ask(old).await[0].as_str().unwrap().to_owned();
-    scene.run(1, &format!("OPTIMIZE TABLE {old} FINAL SETTINGS optimize_throw_if_noop = 1, alter_sync = 2")).await;
+    scene.merge(1, &old).await;
     scene.end().await;
 
     // A new column is not in the new table. All that is known there arrives all the same.

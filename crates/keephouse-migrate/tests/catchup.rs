@@ -491,7 +491,7 @@ async fn a_host_dies_right_before_a_mutation() {
     // Nobody knows whether ch3 got it, so nobody sends it again. A person can see that it did not.
     let error = scene.apply().await.unwrap_err();
     assert!(error.to_string().contains("outcome-unknown"), "{error}");
-    scene.run(3, "ALTER TABLE t UPDATE n = n + 1 WHERE 1").await;
+    scene.run(3, "ALTER TABLE t UPDATE n = n + 1 WHERE 1 SETTINGS mutations_sync = 2").await;
     scene.sync("t").await;
     scene.engine().await.settle(&scene.set(), "0002_change", Some(1), Ruling::Done).await.unwrap();
     assert_eq!(scene.apply().await.unwrap(), ["0002_change"]);

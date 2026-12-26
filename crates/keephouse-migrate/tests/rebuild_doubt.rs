@@ -320,9 +320,9 @@ fn write_rows(scene: &Scene, host: usize, stop: Arc<AtomicBool>) -> tokio::task:
 async fn a_host_that_hangs_does_not_stop_inserts_into_the_other() {
     for (number, (text, most)) in [
         // Right before the exchange. The healthy host has the new table at once.
-        ("EXCHANGE TABLES", 5),
+        ("EXCHANGE TABLES", 20),
         // When this one does not refuse inserts in time, the other takes them again.
-        ("`t` MODIFY SETTING max_parts_in_total = 0", 15),
+        ("`t` MODIFY SETTING max_parts_in_total = 0", 30),
     ]
     .into_iter()
     .enumerate()

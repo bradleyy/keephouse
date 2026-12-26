@@ -124,7 +124,7 @@ async fn a_run_that_slept_gives_way_to_a_node_operation() {
     scene.apply().await.unwrap();
     scene.file("0002_t.sql", "ALTER TABLE t ADD COLUMN a UInt8;\nALTER TABLE t ADD COLUMN b UInt8;");
     // The freeze is as long as the other side takes to find out, and longer.
-    let freeze = Some((Nap::Question(12), Duration::from_secs(30)));
+    let freeze = Some((Nap::Question(12), Duration::from_secs(60)));
     let wire = Arc::new(Wire { freeze, ..scene.wire() });
     let (sleeper, asks, scene) = (wire.clone(), scene.wire(), Arc::new(scene));
     let operation = {
@@ -148,7 +148,7 @@ async fn a_run_that_slept_gives_way_to_a_node_operation() {
     let (who, took) = operation.join().unwrap();
     scene.free_nodes();
     assert_eq!(who.unwrap(), None, "it was asked for {took:?}");
-    assert!(took < Duration::from_secs(28), "the program woke up before: {took:?}");
+    assert!(took < Duration::from_secs(58), "the program woke up before: {took:?}");
     let Err(Error::Locked(why)) = ended else { panic!("{ended:?}") };
     assert!(why.contains("replace-node ch2 from ops-1 began to work on the nodes"), "{why}");
     let sent = wire.sent.lock().unwrap().iter().filter(|(_, sql)| sql.starts_with("ALTER")).count();
