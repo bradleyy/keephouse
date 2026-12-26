@@ -11,6 +11,9 @@ MOUNT=/var/lib/clickhouse STATE=/var/lib/keephouse REPORT=/run/keephouse/data-vo
 EBS='Amazon Elastic Block Store' LOCAL='Amazon EC2 NVMe Instance Storage'
 ME=i-0123456789abcdef0
 passed=0 failed=0 skip=no
+# On EC2 a container sees the id of the machine below it here, and that would count as its own.
+tag=/sys/devices/virtual/dmi/id/board_asset_tag
+[[ ! -e $tag ]] || mount --bind /dev/null $tag
 
 case_() { # name kind [disk id] [local disks]
   mountpoint -q $MOUNT && umount $MOUNT

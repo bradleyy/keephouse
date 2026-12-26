@@ -673,7 +673,8 @@ async fn a_keeper_with_old_data_is_not_added(version: &str) {
     assert_eq!(ids().await, [1, 2, 3].into());
     let leader = lab.leader(&nodes).await;
 
-    // Somebody adds it by hand. It does not count as up.
+    // Somebody adds it by hand. It does not count as up. A leader gives up on a member that does not listen yet.
+    on(leader, "timeout 60 bash -c 'until (exec 3<>/dev/tcp/k4/9234) 2>/dev/null; do sleep 0.2; done'").await;
     on(leader, "clickhouse-keeper-client -h 127.0.0.1 -p 9181 -q \"reconfig add 'server.4=k4:9234'\"").await;
     wait_member(keeper, &nodes, 4, Presence::Present, MINUTE).await.unwrap();
     let everyone: Vec<Node> = nodes.iter().chain([old]).cloned().collect();
