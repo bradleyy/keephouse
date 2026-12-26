@@ -371,9 +371,17 @@ impl LocalCluster {
 
 /// Let clients in to a new cluster. From then on `up` only starts it.
 async fn open(nodes: &[(Container, Seen)]) -> Result<()> {
+    // `kh doctor` reads this log. By itself the server makes it some seconds after its first query.
+    let log = "curl -sS --fail-with-body --data-binary 'SYSTEM FLUSH LOGS query_log' http://127.0.0.1:8123/ >&2";
+    let log = Script::new("make the query log", log).with_timeout(Duration::from_secs(60));
     for (container, seen) in nodes {
-        if container.node(seen)?.has_role(Role::Server) {
-            traffic::attach(&NodeId::new(&container.id), FORM).await?;
+        let node = container.node(seen)?;
+        if node.has_role(Role::Server) {
+            let made = run_script(&node.id, &node.name, &log).await?;
+            if !made.success() {
+                return Err(Error::Exec { node: node.name, status: made.status.to_string(), stderr: made.stderr });
+            }
+            traffic::attach(&node.id, FORM).await?;
         }
     }
     let opened = Tags::from([(OPENED.into(), "yes".into())]);
