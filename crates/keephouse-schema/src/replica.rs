@@ -212,6 +212,48 @@ fn check(name: &Name, here: &Seen<'_>, peers: &[Seen<'_>], lost_before: &LostPar
     finding
 }
 
+/// The parts of these replicas that `node` lacks, by Keeper path. Until `deadline` it waits for those that it lacks at
+/// first, and not for the ones that come later.
+async fn still_missing(
+    sql: &dyn Sql,
+    node: &Node,
+    keeper: &str,
+    replicas: &[At],
+    deadline: Instant,
+) -> Result<BTreeMap<String, Uncovered>> {
+    let everything = Wanted::Of(replicas.to_vec());
+    let mut first = None;
+    loop {
+        let pending = pending(sql, node, keeper).await?;
+        let wanted = first.as_ref().unwrap_or(&everything);
+        let mut missing = absent(sql, node, keeper, wanted, &Held::Here, &pending, NAMES).await?;
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let is_late = Instant::now() >= deadline;
+        if !missing.values().any(Uncovered::is_cut_short) {
+            let parts = missing.iter().flat_map(|(path, parts)| parts.names.iter().map(|n| (path.clone(), n.clone())));
+            let parts = Wanted::Parts(parts.collect());
+            // What was dropped since then never comes.
+            let held = Held::By(replicas);
+            let dropped = absent(sql, node, keeper, &parts, &held, &Pending::new(), usize::MAX).await?;
+            for (path, dropped) in &dropped {
+                if let Some(parts) = missing.get_mut(path) {
+                    parts.names.retain(|name| !dropped.names.contains(name));
+                    parts.total = parts.names.len() as u64;
+                }
+            }
+            missing.retain(|_, parts| parts.total > 0);
+            // Its rows can be in a new part, as after DETACH and ATTACH. So look at everything again.
+            first = dropped.is_empty().then_some(parts);
+        }
+        if is_late {
+            return Ok(missing);
+        }
+        sleep(TICK).await;
+    }
+}
+
 /// Add to `findings` the tables whose peers have data that `here` lacks.
 async fn check_parts(
     sql: &dyn Sql,
@@ -231,25 +273,7 @@ async fn check_parts(
         keepers.entry(&id.keeper).or_default().extend(same.map(|other| (other.path.clone(), other.replica.clone())));
     }
     for (keeper, replicas) in keepers {
-        let mut wanted = Wanted::Of(replicas);
-        let missing = loop {
-            let answer = match pending(sql, here.node, keeper).await {
-                Ok(pending) => absent(sql, here.node, keeper, &wanted, &Held::Here, &pending, NAMES).await,
-                Err(error) => Err(error),
-            };
-            let Ok(missing) = answer.as_ref() else { break answer };
-            if missing.is_empty() || Instant::now() >= deadline {
-                break answer;
-            }
-            // From now on wait for these parts only.
-            if !missing.values().any(Uncovered::is_cut_short) {
-                let parts =
-                    missing.iter().flat_map(|(path, parts)| parts.names.iter().map(|n| (path.clone(), n.clone())));
-                wanted = Wanted::Parts(parts.collect());
-            }
-            sleep(TICK).await;
-        };
-        match missing {
+        match still_missing(sql, here.node, keeper, &replicas, deadline).await {
             Ok(missing) => {
                 for (path, parts) in missing {
                     let Some(finding) = tables.get(&(keeper, path.as_str())).and_then(|name| findings.get_mut(name))
