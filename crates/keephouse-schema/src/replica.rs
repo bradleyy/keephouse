@@ -223,6 +223,7 @@ async fn still_missing(
 ) -> Result<BTreeMap<String, Uncovered>> {
     let everything = Wanted::Of(replicas.to_vec());
     let mut first = None;
+    let mut looks = 0;
     loop {
         let pending = pending(sql, node, keeper).await?;
         let wanted = first.as_ref().unwrap_or(&everything);
@@ -233,23 +234,28 @@ async fn still_missing(
         let is_late = Instant::now() >= deadline;
         if !missing.values().any(Uncovered::is_cut_short) {
             let parts = missing.iter().flat_map(|(path, parts)| parts.names.iter().map(|n| (path.clone(), n.clone())));
-            let parts = Wanted::Parts(parts.collect());
-            // What was dropped since then never comes.
-            let held = Held::By(replicas);
-            let dropped = absent(sql, node, keeper, &parts, &held, &Pending::new(), usize::MAX).await?;
-            for (path, dropped) in &dropped {
-                if let Some(parts) = missing.get_mut(path) {
-                    parts.names.retain(|name| !dropped.names.contains(name));
-                    parts.total = parts.names.len() as u64;
+            let parts = first.insert(Wanted::Parts(parts.collect()));
+            // What was dropped since then never comes. That is rare, so it is not asked every time.
+            if is_late || looks % 10 == 0 {
+                let held = Held::By(replicas);
+                let dropped = absent(sql, node, keeper, parts, &held, &Pending::new(), usize::MAX).await?;
+                for (path, dropped) in &dropped {
+                    if let Some(parts) = missing.get_mut(path) {
+                        parts.names.retain(|name| !dropped.names.contains(name));
+                        parts.total = parts.names.len() as u64;
+                    }
+                }
+                missing.retain(|_, parts| parts.total > 0);
+                if !dropped.is_empty() {
+                    // The rows can be in a new part, as after DETACH and ATTACH. So look at everything again.
+                    first = None;
                 }
             }
-            missing.retain(|_, parts| parts.total > 0);
-            // Its rows can be in a new part, as after DETACH and ATTACH. So look at everything again.
-            first = dropped.is_empty().then_some(parts);
         }
         if is_late {
             return Ok(missing);
         }
+        looks += 1;
         sleep(TICK).await;
     }
 }
