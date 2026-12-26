@@ -4,7 +4,7 @@
 mod common;
 
 use std::slice::from_ref;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{As, Cluster};
 use keephouse_core::guard::{MAX_LOG_BEHIND, RemovalObservation, RemovalPolicy, permit_data_loss_of};
@@ -43,6 +43,34 @@ fn refusals_under(policy: &RemovalPolicy, node: &Node, seen: Removal) -> Vec<Str
     };
     let refused = permit_data_loss_of(&seen, policy).err().unwrap_or_default();
     refused.into_iter().map(|refusal| refusal.rule).collect()
+}
+
+/// Such as by a TTL, or by an operator who drops a partition.
+async fn a_part_that_is_dropped_is_not_waited_for(images: [&'static str; 2]) {
+    let cluster = Cluster::start(images, &[("01", "r1"), ("01", "r2")]).await;
+    let [first, second]: [Node; 2] = cluster.nodes.clone().try_into().unwrap();
+    cluster.script(&first, CREATE).await;
+    cluster.until(&second, "SELECT count() FROM db.quiet", "1").await;
+    let patience = Duration::from_secs(60);
+    let none = LostParts::new();
+    let proven = prove_complete(&cluster, &second, from_ref(&first), &none, patience);
+
+    cluster.run(&second, "SYSTEM STOP FETCHES db.t").await;
+    cluster.run(&first, "INSERT INTO db.t VALUES (1, 1), (2, 1)").await;
+    let changes = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        cluster.run(&first, "ALTER TABLE db.t DROP PARTITION 1").await;
+        // The rows of the other one get a new part. That one still has to come.
+        cluster.run(&first, "ALTER TABLE db.t DETACH PARTITION 2").await;
+        cluster.run(&first, "ALTER TABLE db.t ATTACH PARTITION 2").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        cluster.run(&second, "SYSTEM START FETCHES db.t").await;
+        Instant::now()
+    };
+    let (proof, allowed) = tokio::join!(async { (proven.await, Instant::now()) }, changes);
+    assert!(proof.0.is_complete(), "{proof:?}");
+    assert!(proof.1 > allowed, "the row that was attached again had not come yet");
+    assert_eq!(cluster.value(&second, "SELECT count() FROM db.t").await, "1");
 }
 
 async fn missing_data_is_found(images: [&'static str; 2]) {
@@ -940,6 +968,7 @@ async fn the_profile_of_the_user_changes_no_answer(images: [&'static str; 2]) {
 }
 
 on_every_version! {
+    a_part_that_is_dropped_is_not_waited_for
     missing_data_is_found
     one_path_in_two_keepers_is_two_places
     a_detached_part_is_safe_only_when_a_peer_has_the_same_one

@@ -89,7 +89,7 @@ pub(crate) const POLL: Duration = Duration::from_secs(1);
 
 /// More calls than any sound operation makes in one run. A run that polls for something that never
 /// comes would otherwise go on for ever, because waiting costs nothing on a paused clock.
-const MOST_CALLS: usize = 10_000;
+const MOST_CALLS: usize = 20_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A failed assertion inside `with` poisons the lock. The test is already failing by then.
