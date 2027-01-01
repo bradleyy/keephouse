@@ -1877,9 +1877,9 @@ dependencies = [
 
 [[package]]
 name = "rustango"
-version = "0.98.0"
+version = "0.99.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "144a37acbd46707edbe6f712518a1563f814bb21cb6add528ab5d886e3c12826"
+checksum = "5a6ed8e73cb9bda20ce29bc715fdfcb44e1f4b942c4c1817bca0b179539f7797"
 dependencies = [
  "argon2",
  "async-stream",
@@ -1903,6 +1903,7 @@ dependencies = [
  "inventory",
  "libc",
  "libsqlite3-sys",
+ "multer",
  "password-hash",
  "pin-project-lite",
  "rand 0.8.8",
@@ -1959,9 +1960,9 @@ dependencies = [
 
 [[package]]
 name = "rustango-macros"
-version = "0.98.0"
+version = "0.99.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd2197fea8cc9b09e01d1ac33957708ae01927c96e0dae40437bfb1ff87f6053"
+checksum = "b875696f1b918f90b1865f812b452f542c44291432f8c6581816b9155f66e7e4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2614,6 +2615,7 @@ checksum = "61e0cadeeb54426080b4c5395d59769ce8293f542cc25511c167c742b2175809"
 dependencies = [
  "globset",
  "indexmap",
+ "itoa",
  "serde",
  "walkdir",
 ]
